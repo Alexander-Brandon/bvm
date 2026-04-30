@@ -1,0 +1,937 @@
+//! A file's text and history: a rope, its undo tree, and how it maps to disk.
+//!
+//! The rope never holds the file's final newline or any `\r`: a trailing newline
+//! and CRLF line endings are remembered as flags and restored on save.
+//! That keeps line math simple everywhere else.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::io::{self, BufWriter, Write};
+use std::path::{Path, PathBuf};
+
+use ropey::Rope;
+
+use crate::decorations::Decorations;
+use crate::undo::{Change, UndoTree, hash_bytes};
+
+/// One change to the text in bytes and (row, byte column) points, the form
+/// tree-sitter needs to update a syntax tree without reparsing everything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextEdit {
+    pub start_byte: usize,
+    pub old_end_byte: usize,
+    pub new_end_byte: usize,
+    pub start: (usize, usize),
+    pub old_end: (usize, usize),
+    pub new_end: (usize, usize),
+}
+
+/// How a language server counts columns: UTF-8 bytes or UTF-16 code units (LSP 3.17).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PosEncoding {
+    Utf8,
+    Utf16,
+}
+
+/// One change in the form `textDocument/didChange` sends: a range of the text
+/// as it was just before the change, in (line, column) of the server's encoding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LspChange {
+    pub start: (usize, usize),
+    pub end: (usize, usize),
+    pub text: String,
+}
+
+/// A problem a language server reported, as char positions that move with edits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Diagnostic {
+    pub start: usize,
+    pub end: usize,
+    /// 1 error, 2 warning, 3 information, 4 hint (the LSP's numbers).
+    pub severity: u8,
+    pub message: String,
+    pub source: Option<String>,
+    pub code: Option<String>,
+}
+
+impl Diagnostic {
+    /// The text to underline. An error that is a point ("something is missing
+    /// here") takes the word it follows, or else the one char after it.
+    pub fn shown(&self, doc: &Document) -> (usize, usize) {
+        if self.end > self.start {
+            return (self.start, self.end);
+        }
+        let word = |p: usize| doc.char_at(p).is_some_and(|c| c.is_alphanumeric() || c == '_');
+        let mut from = self.start;
+        while from > 0 && word(from - 1) {
+            from -= 1;
+        }
+        if from < self.start {
+            (from, self.start)
+        } else {
+            (self.start, self.start + 1)
+        }
+    }
+}
+
+/// What [`Document::rollback`] returns to.
+#[derive(Debug, Clone)]
+pub struct Checkpoint {
+    pending: usize,
+    pending_cursor: Option<usize>,
+    lsp_changes: usize,
+    marks: HashMap<char, usize>,
+    places: HashMap<u32, (usize, usize)>,
+    diagnostics: Vec<Diagnostic>,
+    decorations: BTreeMap<usize, Decorations>,
+}
+
+static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+pub struct Document {
+    pub text: Rope,
+    pub path: Option<PathBuf>,
+    pub undo: UndoTree,
+    /// Undo node whose text matches the file on disk.
+    saved_node: Option<usize>,
+    /// Changes of the step being built, not yet in the tree.
+    pending: Vec<Change>,
+    pending_cursor: Option<usize>,
+    crlf: bool,
+    final_newline: bool,
+    undo_dir: Option<PathBuf>,
+    /// The file on disk when last read or written, to notice another
+    /// program changing it.
+    disk: Option<crate::fsutil::Stamp>,
+    /// A change on disk last seen by [`Document::disk_change`], and whether it
+    /// was reported.
+    disk_seen: Option<(crate::fsutil::Stamp, bool)>,
+    /// Marks `a`-`z` and the special ones (`[ ] < > . ^`), as char positions that
+    /// move with edits.
+    pub marks: HashMap<char, usize>,
+    /// Different for every document opened, so caches can tell a reload from an edit.
+    pub id: u64,
+    /// Goes up with every change to the text.
+    pub version: u64,
+    /// Edits since the last [`Document::take_edits`], kept only while `track_edits` is on.
+    edits: Vec<TextEdit>,
+    pub track_edits: bool,
+    /// Set while a language server has the file open: changes are logged for it.
+    pub lsp_encoding: Option<PosEncoding>,
+    lsp_changes: Vec<LspChange>,
+    /// The cursor and first line of each window showing this without having the
+    /// cursor (see [`crate::windows`]), by window, kept in step with edits.
+    pub places: HashMap<u32, (usize, usize)>,
+    /// From the language server, kept in step with edits like marks.
+    pub diagnostics: Vec<Diagnostic>,
+    /// What each plugin draws over the text, by plugin index, kept in step
+    /// with edits like diagnostics.
+    pub decorations: BTreeMap<usize, Decorations>,
+    /// While above zero, [`Document::commit`] waits: a command made of other
+    /// commands (`:g`, `:norm`) is one undo step.
+    pub hold: usize,
+    /// Positions that move with edits like marks, but become `None` when the
+    /// text around them is deleted: the lines `:g` still has to visit.
+    pub tracked: Vec<Option<usize>>,
+}
+
+impl Document {
+    pub fn empty() -> Self {
+        Document {
+            text: Rope::new(),
+            path: None,
+            undo: UndoTree::default(),
+            saved_node: Some(0),
+            pending: Vec::new(),
+            pending_cursor: None,
+            crlf: false,
+            final_newline: true,
+            undo_dir: None,
+            disk: None,
+            disk_seen: None,
+            marks: HashMap::new(),
+            places: HashMap::new(),
+            id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            version: 0,
+            edits: Vec::new(),
+            track_edits: false,
+            lsp_encoding: None,
+            lsp_changes: Vec::new(),
+            diagnostics: Vec::new(),
+            decorations: BTreeMap::new(),
+            hold: 0,
+            tracked: Vec::new(),
+        }
+    }
+
+    /// Opens `path`, or starts an empty buffer for it if the file does not exist yet.
+    /// `undo_dir` is where undo history is kept; `None` turns persistence off.
+    pub fn open(path: &Path, undo_dir: Option<PathBuf>) -> io::Result<Self> {
+        let mut doc = Document {
+            path: Some(path.to_path_buf()),
+            undo_dir,
+            ..Document::empty()
+        };
+        // Before reading: a change made while reading then still counts.
+        doc.disk = crate::fsutil::stamp(path);
+        let bytes = match fs::read(path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                doc.saved_node = None;
+                return Ok(doc);
+            }
+            Err(e) => return Err(e),
+        };
+        let mut s = doc.decode(bytes.clone())?;
+        if doc.final_newline {
+            s.pop();
+        }
+        doc.text = Rope::from_str(&s);
+        doc.load_undo(hash_bytes(&bytes));
+        Ok(doc)
+    }
+
+    /// The text of a file, with `\n` line ends, noting how it ended its lines.
+    fn decode(&mut self, bytes: Vec<u8>) -> io::Result<String> {
+        let s = String::from_utf8(bytes)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "file is not valid UTF-8"))?;
+        self.crlf = s.contains("\r\n");
+        let s = if self.crlf { s.replace("\r\n", "\n") } else { s };
+        self.final_newline = s.ends_with('\n');
+        Ok(s)
+    }
+
+    /// Whether another program changed the file and is done writing it: true
+    /// once for each change, on the second look that finds it the same.
+    pub fn disk_change(&mut self) -> bool {
+        let now = self.path.as_deref().and_then(crate::fsutil::stamp);
+        let Some(now) = now.filter(|n| Some(*n) != self.disk) else {
+            self.disk_seen = None;
+            return false;
+        };
+        let settled = self.disk_seen.is_some_and(|(s, told)| s == now && !told);
+        if settled || self.disk_seen.is_none_or(|(s, _)| s != now) {
+            self.disk_seen = Some((now, settled));
+        }
+        settled
+    }
+
+    /// Reads the file again as a change that can be undone, touching only the
+    /// lines that differ. Returns whether the text changed.
+    pub fn reload(&mut self, cursor: &mut usize) -> io::Result<bool> {
+        let path = self.path.clone().ok_or_else(|| io::Error::other("no file name"))?;
+        let disk = crate::fsutil::stamp(&path);
+        let text = self.decode(fs::read(&path)?)?;
+        self.commit();
+        self.begin(*cursor);
+        let changed = crate::ide::replace_minimal(self, &text, cursor) > 0;
+        self.commit();
+        self.disk = disk;
+        self.saved_node = Some(self.undo.current);
+        Ok(changed)
+    }
+
+    fn load_undo(&mut self, hash: u64) {
+        let Some(file) = self.undo_file() else { return };
+        let Ok(f) = fs::File::open(file) else { return };
+        // A missing, stale or damaged undo file just means starting with no history.
+        if let Ok(Some(tree)) = UndoTree::read_from(hash, &mut io::BufReader::new(f)) {
+            self.saved_node = Some(tree.current);
+            self.undo = tree;
+        }
+    }
+
+    /// Undo files are named after the absolute path with `/` turned into `%`.
+    fn undo_file(&self) -> Option<PathBuf> {
+        let dir = self.undo_dir.as_ref()?;
+        let path = self.path.as_ref()?;
+        let abs = fs::canonicalize(path).ok()?;
+        Some(dir.join(abs.to_string_lossy().replace('/', "%")))
+    }
+
+    pub(crate) fn disk_stamp(&self) -> Option<crate::fsutil::Stamp> {
+        self.disk
+    }
+
+    /// Puts back text that was never saved, as one change to the file just read:
+    /// undoing it shows the file. `disk` is what the file was when that text was
+    /// typed, so that saving won't quietly undo what another program did since.
+    pub(crate) fn recover(&mut self, text: &str, disk: Option<crate::fsutil::Stamp>) {
+        let same = self.text.chars().zip(text.chars()).take_while(|(a, b)| a == b).count();
+        let (old, new) = (self.text.len_chars(), text.chars().count());
+        if same == old && same == new {
+            return;
+        }
+        let most = old.min(new) - same;
+        let after = self.text.chars_at(old).reversed().zip(text.chars().rev());
+        let after = after.take(most).take_while(|(a, b)| a == b).count();
+        self.begin(same);
+        self.remove(same, old - after);
+        let added: String = text.chars().skip(same).take(new - after - same).collect();
+        self.insert(same, &added);
+        self.commit();
+        self.disk = disk;
+    }
+
+    /// The file is to be written under a new name: nothing is known of it.
+    pub fn forget_disk(&mut self) {
+        self.disk = None;
+    }
+
+    /// Whether another program changed, replaced or created the file since
+    /// bvm read or wrote it.
+    pub fn changed_on_disk(&self) -> bool {
+        self.path
+            .as_deref()
+            .is_some_and(|p| crate::fsutil::changed_since(p, self.disk))
+    }
+
+    pub fn is_modified(&self) -> bool {
+        !self.pending.is_empty() || self.saved_node != Some(self.undo.current)
+    }
+
+    pub fn display_name(&self) -> String {
+        self.path
+            .as_ref()
+            .map_or("[No Name]".into(), |p| p.display().to_string())
+    }
+
+    /// Writes the file, then its undo history. Returns lines and bytes written.
+    pub fn save(&mut self) -> io::Result<(usize, usize)> {
+        self.commit();
+        let path = self.path.clone().ok_or_else(|| io::Error::other("no file name"))?;
+        let mut out = String::with_capacity(self.text.len_bytes() + 1);
+        for chunk in self.text.chunks() {
+            out.push_str(chunk);
+        }
+        // A non-empty buffer always ends with a newline on disk.
+        if self.final_newline || self.text.len_chars() > 0 {
+            out.push('\n');
+        }
+        if self.crlf {
+            out = out.replace('\n', "\r\n");
+        }
+        crate::fsutil::write_file(&path, out.as_bytes())?;
+        self.disk = crate::fsutil::stamp(&path);
+        self.saved_node = Some(self.undo.current);
+        self.write_undo(hash_bytes(out.as_bytes()))?;
+        Ok((self.len_lines(), out.len()))
+    }
+
+    fn write_undo(&self, hash: u64) -> io::Result<()> {
+        let Some(file) = self.undo_file() else {
+            return Ok(());
+        };
+        if let Some(dir) = file.parent() {
+            crate::fsutil::private_dir(dir)?;
+        }
+        // The history holds the file's text, so it's as private as the file:
+        // it gets its permissions.
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mode = self
+            .path
+            .as_deref()
+            .and_then(|p| fs::metadata(p).ok())
+            .map_or(0o600, |m| m.permissions().mode() & 0o666);
+        // Write beside it and rename, so a crash never leaves half an undo file.
+        let tmp = file.with_extension(format!("{}.tmp", std::process::id()));
+        let f = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(mode)
+            .open(&tmp)?;
+        f.set_permissions(fs::Permissions::from_mode(mode))?;
+        let mut w = BufWriter::new(f);
+        self.undo.write_to(hash, &mut w)?;
+        w.flush()?;
+        drop(w);
+        fs::rename(tmp, file)
+    }
+
+    // ---- editing -------------------------------------------------------------
+
+    /// Starts an undo step if one isn't open, remembering where the cursor was.
+    pub fn begin(&mut self, cursor: usize) {
+        self.pending_cursor.get_or_insert(cursor);
+    }
+
+    /// Whether an undo step is open: [`Document::commit`] hasn't closed it yet.
+    pub fn step_open(&self) -> bool {
+        self.pending_cursor.is_some()
+    }
+
+    /// Moves the cursor the open undo step goes back to, while it has no
+    /// changes yet: an insert's step starts where typing starts.
+    pub fn restart_step_at(&mut self, cursor: usize) {
+        if self.pending.is_empty() && self.pending_cursor.is_some() {
+            self.pending_cursor = Some(cursor);
+        }
+    }
+
+    /// Closes the open undo step, if it changed anything.
+    pub fn commit(&mut self) {
+        if self.hold > 0 {
+            return;
+        }
+        let cursor = self.pending_cursor.take().unwrap_or(0);
+        let changes = std::mem::take(&mut self.pending);
+        self.undo.push(changes, cursor);
+    }
+
+    pub fn insert(&mut self, pos: usize, s: &str) {
+        if s.is_empty() {
+            return;
+        }
+        self.raw_insert(pos, s);
+        self.marks.insert('.', pos);
+        self.pending.push(Change::Insert {
+            pos,
+            text: s.to_string(),
+        });
+    }
+
+    pub fn remove(&mut self, start: usize, end: usize) {
+        if start >= end {
+            return;
+        }
+        let text = self.text.slice(start..end).to_string();
+        self.raw_remove(start, end);
+        self.marks.insert('.', start);
+        self.pending.push(Change::Delete { pos: start, text });
+    }
+
+    /// Marks a point that [`Document::rollback`] can return to: for changes that
+    /// are only shown, such as a substitute previewed while it is typed.
+    pub fn checkpoint(&self) -> Checkpoint {
+        Checkpoint {
+            pending: self.pending.len(),
+            pending_cursor: self.pending_cursor,
+            lsp_changes: self.lsp_changes.len(),
+            marks: self.marks.clone(),
+            places: self.places.clone(),
+            diagnostics: self.diagnostics.clone(),
+            decorations: self.decorations.clone(),
+        }
+    }
+
+    /// Takes back every change since `cp`, leaving no trace in the undo history
+    /// or for a language server. Marks and diagnostics come back exactly; a
+    /// syntax tree is kept up to date through the edits as usual.
+    pub fn rollback(&mut self, cp: Checkpoint) {
+        let changes = self.pending.split_off(cp.pending.min(self.pending.len()));
+        for c in changes.iter().rev() {
+            match c {
+                Change::Insert { pos, text } => self.raw_remove(*pos, *pos + text.chars().count()),
+                Change::Delete { pos, text } => self.raw_insert(*pos, text),
+            }
+        }
+        self.pending_cursor = cp.pending_cursor;
+        self.lsp_changes.truncate(cp.lsp_changes);
+        self.marks = cp.marks;
+        self.places = cp.places;
+        self.diagnostics = cp.diagnostics;
+        self.decorations = cp.decorations;
+    }
+
+    /// Undoes one step. Returns the cursor from before that step and the first
+    /// position it changed.
+    pub fn undo(&mut self) -> Option<(usize, usize)> {
+        self.commit();
+        let (changes, cursor) = self.undo.undo()?;
+        self.apply(&changes);
+        Some((cursor, Self::top(&changes)))
+    }
+
+    /// Redoes one step, with the same return value as [`Document::undo`].
+    pub fn redo(&mut self) -> Option<(usize, usize)> {
+        self.commit();
+        let (changes, cursor) = self.undo.redo()?;
+        self.apply(&changes);
+        Some((cursor, Self::top(&changes)))
+    }
+
+    fn top(changes: &[Change]) -> usize {
+        changes.iter().map(Change::pos).min().unwrap_or(0)
+    }
+
+    fn apply(&mut self, changes: &[Change]) {
+        for c in changes {
+            match c {
+                Change::Insert { pos, text } => self.raw_insert(*pos, text),
+                Change::Delete { pos, text } => self.raw_remove(*pos, *pos + text.chars().count()),
+            }
+        }
+    }
+
+    /// (row, byte column) of a byte offset.
+    fn point(&self, byte: usize) -> (usize, usize) {
+        let row = self.text.byte_to_line(byte);
+        (row, byte - self.text.line_to_byte(row))
+    }
+
+    pub fn has_final_newline(&self) -> bool {
+        self.final_newline
+    }
+
+    /// The text as a language server sees it: with the final newline, LF line endings.
+    pub fn full_text(&self) -> String {
+        let mut out = String::with_capacity(self.text.len_bytes() + 1);
+        for chunk in self.text.chunks() {
+            out.push_str(chunk);
+        }
+        if self.final_newline {
+            out.push('\n');
+        }
+        out
+    }
+
+    /// (line, column) of char position `pos` in a server's encoding.
+    pub fn lsp_position(&self, pos: usize, enc: PosEncoding) -> (usize, usize) {
+        let pos = pos.min(self.text.len_chars());
+        let line = self.text.char_to_line(pos);
+        let start = self.text.line_to_char(line);
+        let col = match enc {
+            PosEncoding::Utf8 => self.text.char_to_byte(pos) - self.text.char_to_byte(start),
+            PosEncoding::Utf16 => self.text.char_to_utf16_cu(pos) - self.text.char_to_utf16_cu(start),
+        };
+        (line, col)
+    }
+
+    /// Char position of a server's (line, column), kept inside the text. A column
+    /// in the middle of a char lands on that char; past the end of the line, at its end.
+    pub fn from_lsp_position(&self, line: usize, col: usize, enc: PosEncoding) -> usize {
+        if line >= self.text.len_lines() {
+            return self.text.len_chars();
+        }
+        let start = self.text.line_to_char(line);
+        let len = self.line_len(line);
+        let pos = match enc {
+            PosEncoding::Utf8 => {
+                let b = self.text.char_to_byte(start) + col;
+                self.text.byte_to_char(b.min(self.text.len_bytes()))
+            }
+            PosEncoding::Utf16 => {
+                let u = self.text.char_to_utf16_cu(start) + col;
+                self.text.utf16_cu_to_char(u.min(self.text.len_utf16_cu()))
+            }
+        };
+        pos.min(start + len)
+    }
+
+    /// The changes since the last call, oldest first, for `didChange`.
+    pub fn take_lsp_changes(&mut self) -> Vec<LspChange> {
+        std::mem::take(&mut self.lsp_changes)
+    }
+
+    /// Every insert goes through here: rope, marks, version and edit logs.
+    fn raw_insert(&mut self, pos: usize, s: &str) {
+        if let Some(enc) = self.lsp_encoding {
+            let at = self.lsp_position(pos, enc);
+            self.lsp_changes.push(LspChange {
+                start: at,
+                end: at,
+                text: s.to_string(),
+            });
+        }
+        let edit = self.track_edits.then(|| {
+            let start_byte = self.text.char_to_byte(pos);
+            let start = self.point(start_byte);
+            let new_end = match s.rfind('\n') {
+                Some(i) => (start.0 + s.matches('\n').count(), s.len() - i - 1),
+                None => (start.0, start.1 + s.len()),
+            };
+            TextEdit {
+                start_byte,
+                old_end_byte: start_byte,
+                new_end_byte: start_byte + s.len(),
+                start,
+                old_end: start,
+                new_end,
+            }
+        });
+        self.text.insert(pos, s);
+        self.shift_marks_insert(pos, s);
+        self.version += 1;
+        self.edits.extend(edit);
+    }
+
+    /// Every removal goes through here, like [`Document::raw_insert`].
+    fn raw_remove(&mut self, start: usize, end: usize) {
+        if let Some(enc) = self.lsp_encoding {
+            let change = LspChange {
+                start: self.lsp_position(start, enc),
+                end: self.lsp_position(end, enc),
+                text: String::new(),
+            };
+            self.lsp_changes.push(change);
+        }
+        let edit = self.track_edits.then(|| {
+            let (sb, eb) = (self.text.char_to_byte(start), self.text.char_to_byte(end));
+            let start = self.point(sb);
+            TextEdit {
+                start_byte: sb,
+                old_end_byte: eb,
+                new_end_byte: sb,
+                start,
+                old_end: self.point(eb),
+                new_end: start,
+            }
+        });
+        if !self.decorations.is_empty() {
+            // Before the text goes: whether a position's line goes with it.
+            let text = &self.text;
+            let whole_line = |p: usize| {
+                if p < start || p >= end {
+                    return false;
+                }
+                let line = text.char_to_line(p);
+                text.line_to_char(line) >= start && text.line_to_char(line + 1) <= end
+            };
+            for d in self.decorations.values_mut() {
+                d.drop_lines(whole_line);
+            }
+        }
+        self.text.remove(start..end);
+        self.shift_marks_remove(start, end);
+        self.version += 1;
+        self.edits.extend(edit);
+    }
+
+    /// The edits since the last call, oldest first.
+    pub fn take_edits(&mut self) -> Vec<TextEdit> {
+        std::mem::take(&mut self.edits)
+    }
+
+    fn shift_marks_insert(&mut self, pos: usize, s: &str) {
+        let n = s.chars().count();
+        // A tracked line start where text goes in stays its line's start, unless
+        // the text holds a line break: then its line starts after the last one.
+        let to_line = s.rfind('\n').map_or(0, |i| s[..=i].chars().count());
+        for t in self.tracked.iter_mut().flatten() {
+            match (*t).cmp(&pos) {
+                std::cmp::Ordering::Greater => *t += n,
+                std::cmp::Ordering::Equal => *t += to_line,
+                std::cmp::Ordering::Less => {}
+            }
+        }
+        let places = self.places.values_mut().flat_map(|(c, t)| [c, t]);
+        for m in self.marks.values_mut().chain(places) {
+            if *m >= pos {
+                *m += n;
+            }
+        }
+        for d in self.decorations.values_mut() {
+            d.shift_insert(pos, n, to_line);
+        }
+        for d in &mut self.diagnostics {
+            if d.start >= pos {
+                d.start += n;
+            }
+            if d.end > pos {
+                d.end += n;
+            }
+            d.end = d.end.max(d.start);
+        }
+    }
+
+    fn shift_marks_remove(&mut self, start: usize, end: usize) {
+        // A tracked line start inside the removed text is gone; one right after
+        // it survives only if it still starts a line (its line was joined
+        // into the one before otherwise).
+        let starts_line = start == 0 || self.text.get_char(start - 1) == Some('\n');
+        for t in &mut self.tracked {
+            match *t {
+                Some(m) if m > end || (m == end && (starts_line || start == end)) => *t = Some(m - (end - start)),
+                Some(m) if m > start => *t = None,
+                _ => {}
+            }
+        }
+        let shift = |m: &mut usize| {
+            if *m >= end {
+                *m -= end - start;
+            } else if *m > start {
+                *m = start;
+            }
+        };
+        self.marks.values_mut().for_each(shift);
+        self.places.values_mut().flat_map(|(c, t)| [c, t]).for_each(shift);
+        for d in &mut self.diagnostics {
+            shift(&mut d.start);
+            shift(&mut d.end);
+        }
+        for d in self.decorations.values_mut() {
+            d.shift_remove(start, end);
+        }
+    }
+
+    /// Replaces `start..end` with `s`, as one delete and one insert.
+    /// Replaces `start..end` with `s`, changing only the part that differs, so
+    /// marks and tracked lines in the text that stays keep their place.
+    pub fn replace(&mut self, start: usize, end: usize, s: &str) {
+        let old: Vec<char> = self.text.slice(start..end).chars().collect();
+        let new: Vec<char> = s.chars().collect();
+        let pre = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
+        let room = old.len().min(new.len()) - pre;
+        let post = old
+            .iter()
+            .rev()
+            .zip(new.iter().rev())
+            .take(room)
+            .take_while(|(a, b)| a == b)
+            .count();
+        if pre == old.len() && pre == new.len() {
+            return;
+        }
+        self.remove(start + pre, end - post);
+        let middle: String = new[pre..new.len() - post].iter().collect();
+        self.insert(start + pre, &middle);
+    }
+
+    /// A mark's position, kept inside the text.
+    pub fn mark(&self, name: char) -> Option<usize> {
+        self.marks.get(&name).map(|p| (*p).min(self.text.len_chars()))
+    }
+
+    // ---- line helpers (positions are char indices) ----------------------------
+
+    pub fn len_lines(&self) -> usize {
+        self.text.len_lines()
+    }
+
+    pub fn line_start(&self, line: usize) -> usize {
+        self.text.line_to_char(line)
+    }
+
+    /// Length of a line in chars, without its newline.
+    pub fn line_len(&self, line: usize) -> usize {
+        let l = self.text.line(line);
+        let n = l.len_chars();
+        if n > 0 && l.char(n - 1) == '\n' { n - 1 } else { n }
+    }
+
+    pub fn line_of(&self, pos: usize) -> usize {
+        self.text.char_to_line(pos)
+    }
+
+    pub fn char_at(&self, pos: usize) -> Option<char> {
+        (pos < self.text.len_chars()).then(|| self.text.char(pos))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("bvm-test-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn edit_log_in_bytes_and_points() {
+        let mut d = Document::empty();
+        d.text = Rope::from_str("aé\nb");
+        d.track_edits = true;
+        d.insert(4, "x\nyz");
+        d.remove(0, 2);
+        let e = d.take_edits();
+        assert_eq!(
+            e[0],
+            TextEdit {
+                start_byte: 5,
+                old_end_byte: 5,
+                new_end_byte: 9,
+                start: (1, 1),
+                old_end: (1, 1),
+                new_end: (2, 2),
+            }
+        );
+        assert_eq!((e[1].start_byte, e[1].old_end_byte, e[1].old_end), (0, 3, (0, 3)));
+        assert_eq!(d.text.to_string(), "\nbx\nyz");
+        d.undo();
+        assert_eq!(d.take_edits().len(), 2);
+    }
+
+    #[test]
+    fn lsp_positions_and_changes() {
+        let mut d = Document::empty();
+        d.insert(0, "aé😀b\nxy");
+        let enc8 = PosEncoding::Utf8;
+        let enc16 = PosEncoding::Utf16;
+        // 'b' is char 3: 1 + 2 + 4 bytes in, 1 + 1 + 2 UTF-16 units in.
+        assert_eq!(d.lsp_position(3, enc8), (0, 7));
+        assert_eq!(d.lsp_position(3, enc16), (0, 4));
+        assert_eq!(d.from_lsp_position(0, 7, enc8), 3);
+        assert_eq!(d.from_lsp_position(0, 4, enc16), 3);
+        assert_eq!(d.from_lsp_position(0, 99, enc16), 4, "past the end of a line");
+        assert_eq!(
+            d.from_lsp_position(9, 0, enc16),
+            d.text.len_chars(),
+            "past the last line"
+        );
+        assert_eq!(d.full_text(), "aé😀b\nxy\n");
+
+        d.lsp_encoding = Some(enc16);
+        d.insert(6, "Z");
+        d.remove(0, 3);
+        assert_eq!(
+            d.take_lsp_changes(),
+            vec![
+                LspChange {
+                    start: (1, 1),
+                    end: (1, 1),
+                    text: "Z".into()
+                },
+                LspChange {
+                    start: (0, 0),
+                    end: (0, 4),
+                    text: String::new()
+                },
+            ]
+        );
+        assert!(d.take_lsp_changes().is_empty());
+    }
+
+    #[test]
+    fn decorations_move_with_edits() {
+        use crate::decorations::Decorations;
+        let mut d = Document::empty();
+        d.insert(0, "one\ntwo\nthree\n");
+        let sign = |p: usize| (p, "+".to_string(), "sign.added".to_string(), 0);
+        d.decorations.insert(
+            0,
+            Decorations {
+                signs: vec![sign(0), sign(4), sign(8)],
+                highlights: vec![(4, 7, "search".into())],
+                virtual_text: vec![(8, "blame".into(), "comment".into())],
+            },
+        );
+        let lines = |d: &Document| -> Vec<usize> { d.decorations[&0].signs.iter().map(|s| d.line_of(s.0)).collect() };
+        // A line opened above line 2 ("two") moves its sign and everything after down.
+        d.insert(4, "new\n");
+        assert_eq!(lines(&d), [0, 2, 3]);
+        assert_eq!(d.decorations[&0].highlights[0].0, 8);
+        // Typing at a line's start keeps its sign on it.
+        d.insert(8, "x");
+        assert_eq!(lines(&d), [0, 2, 3]);
+        // Deleting a whole line ("xtwo\n") drops its sign and its highlight.
+        let (s, e) = (d.line_start(2), d.line_start(3));
+        d.remove(s, e);
+        assert_eq!(lines(&d), [0, 2]);
+        assert!(d.decorations[&0].highlights.is_empty());
+        // Joining a line into the one above keeps its sign, now on the joined line.
+        let cp = d.checkpoint();
+        let nl = d.line_start(2) - 1;
+        d.remove(nl, nl + 1);
+        assert_eq!(lines(&d), [0, 1]);
+        // Rollback brings the decorations back as they were.
+        d.rollback(cp);
+        assert_eq!(lines(&d), [0, 2]);
+        assert_eq!(d.decorations[&0].virtual_text[0].0, d.line_start(2));
+        // Deleting the last line, which has no newline after it, drops its marks too.
+        d.remove(d.text.len_chars() - 1, d.text.len_chars());
+        let (s, e) = (d.line_start(2) - 1, d.text.len_chars());
+        d.remove(s, e);
+        assert_eq!(lines(&d), [0]);
+        assert!(d.decorations[&0].virtual_text.is_empty());
+    }
+
+    #[test]
+    fn diagnostics_move_with_edits() {
+        let mut d = Document::empty();
+        d.insert(0, "let x = y;");
+        d.diagnostics.push(Diagnostic {
+            start: 8,
+            end: 9,
+            severity: 1,
+            message: "no y".into(),
+            source: None,
+            code: None,
+        });
+        d.insert(0, "  ");
+        assert_eq!((d.diagnostics[0].start, d.diagnostics[0].end), (10, 11));
+        d.insert(11, "yy");
+        assert_eq!(
+            (d.diagnostics[0].start, d.diagnostics[0].end),
+            (10, 11),
+            "typing after the end"
+        );
+        d.remove(9, 12);
+        assert_eq!((d.diagnostics[0].start, d.diagnostics[0].end), (9, 9));
+        assert!(d.version >= 4);
+    }
+
+    #[test]
+    fn point_diagnostics_show_on_the_word_before() {
+        let mut doc = Document::empty();
+        doc.insert(0, "pufb enum X;\n");
+        let shown = |start, end| {
+            let d = Diagnostic {
+                start,
+                end,
+                severity: 1,
+                message: String::new(),
+                source: None,
+                code: None,
+            };
+            d.shown(&doc)
+        };
+        assert_eq!(shown(4, 4), (0, 4));
+        assert_eq!(shown(5, 5), (5, 6), "after a space");
+        assert_eq!(shown(0, 0), (0, 1));
+        assert_eq!(shown(2, 7), (2, 7));
+    }
+
+    #[test]
+    fn keeps_line_endings() {
+        let dir = scratch("eol");
+        let p = dir.join("crlf.txt");
+        fs::write(&p, "a\r\nb\r\n").unwrap();
+        let mut d = Document::open(&p, None).unwrap();
+        assert_eq!(d.text.to_string(), "a\nb");
+        assert_eq!(d.len_lines(), 2);
+        d.begin(0);
+        d.insert(0, "x");
+        d.save().unwrap();
+        assert_eq!(fs::read_to_string(&p).unwrap(), "xa\r\nb\r\n");
+
+        let q = dir.join("noeol.txt");
+        fs::write(&q, "a").unwrap();
+        let mut d = Document::open(&q, None).unwrap();
+        d.save().unwrap();
+        assert_eq!(fs::read_to_string(&q).unwrap(), "a\n");
+    }
+
+    #[test]
+    fn undo_survives_reopen() {
+        let dir = scratch("undo");
+        let undo_dir = dir.join("undo");
+        let p = dir.join("f.txt");
+        fs::write(&p, "hello\n").unwrap();
+
+        let mut d = Document::open(&p, Some(undo_dir.clone())).unwrap();
+        d.begin(0);
+        d.insert(5, " world");
+        d.commit();
+        assert!(d.is_modified());
+        d.save().unwrap();
+        assert!(!d.is_modified());
+        drop(d);
+
+        let mut d = Document::open(&p, Some(undo_dir.clone())).unwrap();
+        assert!(!d.is_modified());
+        assert_eq!(d.undo().map(|u| u.0), Some(0));
+        assert_eq!(d.text.to_string(), "hello");
+        assert!(d.is_modified());
+        d.redo();
+        assert_eq!(d.text.to_string(), "hello world");
+
+        // Changed outside the editor: the stale history is ignored.
+        fs::write(&p, "other\n").unwrap();
+        let mut d = Document::open(&p, Some(undo_dir)).unwrap();
+        assert_eq!(d.undo(), None);
+    }
+}

@@ -1,0 +1,75 @@
+# The terminal's own 16 colours, for terminals without true colour or to follow
+# the terminal's palette: `theme = "terminal"`.
+
+[ui]
+linenr = "dark_gray"
+"linenr.current" = { fg = "yellow", bold = true }
+nontext = "blue"
+selection = { bg = "#46506e" }
+search = { bg = "yellow", fg = "black" }
+"search.current" = { bg = "light_yellow", fg = "black" }
+substitute = { bg = "light_yellow", fg = "black" }
+statusline = { bg = "dark_gray", fg = "white" }
+"statusline.normal" = { bg = "blue", fg = "black", bold = true }
+"statusline.insert" = { bg = "green", fg = "black", bold = true }
+"statusline.visual" = { bg = "yellow", fg = "black", bold = true }
+"statusline.replace" = { bg = "red", fg = "black", bold = true }
+"statusline.command" = { bg = "magenta", fg = "black", bold = true }
+"window.name.current" = { bg = "blue", fg = "black", bold = true }
+"window.border" = "dark_gray"
+tabline = { bg = "dark_gray", fg = "white" }
+"tabline.current" = { bg = "blue", fg = "black", bold = true }
+mode = { bold = true }
+"message.error" = "red"
+"message.warning" = "yellow"
+"diagnostic.error" = { fg = "red", underline = true }
+"diagnostic.warning" = { fg = "yellow", underline = true }
+"diagnostic.info" = { fg = "blue", underline = true }
+"diagnostic.hint" = { fg = "cyan", underline = true }
+# Signs plugins draw beside lines, such as changes since the last save.
+"sign.added" = "green"
+"sign.changed" = "yellow"
+"sign.removed" = "red"
+popup = { bg = "dark_gray", fg = "white" }
+"menu.selected" = { bg = "blue", fg = "black" }
+"menu.kind" = "light_magenta"
+"menu.detail" = "gray"
+"menu.match" = { fg = "yellow", bold = true }
+"menu.mark" = "green"
+# Pickers: a box with the title in its top border.
+"picker.border" = "dark_gray"
+"picker.title" = { fg = "yellow", bold = true }
+"signature.active" = { fg = "yellow", bold = true, underline = true }
+"debug.breakpoint" = "red"
+"debug.line" = { bg = "blue", fg = "black" }
+"debug.arrow" = { fg = "yellow", bold = true }
+"filetree.border" = "dark_gray"
+"filetree.title" = { fg = "yellow", bold = true }
+"filetree.directory" = { fg = "blue", bold = true }
+"filetree.current" = { fg = "green", bold = true }
+"filetree.selected" = { bg = "blue", fg = "black" }
+"keymap_help.key" = { fg = "yellow", bold = true }
+"keymap_help.group" = { fg = "magenta", bold = true }
+"keymap_help.separator" = "dark_gray"
+
+[syntax]
+comment = { fg = "dark_gray", italic = true }
+string = "green"
+"string.escape" = "cyan"
+character = "green"
+constant = "cyan"
+number = "cyan"
+boolean = "cyan"
+keyword = "magenta"
+function = "blue"
+"function.macro" = "cyan"
+type = "yellow"
+attribute = "yellow"
+module = "yellow"
+tag = "magenta"
+"tag.attribute" = "cyan"
+"markup.heading" = { fg = "blue", bold = true }
+"markup.strong" = { bold = true }
+"markup.italic" = { italic = true }
+"markup.raw" = "green"
+"markup.link.url" = { fg = "cyan", underline = true }

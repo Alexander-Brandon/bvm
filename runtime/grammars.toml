@@ -1,0 +1,185 @@
+# Grammars bvm knows how to install. `bvm grammar sync` installs the languages named
+# in config.toml from this list; nothing here is downloaded until then.
+#
+# rev        commit the grammar is pinned to (a release tag's commit; tag in the comment)
+# path       folder inside the repo that holds src/, when it isn't the top
+# symbol     the library's entry point, when it isn't tree_sitter_<name>
+# highlights, injections
+#            query files, in the order tree-sitter.json lists them. "lang:path" takes the
+#            file from that language's repo at its pinned rev.
+# requires   other grammars this one injects and cannot do without
+# comment    how `gc` comments a line; %s stands for the text when there is a closing mark
+# aliases    names used for this language in code fences and injections
+#
+# Queries come from each grammar's own repo (MIT licensed in all entries below).
+
+[[grammar]]
+name = "rust"
+comment = "//"
+repo = "https://github.com/tree-sitter/tree-sitter-rust"
+rev = "77a3747266f4d621d0757825e6b11edcbf991ca5" # v0.24.2
+extensions = ["rs"]
+aliases = ["rs"]
+highlights = ["queries/highlights.scm"]
+injections = ["queries/injections.scm"]
+
+[[grammar]]
+name = "lua"
+comment = "--"
+repo = "https://github.com/tree-sitter-grammars/tree-sitter-lua"
+rev = "10fe0054734eec83049514ea2e718b2a56acd0c9" # v0.5.0
+extensions = ["lua"]
+shebangs = ["lua", "luajit"]
+highlights = ["queries/highlights.scm"]
+injections = ["queries/injections.scm"]
+
+[[grammar]]
+name = "zig"
+comment = "//"
+repo = "https://github.com/tree-sitter-grammars/tree-sitter-zig"
+rev = "b670c8df85a1568f498aa5c8cae42f51a90473c0" # v1.1.2
+extensions = ["zig", "zon"]
+highlights = ["queries/highlights.scm"]
+injections = ["queries/injections.scm"]
+
+[[grammar]]
+name = "toml"
+comment = "#"
+repo = "https://github.com/tree-sitter-grammars/tree-sitter-toml"
+rev = "64b56832c2cffe41758f28e05c756a3a98d16f41" # v0.7.0
+extensions = ["toml"]
+filenames = ["Cargo.lock"]
+highlights = ["queries/highlights.scm"]
+
+[[grammar]]
+name = "c"
+comment = "//"
+repo = "https://github.com/tree-sitter/tree-sitter-c"
+rev = "b780e47fc780ddc8da13afa35a3f4ed5c157823d" # v0.24.2
+extensions = ["c", "h"]
+highlights = ["queries/highlights.scm"]
+
+[[grammar]]
+name = "cpp"
+comment = "//"
+repo = "https://github.com/tree-sitter/tree-sitter-cpp"
+rev = "f41e1a044c8a84ea9fa8577fdd2eab92ec96de02" # v0.23.4
+extensions = ["cc", "cpp", "cxx", "hpp", "hxx", "hh"]
+aliases = ["c++"]
+highlights = ["c:queries/highlights.scm", "queries/highlights.scm"]
+injections = ["queries/injections.scm"]
+
+[[grammar]]
+name = "python"
+comment = "#"
+repo = "https://github.com/tree-sitter/tree-sitter-python"
+rev = "293fdc02038ee2bf0e2e206711b69c90ac0d413f" # v0.25.0
+extensions = ["py", "pyi"]
+shebangs = ["python", "python3"]
+aliases = ["py"]
+highlights = ["queries/highlights.scm"]
+
+[[grammar]]
+name = "javascript"
+comment = "//"
+repo = "https://github.com/tree-sitter/tree-sitter-javascript"
+rev = "44c892e0be055ac465d5eeddae6d3e194424e7de" # v0.25.0
+extensions = ["js", "mjs", "cjs", "jsx"]
+shebangs = ["node"]
+aliases = ["js", "jsx"]
+highlights = ["queries/highlights.scm", "queries/highlights-jsx.scm", "queries/highlights-params.scm"]
+injections = ["queries/injections.scm"]
+
+[[grammar]]
+name = "typescript"
+comment = "//"
+repo = "https://github.com/tree-sitter/tree-sitter-typescript"
+rev = "f975a621f4e7f532fe322e13c4f79495e0a7b2e7" # v0.23.2
+path = "typescript"
+extensions = ["ts", "mts", "cts"]
+aliases = ["ts"]
+highlights = ["queries/highlights.scm", "javascript:queries/highlights.scm"]
+injections = ["javascript:queries/injections.scm"]
+
+[[grammar]]
+name = "tsx"
+comment = "//"
+repo = "https://github.com/tree-sitter/tree-sitter-typescript"
+rev = "f975a621f4e7f532fe322e13c4f79495e0a7b2e7" # v0.23.2
+path = "tsx"
+extensions = ["tsx"]
+highlights = ["queries/highlights.scm", "javascript:queries/highlights-jsx.scm", "javascript:queries/highlights.scm"]
+injections = ["javascript:queries/injections.scm"]
+
+[[grammar]]
+name = "json"
+repo = "https://github.com/tree-sitter/tree-sitter-json"
+rev = "ee35a6ebefcef0c5c416c0d1ccec7370cfca5a24" # v0.24.8
+extensions = ["json", "jsonc"]
+highlights = ["queries/highlights.scm"]
+
+[[grammar]]
+name = "bash"
+comment = "#"
+repo = "https://github.com/tree-sitter/tree-sitter-bash"
+rev = "a06c2e4415e9bc0346c6b86d401879ffb44058f7" # v0.25.1
+extensions = ["sh", "bash", "zsh"]
+filenames = [".bashrc", ".bash_profile", ".profile", ".zshrc", ".zprofile", ".zshenv"]
+shebangs = ["sh", "bash", "zsh"]
+aliases = ["sh", "shell", "zsh", "console"]
+highlights = ["queries/highlights.scm"]
+
+[[grammar]]
+name = "markdown"
+comment = "<!-- %s -->"
+repo = "https://github.com/tree-sitter-grammars/tree-sitter-markdown"
+rev = "41ff24a6c775492c543b09228aeb98d1cd2b3a0f" # v0.5.4
+path = "tree-sitter-markdown"
+extensions = ["md", "markdown"]
+aliases = ["md"]
+requires = ["markdown_inline"]
+highlights = ["tree-sitter-markdown/queries/highlights.scm"]
+injections = ["tree-sitter-markdown/queries/injections.scm"]
+
+[[grammar]]
+name = "markdown_inline"
+repo = "https://github.com/tree-sitter-grammars/tree-sitter-markdown"
+rev = "41ff24a6c775492c543b09228aeb98d1cd2b3a0f" # v0.5.4
+path = "tree-sitter-markdown-inline"
+highlights = ["tree-sitter-markdown-inline/queries/highlights.scm"]
+injections = ["tree-sitter-markdown-inline/queries/injections.scm"]
+
+[[grammar]]
+name = "html"
+comment = "<!-- %s -->"
+repo = "https://github.com/tree-sitter/tree-sitter-html"
+rev = "5a5ca8551a179998360b4a4ca2c0f366a35acc03" # v0.23.2
+extensions = ["html", "htm"]
+highlights = ["queries/highlights.scm"]
+injections = ["queries/injections.scm"]
+
+[[grammar]]
+name = "css"
+comment = "/* %s */"
+repo = "https://github.com/tree-sitter/tree-sitter-css"
+rev = "dda5cfc5722c429eaba1c910ca32c2c0c5bb1a3f" # v0.25.0
+extensions = ["css"]
+highlights = ["queries/highlights.scm"]
+
+[[grammar]]
+name = "go"
+comment = "//"
+repo = "https://github.com/tree-sitter/tree-sitter-go"
+rev = "1547678a9da59885853f5f5cc8a99cc203fa2e2c" # v0.25.0
+extensions = ["go"]
+aliases = ["golang"]
+highlights = ["queries/highlights.scm"]
+
+[[grammar]]
+name = "yaml"
+comment = "#"
+repo = "https://github.com/tree-sitter-grammars/tree-sitter-yaml"
+rev = "7708026449bed86239b1cd5bce6e3c34dbca6415" # v0.7.2
+extensions = ["yml", "yaml"]
+aliases = ["yml"]
+highlights = ["queries/highlights.scm"]

@@ -1,0 +1,54 @@
+[workspace]
+members = [".", "crates/bvm-api", "examples/plugins/trim", "examples/plugins/changes", "examples/plugins/indent", "examples/plugins/debug"]
+
+[package]
+name = "bvm"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.86"
+description = "A terminal editor"
+license = "MIT"
+
+[dependencies]
+# The plugins that come with bvm (src/plugins.rs BUILT_IN). Their packages
+# have names of their own, so a user's plugin called `trim` doesn't collide.
+trim = { package = "bvm-builtin-trim", path = "examples/plugins/trim" }
+changes = { package = "bvm-builtin-changes", path = "examples/plugins/changes" }
+indent = { package = "bvm-builtin-indent", path = "examples/plugins/indent" }
+debug = { package = "bvm-builtin-debug", path = "examples/plugins/debug" }
+# The plugin interface. Plugins depend on it, never on bvm itself.
+bvm-api = { path = "crates/bvm-api" }
+# crossterm is reached through ratatui's re-export so the two never disagree on version.
+ratatui = { version = "0.30.0", default-features = false, features = ["crossterm", "underline-color"] }
+# LF-only line breaks: CRLF files are converted on load and restored on save.
+ropey = { version = "1.6.1", default-features = false, features = ["simd"] }
+# Already in the tree through ratatui; listed so cursor math can use it directly.
+unicode-width = "0.2"
+# Parsing and highlighting. Grammars are shared libraries loaded at runtime, so no
+# grammar is compiled into the binary.
+tree-sitter = { version = "0.26", default-features = false }
+tree-sitter-language = "0.1"
+libloading = "0.8"
+# Already in the tree through tree-sitter; used for `#lua-match?` query predicates.
+regex = { version = "1", default-features = false, features = ["std", "unicode-perl"] }
+# config.toml, languages.toml and theme files. `serde` adds only serde_core and gives toml::Table.
+toml = { version = "1.2", default-features = false, features = ["parse", "serde"] }
+serde_json = { version = "1.0.157", default-features = false, features = ["std"] }
+# Reads terminal codes for the terminal pane; the screen they draw on is src/screen.rs.
+# `ansi` says what each code means, and adds only cursor-icon to the tree.
+vte = { version = "0.15.0", features = ["ansi"] }
+
+[target.'cfg(unix)'.dependencies]
+# Already in the tree through crossterm; `poll` for the terminal probe in src/termcaps.rs.
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[dev-dependencies]
+tree-sitter-md = "0.5.4"
+tree-sitter-rust = "0.24.2"

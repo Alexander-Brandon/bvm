@@ -1,0 +1,10 @@
+[package]
+name = "bvm-builtin-indent"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+# A plugin of your own uses the git URL instead:
+# bvm-api = { git = "https://github.com/Alexander-Brandon/bvm" }
+bvm-api = { path = "../../../crates/bvm-api" }

@@ -1,0 +1,12 @@
+[package]
+name = "bvm-api"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.86"
+description = "The interface between bvm and its plugins"
+license = "MIT"
+
+[dependencies]
+# Re-exported, so plugins parse their config with the same toml as bvm. Keep in
+# step with bvm's own toml dependency.
+toml = { version = "1.2", default-features = false, features = ["parse", "serde"] }

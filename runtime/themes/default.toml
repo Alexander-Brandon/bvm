@@ -1,0 +1,137 @@
+# bvm's own dark theme: a grey blue-purple background with pale blue text.
+# Red marks errors, orange warnings, blue information and teal hints.
+
+[palette]
+# Background, darkest to lightest.
+night = "#1b1b2b"      # status line and popups
+dusk = "#272839"       # editor background
+haze = "#303246"       # cursor line
+slate = "#3c3e58"      # selection, menu choice
+mist = "#535675"       # line numbers
+smoke = "#767a9a"      # comments
+fog = "#9a9eba"        # punctuation
+# Text.
+frost = "#d6e0f5"      # main text: very pale blue
+snow = "#eef2fd"
+# Colours.
+error = "#f0707e"      # red
+warning = "#f2a65e"    # orange
+amber = "#e9c97c"
+leaf = "#9fd08f"
+lagoon = "#76cbbd"
+sky = "#87c7e6"
+azure = "#7fa6f0"
+iris = "#a99af2"
+lilac = "#cdbff5"
+rose = "#eba2b8"
+orchid = "#de9ee0"
+# Mixes for highlighted backgrounds.
+search_bg = "#3f5468"
+match_bg = "#87c7e6"
+
+[ui]
+background = "dusk"
+foreground = "frost"
+cursorline = { bg = "haze" }
+linenr = "mist"
+"linenr.current" = { fg = "lilac", bold = true }
+nontext = "mist"
+selection = { bg = "slate" }
+search = { bg = "search_bg", fg = "snow" }
+"search.current" = { bg = "match_bg", fg = "night" }
+substitute = { bg = "match_bg", fg = "night" }
+statusline = { bg = "night", fg = "frost" }
+"statusline.normal" = { bg = "azure", fg = "night", bold = true }
+"statusline.insert" = { bg = "leaf", fg = "night", bold = true }
+"statusline.visual" = { bg = "iris", fg = "night", bold = true }
+"statusline.replace" = { bg = "error", fg = "night", bold = true }
+"statusline.command" = { bg = "amber", fg = "night", bold = true }
+"statusline.pending" = { bg = "night", fg = "amber" }
+# Splits: the name under each window, and the line between them.
+"window.name" = { bg = "night", fg = "smoke" }
+"window.name.current" = { bg = "slate", fg = "snow", bold = true }
+"window.border" = "mist"
+# The open files along the top.
+tabline = { bg = "night", fg = "smoke" }
+"tabline.current" = { bg = "dusk", fg = "snow", bold = true }
+"tabline.modified" = "amber"
+mode = { fg = "frost", bold = true }
+"message.error" = "error"
+"message.warning" = "warning"
+"diagnostic.error" = { fg = "error", underline = "curl" }
+"diagnostic.warning" = { fg = "warning", underline = "curl" }
+"diagnostic.info" = { fg = "azure", underline = "curl" }
+"diagnostic.hint" = { fg = "lagoon", underline = "curl" }
+# Signs plugins draw beside lines, such as changes since the last save.
+"sign.added" = "leaf"
+"sign.changed" = "amber"
+"sign.removed" = "error"
+# The debugger: breakpoints, and the line the program stopped at.
+"debug.breakpoint" = "error"
+"debug.line" = { bg = "search_bg" }
+"debug.arrow" = { fg = "amber", bold = true }
+popup = { bg = "night", fg = "frost" }
+"menu.selected" = { bg = "slate", bold = true }
+"menu.kind" = "azure"
+"menu.detail" = "smoke"
+"menu.match" = { fg = "amber", bold = true }
+"menu.mark" = "leaf"
+# Pickers: a box with the title in its top border.
+"picker.border" = "haze"
+"picker.title" = { fg = "lilac", bold = true }
+"signature.active" = { fg = "amber", bold = true, underline = true }
+# The file tree on the left, and :Explore's listing.
+filetree = { bg = "night", fg = "frost" }
+"filetree.border" = "haze"
+"filetree.title" = { fg = "lilac", bold = true }
+"filetree.directory" = { fg = "azure", bold = true }
+"filetree.current" = { fg = "leaf", bold = true }
+"filetree.selected" = { bg = "slate" }
+# The keymap helper, shown after the leader key.
+"keymap_help.key" = { fg = "amber", bold = true }
+"keymap_help.group" = { fg = "iris", bold = true }
+"keymap_help.separator" = "mist"
+
+[syntax]
+variable = "frost"
+"variable.builtin" = { fg = "rose", italic = true }
+"variable.parameter" = "rose"
+"variable.member" = "lilac"
+property = "lilac"
+constant = "amber"
+"constant.builtin" = "amber"
+boolean = "amber"
+number = "amber"
+character = "lagoon"
+string = "leaf"
+"string.escape" = "orchid"
+"string.special" = "orchid"
+"string.regexp" = "orchid"
+function = "azure"
+"function.builtin" = "sky"
+"function.macro" = "lagoon"
+constructor = "sky"
+keyword = "iris"
+"keyword.directive" = "orchid"
+type = "sky"
+"type.builtin" = { fg = "sky", italic = true }
+module = { fg = "lilac", italic = true }
+attribute = "orchid"
+label = "lagoon"
+operator = "fog"
+punctuation = "fog"
+"punctuation.special" = "orchid"
+comment = { fg = "smoke", italic = true }
+tag = "iris"
+"tag.attribute" = "lagoon"
+"tag.delimiter" = "fog"
+"tag.error" = "error"
+embedded = "frost"
+"markup.heading" = { fg = "azure", bold = true }
+"markup.strong" = { bold = true }
+"markup.italic" = { italic = true }
+"markup.raw" = "leaf"
+"markup.link.url" = { fg = "sky", underline = true }
+"markup.link.label" = "lilac"
+"markup.list" = "lagoon"
+"markup.quote" = { fg = "smoke", italic = true }

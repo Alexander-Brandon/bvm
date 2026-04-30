@@ -1,0 +1,18 @@
+[package]
+name = "bvm-builtin-debug"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Debugging in bvm, through a debug adapter"
+
+[dependencies]
+bvm-api = { path = "../../../crates/bvm-api" }
+# Both already in bvm's tree.
+serde_json = { version = "1.0.157", default-features = false, features = ["std"] }
+libc = "0.2"
+
+# What the tests talk to instead of a real adapter.
+[[bin]]
+name = "stand-in-adapter"
+path = "tests/support/stand_in.rs"
+test = false

@@ -1,0 +1,2484 @@
+//! Language server features in the editor: keeping servers in step with the
+//! text, and diagnostics, go to definition, hover, completion, formatting,
+//! references, rename, code actions and signature help on top of that.
+//!
+//! Requests go out and the editor carries on; replies arrive through the main
+//! loop as [`Incoming`] messages. A reply that no longer fits (the text changed,
+//! a newer request went out) is dropped.
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use ratatui::style::{Modifier, Style};
+use serde_json::{Value, json};
+
+use crate::document::{Diagnostic, Document, PosEncoding};
+use crate::editor::{Editor, Mode};
+use crate::keys::{self, ctrl};
+use crate::languages::Command;
+use crate::lsp::{self, Event, Incoming, Location, Pending};
+
+/// A line of a popup: runs of text, each with its style.
+pub type StyledLine = Vec<(String, Style)>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PopupKind {
+    Hover,
+    Diagnostics,
+    Signature,
+    /// Opened by a plugin; centred when too tall to fit by the cursor.
+    Plugin,
+}
+
+/// Text in a floating box by the cursor: hover, diagnostics or signature help.
+pub struct Popup {
+    pub kind: PopupKind,
+    pub lines: Vec<StyledLine>,
+    pub scroll: usize,
+}
+
+pub use crate::picker::Menu;
+use crate::problems::Problem;
+
+/// What choosing in a picker does, by who opened it.
+pub enum MenuAction {
+    /// `beside` opens the choice in another window.
+    Locations {
+        server: usize,
+        places: Vec<Location>,
+        beside: bool,
+    },
+    CodeActions {
+        server: usize,
+        actions: Vec<Value>,
+    },
+    /// A plugin's picker: plugin `index`, its own `id`, and extra keys with the
+    /// action each reports.
+    Plugin {
+        index: usize,
+        id: u64,
+        actions: Vec<(char, String)>,
+    },
+    /// `diagnostic.list`: the server that reported each, and where it is.
+    Problems {
+        places: Vec<(usize, Location)>,
+    },
+    /// The buffer list: the file each item opens.
+    Buffers {
+        paths: Vec<std::path::PathBuf>,
+    },
+    /// Quitting would end what runs in a pane.
+    Running {
+        restart: bool,
+    },
+    /// `:session`: the session each item opens.
+    Sessions {
+        list: Vec<crate::session::Info>,
+    },
+    /// Keep the session or delete it.
+    DeleteSession {
+        info: crate::session::Info,
+    },
+    /// Save, don't save or cancel, before closing this file or quitting.
+    Unsaved {
+        quit: bool,
+    },
+    /// `find.files`: the file each item opens; several when marked.
+    Files {
+        paths: Vec<std::path::PathBuf>,
+    },
+    /// `find.grep`: each hit's file, line and column, 0-based.
+    Grep {
+        root: std::path::PathBuf,
+        tool: crate::finder::GrepTool,
+        hits: Vec<(std::path::PathBuf, usize, usize)>,
+    },
+}
+
+impl MenuAction {
+    /// The menu is a question with a few answers, not a list to look through.
+    pub(crate) fn is_question(&self) -> bool {
+        matches!(
+            self,
+            MenuAction::Unsaved { .. } | MenuAction::Running { .. } | MenuAction::DeleteSession { .. }
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Source {
+    Lsp,
+    Path,
+    Buffer,
+}
+
+#[derive(Debug, Clone)]
+pub struct CompItem {
+    pub label: String,
+    pub detail: String,
+    pub kind: &'static str,
+    pub documentation: String,
+    pub deprecated: bool,
+    pub source: Source,
+    filter: String,
+    sort: String,
+    text: String,
+    /// Where the replaced text starts, when the item says (a server's text edit).
+    edit_start: Option<usize>,
+    /// Chars after the cursor the item replaces.
+    after: usize,
+    additional: Vec<lsp::Edit>,
+    encoding: PosEncoding,
+}
+
+/// The completion menu while typing in Insert mode.
+pub struct Completion {
+    /// Where the word being completed starts.
+    pub start: usize,
+    pub items: Vec<CompItem>,
+    /// Indexes into `items` that match what is typed, best first.
+    pub shown: Vec<usize>,
+    pub selected: usize,
+    /// Tab or Shift-Tab moved the selection; until then the best match is selected.
+    moved: bool,
+    /// Show the selected item's documentation beside the menu.
+    pub docs: bool,
+    docs_cache: Option<(usize, usize, Vec<StyledLine>)>,
+    ticket: u64,
+    waiting: bool,
+    /// Requests the server turned down (it cancels one when the text changes
+    /// before it answers), asked again up to a limit.
+    retries: u8,
+    incomplete: bool,
+    /// Cursor and its server position when the last request went out.
+    req_cursor: usize,
+    req_pos: (usize, usize),
+    req_query: String,
+}
+
+#[derive(Default)]
+pub struct Ide {
+    /// The current document's language server.
+    pub server: Option<usize>,
+    pub popup: Option<Popup>,
+    pub menu: Option<Menu>,
+    pub completion: Option<Completion>,
+    /// What servers reported, for every file.
+    pub problems: crate::problems::Problems,
+    /// When a Live picker's query goes to its plugin.
+    pub(crate) query_due: Option<std::time::Instant>,
+    /// The picker's preview pane: what it shows, for how many rows, and the lines.
+    pub preview: Option<(bvm_api::Preview, usize, Vec<StyledLine>)>,
+    ticket: u64,
+    /// Signature help request ticket, so stale replies are dropped.
+    sig_ticket: u64,
+    sig_retries: u8,
+}
+
+const POPUP_WIDTH: usize = 80;
+const FORMAT_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn is_word(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// LSP's language identifiers where they differ from bvm's language names.
+fn language_id(name: &str) -> &str {
+    match name {
+        "bash" => "shellscript",
+        "tsx" => "typescriptreact",
+        "markdown_inline" => "markdown",
+        n => n,
+    }
+}
+
+fn kind_name(k: u64) -> &'static str {
+    const NAMES: [&str; 25] = [
+        "text",
+        "method",
+        "fn",
+        "constructor",
+        "field",
+        "variable",
+        "class",
+        "interface",
+        "module",
+        "property",
+        "unit",
+        "value",
+        "enum",
+        "keyword",
+        "snippet",
+        "color",
+        "file",
+        "reference",
+        "folder",
+        "enum member",
+        "constant",
+        "struct",
+        "event",
+        "operator",
+        "type param",
+    ];
+    NAMES.get((k as usize).wrapping_sub(1)).copied().unwrap_or("")
+}
+
+/// Snippet syntax as plain text, for servers that send it anyway: `${1:x}` → `x`.
+fn strip_snippet(s: &str) -> String {
+    let mut out = String::new();
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => out.extend(chars.next()),
+            '$' if chars.peek().is_some_and(char::is_ascii_digit) => {
+                while chars.peek().is_some_and(char::is_ascii_digit) {
+                    chars.next();
+                }
+            }
+            '$' if chars.peek() == Some(&'{') => {
+                chars.next();
+                while chars.peek().is_some_and(char::is_ascii_digit) {
+                    chars.next();
+                }
+                // `${1:default}` keeps the default; `${1|a,b|}` the first choice.
+                match chars.next() {
+                    Some(':') => {
+                        let mut depth = 1;
+                        for c in chars.by_ref() {
+                            match c {
+                                '{' => depth += 1,
+                                '}' => {
+                                    depth -= 1;
+                                    if depth == 0 {
+                                        break;
+                                    }
+                                }
+                                _ => {}
+                            }
+                            out.push(c);
+                        }
+                    }
+                    Some('|') => {
+                        let mut first = true;
+                        for c in chars.by_ref() {
+                            match c {
+                                '}' => break,
+                                ',' | '|' => first = false,
+                                c if first => out.push(c),
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// How well `pattern` matches `text`: its chars in order, case ignored. Higher
+/// is better; `None` when they don't all appear.
+pub fn fuzzy_score(pattern: &str, text: &str) -> Option<i64> {
+    if pattern.is_empty() {
+        return Some(0);
+    }
+    let p: Vec<char> = pattern.chars().collect();
+    let mut score = 0i64;
+    let mut pi = 0;
+    let mut last: Option<usize> = None;
+    let mut prev = ' ';
+    let mut len = 0;
+    for (i, tc) in text.chars().enumerate() {
+        len = i + 1;
+        if pi < p.len() && tc.to_lowercase().eq(p[pi].to_lowercase()) {
+            score += 10;
+            if tc == p[pi] {
+                score += 1;
+            }
+            if last.is_some_and(|l| l + 1 == i) {
+                score += 8;
+            }
+            if i == 0 {
+                score += 20;
+            } else if !is_word(prev) || (prev.is_lowercase() && tc.is_uppercase()) {
+                score += 6;
+            }
+            last = Some(i);
+            pi += 1;
+        }
+        prev = tc;
+    }
+    (pi == p.len()).then(|| score - (len as i64 - p.len() as i64).min(15))
+}
+
+/// Line differences between `a` and `b` as (a_start, a_end, b_start, b_end)
+/// ranges to replace, found with Myers' algorithm. Past `max_d` differences it
+/// gives one range covering everything between the common start and end.
+pub fn diff_lines(a: &[&str], b: &[&str], max_d: usize) -> Vec<(usize, usize, usize, usize)> {
+    let mut pre = 0;
+    while pre < a.len() && pre < b.len() && a[pre] == b[pre] {
+        pre += 1;
+    }
+    let mut suf = 0;
+    while suf < a.len() - pre && suf < b.len() - pre && a[a.len() - 1 - suf] == b[b.len() - 1 - suf] {
+        suf += 1;
+    }
+    let (a2, b2) = (&a[pre..a.len() - suf], &b[pre..b.len() - suf]);
+    if a2.is_empty() && b2.is_empty() {
+        return Vec::new();
+    }
+    match myers(a2, b2, max_d) {
+        Some(hunks) => hunks
+            .into_iter()
+            .map(|(a0, a1, b0, b1)| (a0 + pre, a1 + pre, b0 + pre, b1 + pre))
+            .collect(),
+        None => vec![(pre, a.len() - suf, pre, b.len() - suf)],
+    }
+}
+
+fn myers(a: &[&str], b: &[&str], max_d: usize) -> Option<Vec<(usize, usize, usize, usize)>> {
+    let (n, m) = (a.len() as isize, b.len() as isize);
+    let limit = ((n + m) as usize).min(max_d) as isize;
+    let off = limit + 1;
+    let mut v = vec![0isize; 2 * limit as usize + 3];
+    let mut trace: Vec<Vec<isize>> = Vec::new();
+    let at = |k: isize| (k + off) as usize;
+    let mut done = None;
+    'outer: for d in 0..=limit {
+        trace.push(v.clone());
+        let mut k = -d;
+        while k <= d {
+            let mut x = if k == -d || (k != d && v[at(k - 1)] < v[at(k + 1)]) {
+                v[at(k + 1)]
+            } else {
+                v[at(k - 1)] + 1
+            };
+            let mut y = x - k;
+            while x < n && y < m && a[x as usize] == b[y as usize] {
+                x += 1;
+                y += 1;
+            }
+            v[at(k)] = x;
+            if x >= n && y >= m {
+                done = Some(d);
+                break 'outer;
+            }
+            k += 2;
+        }
+    }
+    let total = done?;
+    // Walk back through the saved rows to find the lines both sides share.
+    let (mut x, mut y) = (n, m);
+    let mut same = Vec::new();
+    for d in (0..=total).rev() {
+        let v = &trace[d as usize];
+        let k = x - y;
+        let prev_k = if k == -d || (k != d && v[at(k - 1)] < v[at(k + 1)]) {
+            k + 1
+        } else {
+            k - 1
+        };
+        let prev_x = v[at(prev_k)];
+        let prev_y = prev_x - prev_k;
+        while x > prev_x && y > prev_y {
+            x -= 1;
+            y -= 1;
+            same.push((x as usize, y as usize));
+        }
+        if d > 0 {
+            x = prev_x;
+            y = prev_y;
+        }
+    }
+    same.reverse();
+    let mut hunks = Vec::new();
+    let (mut pa, mut pb) = (0, 0);
+    for (x, y) in same {
+        if x > pa || y > pb {
+            hunks.push((pa, x, pb, y));
+        }
+        pa = x + 1;
+        pb = y + 1;
+    }
+    if pa < a.len() || pb < b.len() {
+        hunks.push((pa, a.len(), pb, b.len()));
+    }
+    Some(hunks)
+}
+
+/// Makes `doc` read `new` (a whole file, as [`Document::full_text`] gives it)
+/// by replacing only the lines that differ, so marks, diagnostics and `cursor`
+/// stay put around them. Returns how many line ranges changed.
+pub fn replace_minimal(doc: &mut Document, new: &str, cursor: &mut usize) -> usize {
+    let new = if doc.has_final_newline() {
+        new.strip_suffix('\n').unwrap_or(new)
+    } else {
+        new
+    };
+    let old = doc.text.to_string();
+    if old == new {
+        return 0;
+    }
+    let a: Vec<&str> = old.split('\n').collect();
+    let b: Vec<&str> = new.split('\n').collect();
+    let hunks = diff_lines(&a, &b, 1000);
+    // Where the cursor's line ends up: shifted past hunks above it, or kept at
+    // the same offset into a hunk it was inside. Its column stays.
+    let (line, col) = {
+        let p = (*cursor).min(doc.text.len_chars());
+        let l = doc.line_of(p);
+        (l, p - doc.line_start(l))
+    };
+    let mut new_line = None;
+    let mut delta: isize = 0;
+    for &(a0, a1, b0, b1) in &hunks {
+        if a1 <= line {
+            delta += (b1 - b0) as isize - (a1 - a0) as isize;
+        } else if a0 <= line {
+            new_line = Some(b0 + (line - a0).min((b1 - b0).saturating_sub(1)));
+            break;
+        } else {
+            break;
+        }
+    }
+    let target = new_line.unwrap_or_else(|| (line as isize + delta).max(0) as usize);
+    let len_lines = a.len();
+    for &(a0, a1, b0, b1) in hunks.iter().rev() {
+        let lines = &b[b0..b1];
+        if a1 < len_lines {
+            let start = doc.line_start(a0);
+            let end = doc.line_start(a1);
+            doc.remove(start, end);
+            let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+            doc.insert(start, &text);
+        } else if a0 > 0 {
+            // Up to the end: take the newline before the range with it.
+            let start = if a0 >= len_lines {
+                doc.text.len_chars() // only adding lines after the last
+            } else {
+                doc.line_start(a0) - 1
+            };
+            doc.remove(start, doc.text.len_chars());
+            let text: String = lines.iter().map(|l| format!("\n{l}")).collect();
+            doc.insert(start, &text);
+        } else {
+            doc.remove(0, doc.text.len_chars());
+            doc.insert(0, &lines.join("\n"));
+        }
+    }
+    let target = target.min(doc.len_lines() - 1);
+    *cursor = doc.line_start(target) + col.min(doc.line_len(target));
+    hunks.len()
+}
+
+/// Runs a formatter: the text goes to its stdin, the result comes from stdout.
+/// `{file}` in its arguments becomes the file's path.
+pub fn run_formatter(cmd: &Command, text: &str, file: Option<&Path>, tool_path: &[PathBuf]) -> Result<String, String> {
+    use std::io::{Read, Write};
+    use std::process::Stdio;
+    let program = crate::languages::find_program(&cmd.command, tool_path)
+        .ok_or_else(|| format!("{}: not found on PATH", cmd.command))?;
+    let file_str = file.map(|f| f.display().to_string()).unwrap_or_default();
+    let args: Vec<String> = cmd.args.iter().map(|a| a.replace("{file}", &file_str)).collect();
+    let dir = file
+        .and_then(Path::parent)
+        .filter(|d| !d.as_os_str().is_empty())
+        .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+    let mut child = std::process::Command::new(program)
+        .args(&args)
+        .current_dir(dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("{}: {e}", cmd.command))?;
+    let mut stdin = child.stdin.take().expect("piped");
+    let input = text.to_string();
+    let writer = std::thread::spawn(move || {
+        let _ = stdin.write_all(input.as_bytes());
+    });
+    let mut out = child.stdout.take().expect("piped");
+    let mut err = child.stderr.take().expect("piped");
+    let reader = std::thread::spawn(move || {
+        let mut s = Vec::new();
+        let _ = out.read_to_end(&mut s);
+        s
+    });
+    let err_reader = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = err.read_to_string(&mut s);
+        s
+    });
+    let until = Instant::now() + FORMAT_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) if Instant::now() < until => std::thread::sleep(Duration::from_millis(5)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("{} took too long", cmd.command));
+            }
+        }
+    };
+    let _ = writer.join();
+    let stdout = reader.join().unwrap_or_default();
+    let stderr = err_reader.join().unwrap_or_default();
+    if !status.success() {
+        let first = stderr.lines().find(|l| !l.trim().is_empty()).unwrap_or("failed");
+        return Err(format!("{}: {first}", cmd.command));
+    }
+    String::from_utf8(stdout).map_err(|_| format!("{}: output is not UTF-8", cmd.command))
+}
+
+/// Which chars of a markdown line are markup to leave out when showing it:
+/// emphasis markers, inline code backticks, link brackets and targets, and
+/// escaping backslashes. The text they wrap stays.
+pub fn hidden_markup(line: &str) -> Vec<bool> {
+    let c: Vec<char> = line.chars().collect();
+    let n = c.len();
+    let mut hide = vec![false; n];
+    let mut code = vec![false; n];
+    // Inline code first: nothing inside it is markup.
+    let mut i = 0;
+    while i < n {
+        if c[i] == '`' {
+            let run = c[i..].iter().take_while(|x| **x == '`').count();
+            let close = (i + run..n.saturating_sub(run - 1))
+                .find(|&j| c[j..j + run].iter().all(|x| *x == '`') && c.get(j + run) != Some(&'`') && c[j - 1] != '`');
+            if let Some(j) = close {
+                hide[i..i + run].iter_mut().for_each(|h| *h = true);
+                hide[j..j + run].iter_mut().for_each(|h| *h = true);
+                code[i..j + run].iter_mut().for_each(|h| *h = true);
+                i = j + run;
+                continue;
+            }
+            i += run;
+            continue;
+        }
+        i += 1;
+    }
+    let free = |k: usize, hide: &[bool]| !code[k] && !hide[k];
+    // Escapes.
+    for k in 0..n.saturating_sub(1) {
+        if c[k] == '\\' && c[k + 1].is_ascii_punctuation() && free(k, &hide) {
+            hide[k] = true;
+        }
+    }
+    // Links: [text](target).
+    let mut k = 0;
+    while k < n {
+        if c[k] == '[' && free(k, &hide) {
+            if let Some(close) = (k + 1..n).find(|&j| c[j] == ']' && free(j, &hide)) {
+                if c.get(close + 1) == Some(&'(') {
+                    if let Some(end) = (close + 2..n).find(|&j| c[j] == ')') {
+                        hide[k] = true;
+                        hide[close..=end].iter_mut().for_each(|h| *h = true);
+                        k = end + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        k += 1;
+    }
+    // Emphasis: ** __ * _ in pairs; `_` only at word edges, so snake_case stays.
+    for marker in ["**", "__", "*", "_"] {
+        let m: Vec<char> = marker.chars().collect();
+        let len = m.len();
+        let at =
+            |k: usize, hide: &[bool]| k + len <= n && c[k..k + len] == m[..] && (k..k + len).all(|x| free(x, hide));
+        let mut k = 0;
+        while k < n {
+            let opens = at(k, &hide)
+                && c.get(k + len).is_some_and(|x| !x.is_whitespace())
+                && (m[0] != '_' || k == 0 || !is_word(c[k - 1]));
+            if opens {
+                let close = (k + len + 1..n).find(|&j| {
+                    at(j, &hide)
+                        && !c[j - 1].is_whitespace()
+                        && (m[0] != '_' || c.get(j + len).is_none_or(|x| !is_word(*x)))
+                });
+                if let Some(j) = close {
+                    hide[k..k + len].iter_mut().for_each(|h| *h = true);
+                    hide[j..j + len].iter_mut().for_each(|h| *h = true);
+                    k = j + len;
+                    continue;
+                }
+            }
+            k += 1;
+        }
+    }
+    hide
+}
+
+pub(crate) fn rel_path(p: &Path) -> String {
+    let cwd = std::env::current_dir().ok();
+    match cwd.as_deref().and_then(|c| p.strip_prefix(c).ok()) {
+        Some(r) => r.display().to_string(),
+        None => {
+            let s = p.display().to_string();
+            match std::env::var("HOME") {
+                Ok(h) if s.starts_with(&h) => format!("~{}", &s[h.len()..]),
+                _ => s,
+            }
+        }
+    }
+}
+
+/// Splits a line into pieces no wider than `width` cells, at spaces where it
+/// can and inside a word only when one is wider than the line.
+pub(crate) fn wrap(line: StyledLine, width: usize) -> Vec<StyledLine> {
+    use unicode_width::UnicodeWidthChar;
+    let width = width.max(1);
+    let w = |c: char| c.width().unwrap_or(0);
+    let mut lines: Vec<Vec<(char, Style)>> = Vec::new();
+    let mut cur: Vec<(char, Style)> = Vec::new();
+    let mut used = 0;
+    for (text, style) in line {
+        for c in text.chars() {
+            if used + w(c) > width && !cur.is_empty() {
+                match cur.iter().rposition(|(ch, _)| *ch == ' ').filter(|&i| i > 0) {
+                    Some(sp) => {
+                        let rest = cur.split_off(sp + 1);
+                        cur.truncate(sp);
+                        lines.push(std::mem::replace(&mut cur, rest));
+                    }
+                    None => lines.push(std::mem::take(&mut cur)),
+                }
+                used = cur.iter().map(|(ch, _)| w(*ch)).sum();
+            }
+            cur.push((c, style));
+            used += w(c);
+        }
+    }
+    lines.push(cur);
+    lines
+        .into_iter()
+        .map(|cells| {
+            let mut runs: StyledLine = Vec::new();
+            for (c, st) in cells {
+                match runs.last_mut() {
+                    Some((t, s)) if *s == st => t.push(c),
+                    _ => runs.push((c.to_string(), st)),
+                }
+            }
+            runs
+        })
+        .collect()
+}
+
+impl Editor {
+    // ---- keeping servers in step ----------------------------------------------
+
+    fn current_uri(&self) -> Option<String> {
+        self.doc.path.as_deref().map(lsp::path_to_uri)
+    }
+
+    /// Finds or starts the language server for the current document.
+    pub(crate) fn lsp_attach(&mut self) {
+        self.ide.server = None;
+        let (Some(rt), Some(lang), Some(path)) = (self.runtime.clone(), self.language.clone(), self.doc.path.clone())
+        else {
+            return;
+        };
+        let Some(lang) = rt.languages.get(&lang).cloned() else {
+            return;
+        };
+        match self.lsp.server_for(&lang, &path) {
+            Ok(id) => self.ide.server = id,
+            Err(e) => self.error(e),
+        }
+        self.lsp_sync();
+    }
+
+    /// Sends what servers haven't seen: `didOpen` for the current document once
+    /// its server is ready, `didChange` for edits in any document they have open.
+    pub fn lsp_sync(&mut self) {
+        // A previewed `:s` is taken back before it is ever sent.
+        if self.sub_preview.is_some() {
+            return;
+        }
+        if let Some(id) = self.ide.server {
+            let uri = self.current_uri();
+            let lang = self.language.clone().unwrap_or_default();
+            if let (Some(server), Some(uri)) = (self.lsp.get(id), uri) {
+                if server.ready {
+                    match server.open.get(&uri).copied() {
+                        None => {
+                            self.doc.lsp_encoding = Some(server.encoding);
+                            self.doc.take_lsp_changes();
+                            // Known from before it was open, until the server sends them again.
+                            if let Some(path) = lsp::uri_to_path(&uri) {
+                                let known = self.ide.problems.get(&path).iter();
+                                self.doc.diagnostics = known.map(|p| p.in_doc(&self.doc, server.encoding)).collect();
+                                self.doc.diagnostics.sort_by_key(|d| (d.start, d.severity));
+                            }
+                            server.open.insert(uri.clone(), (self.doc.id, 0));
+                            server.notify(
+                                "textDocument/didOpen",
+                                json!({"textDocument": {
+                                    "uri": uri,
+                                    "languageId": language_id(&lang),
+                                    "version": 0,
+                                    "text": self.doc.full_text(),
+                                }}),
+                            );
+                        }
+                        // The file was read again (`:e!`): send all of it.
+                        Some((doc_id, version)) if doc_id != self.doc.id => {
+                            self.doc.lsp_encoding = Some(server.encoding);
+                            self.doc.take_lsp_changes();
+                            server.open.insert(uri.clone(), (self.doc.id, version + 1));
+                            server.notify(
+                                "textDocument/didChange",
+                                json!({
+                                    "textDocument": {"uri": uri, "version": version + 1},
+                                    "contentChanges": [{"text": self.doc.full_text()}],
+                                }),
+                            );
+                        }
+                        Some(_) => {}
+                    }
+                }
+            }
+        }
+        let docs = std::iter::once(&mut self.doc).chain(self.parked.iter_mut().map(|p| &mut p.doc));
+        for doc in docs {
+            if doc.lsp_encoding.is_none() {
+                continue;
+            }
+            let changes = doc.take_lsp_changes();
+            if changes.is_empty() {
+                continue;
+            }
+            let Some(uri) = doc.path.as_deref().map(lsp::path_to_uri) else {
+                continue;
+            };
+            let Some(server) = self
+                .lsp
+                .servers
+                .iter_mut()
+                .flatten()
+                .find(|s| s.open.get(&uri).is_some_and(|(id, _)| *id == doc.id))
+            else {
+                continue;
+            };
+            let entry = server.open.get_mut(&uri).expect("found above");
+            entry.1 += 1;
+            let version = entry.1;
+            let content: Vec<Value> = changes
+                .into_iter()
+                .map(|c| {
+                    json!({
+                        "range": {"start": lsp::pos_json(c.start), "end": lsp::pos_json(c.end)},
+                        "text": c.text,
+                    })
+                })
+                .collect();
+            server.notify(
+                "textDocument/didChange",
+                json!({"textDocument": {"uri": uri, "version": version}, "contentChanges": content}),
+            );
+        }
+    }
+
+    pub(crate) fn lsp_did_save(&mut self) {
+        self.search_again();
+        if let Some(uri) = self.current_uri() {
+            self.lsp_saved(&uri);
+        }
+    }
+
+    /// Tells the server that has `uri` open that its text is what's on disk.
+    pub(crate) fn lsp_saved(&mut self, uri: &str) {
+        for server in self.lsp.servers.iter_mut().flatten() {
+            if server.open.contains_key(uri) {
+                server.notify("textDocument/didSave", json!({"textDocument": {"uri": uri}}));
+            }
+        }
+    }
+
+    /// One message from a language server, from the main loop.
+    pub fn handle_lsp(&mut self, incoming: Incoming) {
+        for event in self.lsp.receive(incoming) {
+            match event {
+                Event::Ready { server } => {
+                    if self.ide.server == Some(server) {
+                        self.lsp_sync();
+                    }
+                }
+                Event::Reply {
+                    server,
+                    pending,
+                    result,
+                } => self.on_reply(server, pending, result),
+                Event::Diagnostics {
+                    server,
+                    uri,
+                    diagnostics,
+                } => self.on_diagnostics(server, &uri, &diagnostics),
+                Event::ApplyEdit { server, id, edit } => {
+                    let enc = self.lsp.get(server).map_or(PosEncoding::Utf16, |s| s.encoding);
+                    let applied = self.apply_workspace_edit(&edit, enc).is_ok();
+                    self.lsp_sync();
+                    if let Some(s) = self.lsp.get(server) {
+                        s.reply(id, json!({"applied": applied}));
+                    }
+                }
+                Event::Message { error, text } => {
+                    if error {
+                        self.error(text);
+                    } else {
+                        self.info(text);
+                    }
+                }
+                Event::Exited {
+                    server,
+                    name,
+                    language,
+                    early,
+                } => {
+                    self.ide.problems.remove_server(server);
+                    for doc in std::iter::once(&mut self.doc).chain(self.parked.iter_mut().map(|p| &mut p.doc)) {
+                        doc.lsp_encoding = None;
+                    }
+                    if self.ide.server == Some(server) {
+                        self.ide.server = None;
+                        self.doc.diagnostics.clear();
+                        self.ide.completion = None;
+                        let log = self.lsp.log_dir.as_ref().map(|d| d.join(format!("{language}.log")));
+                        // A server that dies while starting usually says why last.
+                        let last = log
+                            .as_ref()
+                            .and_then(|p| std::fs::read_to_string(p).ok())
+                            .and_then(|t| t.lines().rev().find(|l| !l.trim().is_empty()).map(str::to_string));
+                        let at = log.map_or(String::new(), |p| format!(" (log: {})", rel_path(&p)));
+                        match (early, last) {
+                            (true, Some(line)) => self.error(format!("{name} failed to start: {}", line.trim())),
+                            _ => self.error(format!("{name} stopped{at}; :lsp restart starts it again")),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn on_diagnostics(&mut self, server: usize, uri: &str, list: &[Value]) {
+        let list: Vec<Problem> = list.iter().filter_map(Problem::parse).collect();
+        if let Some(path) = lsp::uri_to_path(uri) {
+            self.ide.problems.set(server, path, &list);
+        }
+        let docs = std::iter::once(&mut self.doc).chain(self.parked.iter_mut().map(|p| &mut p.doc));
+        for doc in docs {
+            if doc.path.as_deref().map(lsp::path_to_uri).as_deref() != Some(uri) {
+                continue;
+            }
+            let enc = doc.lsp_encoding.unwrap_or(PosEncoding::Utf16);
+            let mut out: Vec<Diagnostic> = list.iter().map(|p| p.in_doc(doc, enc)).collect();
+            out.sort_by_key(|d| (d.start, d.severity));
+            doc.diagnostics = out;
+            return;
+        }
+    }
+
+    // ---- requests -------------------------------------------------------------
+
+    /// The current document's server, if it is up and offers `cap`.
+    fn ready_server(&mut self, cap: &str, what: &str) -> Result<usize, String> {
+        let lang = self.language.clone().unwrap_or_else(|| "this file".into());
+        let id = self
+            .ide
+            .server
+            .ok_or_else(|| format!("no language server for {lang}"))?;
+        let server = self
+            .lsp
+            .get(id)
+            .ok_or_else(|| format!("no language server for {lang}"))?;
+        if !server.ready {
+            return Err(format!("{} is still starting", server.name));
+        }
+        if !server.supports(cap) {
+            return Err(format!("{} doesn't offer {what}", server.name));
+        }
+        Ok(id)
+    }
+
+    /// `textDocument` and `position` for the cursor, in the server's encoding.
+    fn cursor_params(&self, server: usize) -> Option<Value> {
+        let enc = self.lsp.servers.get(server)?.as_ref()?.encoding;
+        let (l, c) = self.doc.lsp_position(self.cursor, enc);
+        Some(json!({
+            "textDocument": {"uri": self.current_uri()?},
+            "position": lsp::pos_json((l, c)),
+        }))
+    }
+
+    fn request(&mut self, cap: &str, what: &str, method: &str, extra: Value, pending: Pending) -> Option<usize> {
+        self.lsp_sync();
+        let id = match self.ready_server(cap, what) {
+            Ok(id) => id,
+            Err(e) => {
+                self.error(e);
+                return None;
+            }
+        };
+        let mut params = self.cursor_params(id)?;
+        if let (Some(p), Value::Object(extra)) = (params.as_object_mut(), extra) {
+            p.extend(extra);
+        }
+        self.lsp.get(id)?.request(method, params, pending);
+        Some(id)
+    }
+
+    /// Named actions from key bindings: `lsp.*` and `diagnostic.*`.
+    pub(crate) fn ide_action(&mut self, name: &str) {
+        if matches!(self.mode, Mode::Visual(_)) && name != "lsp.code_action" {
+            self.mode = Mode::Normal;
+        }
+        match name {
+            "lsp.definition" => {
+                self.request(
+                    "definitionProvider",
+                    "go to definition",
+                    "textDocument/definition",
+                    json!({}),
+                    Pending::Goto {
+                        what: "definition",
+                        beside: false,
+                    },
+                );
+            }
+            "lsp.definition_beside" => {
+                self.request(
+                    "definitionProvider",
+                    "go to definition",
+                    "textDocument/definition",
+                    json!({}),
+                    Pending::Goto {
+                        what: "definition",
+                        beside: true,
+                    },
+                );
+            }
+            "lsp.declaration" => {
+                self.request(
+                    "declarationProvider",
+                    "go to declaration",
+                    "textDocument/declaration",
+                    json!({}),
+                    Pending::Goto {
+                        what: "declaration",
+                        beside: false,
+                    },
+                );
+            }
+            "lsp.type_definition" => {
+                self.request(
+                    "typeDefinitionProvider",
+                    "go to type definition",
+                    "textDocument/typeDefinition",
+                    json!({}),
+                    Pending::Goto {
+                        what: "type definition",
+                        beside: false,
+                    },
+                );
+            }
+            "lsp.implementation" => {
+                self.request(
+                    "implementationProvider",
+                    "go to implementation",
+                    "textDocument/implementation",
+                    json!({}),
+                    Pending::Goto {
+                        what: "implementation",
+                        beside: false,
+                    },
+                );
+            }
+            "lsp.hover" => {
+                self.request(
+                    "hoverProvider",
+                    "hover",
+                    "textDocument/hover",
+                    json!({}),
+                    Pending::Hover,
+                );
+            }
+            "lsp.references" => {
+                self.request(
+                    "referencesProvider",
+                    "references",
+                    "textDocument/references",
+                    json!({"context": {"includeDeclaration": true}}),
+                    Pending::References,
+                );
+            }
+            "lsp.rename" => {
+                let word = self.word_at_cursor().unwrap_or_default();
+                self.open_cmdline(':', format!("rename {word}"), None, None);
+            }
+            "lsp.code_action" => self.code_action(),
+            "lsp.signature_help" => self.signature_help(None),
+            "lsp.format" => self.format(),
+            "diagnostic.next" => self.diagnostic_jump(true),
+            "diagnostic.prev" => self.diagnostic_jump(false),
+            "diagnostic.float" => self.diagnostic_float(),
+            "diagnostic.list" => self.problem_list(),
+            _ => self.error(format!("no action called {name}")),
+        }
+    }
+
+    fn word_at_cursor(&self) -> Option<String> {
+        let line = self.line();
+        let start = self.doc.line_start(line);
+        let chars = self.line_chars(line);
+        let col = self.col().min(chars.len().saturating_sub(1));
+        if !chars.get(col).copied().is_some_and(is_word) {
+            return None;
+        }
+        let mut s = col;
+        while s > 0 && is_word(chars[s - 1]) {
+            s -= 1;
+        }
+        let mut e = col;
+        while e < chars.len() && is_word(chars[e]) {
+            e += 1;
+        }
+        Some(self.doc.text.slice(start + s..start + e).to_string())
+    }
+
+    /// `:rename {name}`.
+    pub(crate) fn rename(&mut self, new_name: &str) {
+        if new_name.is_empty() {
+            return self.error("rename to what? :rename {new name}");
+        }
+        self.request(
+            "renameProvider",
+            "rename",
+            "textDocument/rename",
+            json!({"newName": new_name}),
+            Pending::Rename,
+        );
+    }
+
+    fn code_action(&mut self) {
+        let range = match self.mode {
+            Mode::Visual(kind) => {
+                let (s, e) = match self.visual_region(kind) {
+                    crate::ops::Region::Chars(s, e) => (s, e),
+                    crate::ops::Region::Lines(a, b) => (self.doc.line_start(a), self.line_end(b)),
+                    crate::ops::Region::Block { first, last, .. } => (self.doc.line_start(first), self.line_end(last)),
+                };
+                self.mode = Mode::Normal;
+                (s, e)
+            }
+            _ => self.selection().unwrap_or((self.cursor, self.cursor)),
+        };
+        let Some(id) = self.ide.server else {
+            return self.error(format!(
+                "no language server for {}",
+                self.language.as_deref().unwrap_or("this file")
+            ));
+        };
+        let enc = self.lsp.get(id).map_or(PosEncoding::Utf16, |s| s.encoding);
+        let line_of = |p| self.doc.line_of(p);
+        let (l0, l1) = (line_of(range.0), line_of(range.1));
+        // Diagnostics on the lines touched go along, so quick fixes for them show.
+        let diags: Vec<Value> = self
+            .doc
+            .diagnostics
+            .iter()
+            .filter(|d| line_of(d.start) <= l1 && line_of(d.end) >= l0)
+            .map(|d| {
+                let mut v = json!({
+                    "range": {
+                        "start": lsp::pos_json(self.doc.lsp_position(d.start, enc)),
+                        "end": lsp::pos_json(self.doc.lsp_position(d.end, enc)),
+                    },
+                    "severity": d.severity,
+                    "message": d.message,
+                });
+                if let Some(s) = &d.source {
+                    v["source"] = json!(s);
+                }
+                if let Some(c) = &d.code {
+                    v["code"] = json!(c);
+                }
+                v
+            })
+            .collect();
+        let range = json!({
+            "start": lsp::pos_json(self.doc.lsp_position(range.0, enc)),
+            "end": lsp::pos_json(self.doc.lsp_position(range.1, enc)),
+        });
+        self.request(
+            "codeActionProvider",
+            "code actions",
+            "textDocument/codeAction",
+            json!({"range": range, "context": {"diagnostics": diags, "triggerKind": 1}}),
+            Pending::CodeAction,
+        );
+    }
+
+    /// Asks for signature help; `trigger` is the char just typed, if that's why.
+    fn signature_help(&mut self, trigger: Option<char>) {
+        self.ide.sig_retries = 0;
+        self.signature_request(trigger);
+    }
+
+    fn signature_request(&mut self, trigger: Option<char>) {
+        self.ide.sig_ticket += 1;
+        let ticket = self.ide.sig_ticket;
+        let context = match trigger {
+            Some(c) => json!({"triggerKind": 2, "triggerCharacter": c.to_string(),
+                "isRetrigger": self.ide.popup.as_ref().is_some_and(|p| p.kind == PopupKind::Signature)}),
+            None => json!({"triggerKind": 1, "isRetrigger": false}),
+        };
+        if trigger.is_some() {
+            // Typed, not asked for: stay quiet when the server can't.
+            self.lsp_sync();
+            let Ok(id) = self.ready_server("signatureHelpProvider", "signature help") else {
+                return;
+            };
+            let Some(mut params) = self.cursor_params(id) else {
+                return;
+            };
+            params["context"] = context;
+            if let Some(s) = self.lsp.get(id) {
+                s.cancel_like(|p| matches!(p, Pending::SignatureHelp { .. }));
+                s.request("textDocument/signatureHelp", params, Pending::SignatureHelp { ticket });
+            }
+        } else {
+            self.request(
+                "signatureHelpProvider",
+                "signature help",
+                "textDocument/signatureHelp",
+                json!({"context": context}),
+                Pending::SignatureHelp { ticket },
+            );
+        }
+    }
+
+    /// `<leader>fm`: the language's formatter command, else the server's formatting.
+    pub(crate) fn format(&mut self) {
+        let lang = self
+            .language
+            .clone()
+            .and_then(|l| self.runtime.as_ref()?.languages.get(&l).cloned());
+        if let Some(cmd) = lang.as_ref().and_then(|l| l.formatter.clone()) {
+            match run_formatter(
+                &cmd,
+                &self.doc.full_text(),
+                self.doc.path.as_deref(),
+                &self.lsp.tool_path,
+            ) {
+                Ok(out) => self.set_text_minimal(&out, &cmd.command),
+                Err(e) => self.error(e),
+            }
+            return;
+        }
+        let (doc_id, version) = (self.doc.id, self.doc.version);
+        let opts = json!({"options": {"tabSize": self.opts.shiftwidth, "insertSpaces": self.opts.expandtab}});
+        self.lsp_sync();
+        match self.ready_server("documentFormattingProvider", "formatting") {
+            Ok(id) => {
+                let Some(uri) = self.current_uri() else { return };
+                let mut params = opts;
+                params["textDocument"] = json!({"uri": uri});
+                if let Some(s) = self.lsp.get(id) {
+                    s.request(
+                        "textDocument/formatting",
+                        params,
+                        Pending::Formatting { doc_id, version },
+                    );
+                }
+            }
+            Err(e) => {
+                let name = lang.map_or("this file".to_string(), |l| l.name);
+                self.error(format!("no formatter for {name}: {e}"));
+            }
+        }
+    }
+
+    /// Before writing: run the formatter when the language asks for it.
+    pub(crate) fn format_before_save(&mut self) {
+        let lang = self
+            .language
+            .clone()
+            .and_then(|l| self.runtime.as_ref()?.languages.get(&l).cloned());
+        let Some(lang) = lang.filter(|l| l.format_on_save) else {
+            return;
+        };
+        let Some(cmd) = lang.formatter else { return };
+        match run_formatter(
+            &cmd,
+            &self.doc.full_text(),
+            self.doc.path.as_deref(),
+            &self.lsp.tool_path,
+        ) {
+            Ok(out) => {
+                self.doc.begin(self.cursor);
+                let mut cursor = self.cursor;
+                replace_minimal(&mut self.doc, &out, &mut cursor);
+                self.doc.commit();
+                self.set_cursor(cursor);
+            }
+            // Saving still goes ahead; the message says why it wasn't formatted.
+            Err(e) => self.error(e),
+        }
+    }
+
+    /// Replaces the text with `new`, one undo step, changing only lines that differ.
+    pub(crate) fn set_text_minimal(&mut self, new: &str, by: &str) {
+        self.doc.commit();
+        self.doc.begin(self.cursor);
+        let mut cursor = self.cursor;
+        let n = replace_minimal(&mut self.doc, new, &mut cursor);
+        self.doc.commit();
+        self.set_cursor(cursor);
+        if n == 0 {
+            self.info(format!("{by}: already formatted"));
+        } else {
+            self.info(format!("formatted by {by}"));
+        }
+    }
+
+    fn diagnostic_jump(&mut self, forward: bool) {
+        let diags = &self.doc.diagnostics;
+        if diags.is_empty() {
+            return self.info("no diagnostics");
+        }
+        // Wraps around the file.
+        let target = if forward {
+            diags.iter().find(|d| d.start > self.cursor).or(diags.first())
+        } else {
+            diags.iter().rev().find(|d| d.start < self.cursor).or(diags.last())
+        };
+        let Some(d) = target.cloned() else { return };
+        self.push_jump();
+        self.set_cursor(d.start);
+        let label = ["error", "warning", "info", "hint"][d.severity as usize - 1];
+        let first = d.message.lines().next().unwrap_or("").to_string();
+        let text = format!("{label}: {first}");
+        if d.severity == 1 {
+            self.error(text);
+        } else {
+            self.info(text);
+        }
+    }
+
+    fn diagnostic_float(&mut self) {
+        let line = self.line();
+        let here: Vec<Diagnostic> = self
+            .doc
+            .diagnostics
+            .iter()
+            .filter(|d| self.doc.line_of(d.start) <= line && self.doc.line_of(d.end) >= line)
+            .cloned()
+            .collect();
+        if here.is_empty() {
+            return self.info("no diagnostics on this line");
+        }
+        self.ide.popup = Some(Popup {
+            kind: PopupKind::Diagnostics,
+            lines: self.diagnostic_lines(&here),
+            scroll: 0,
+        });
+    }
+
+    /// Diagnostics as a popup shows them.
+    pub(crate) fn diagnostic_lines(&self, diags: &[Diagnostic]) -> Vec<StyledLine> {
+        let base = self.popup_style();
+        let width = self.popup_width();
+        let mut lines = Vec::new();
+        for d in diags {
+            let key = [
+                "diagnostic.error",
+                "diagnostic.warning",
+                "diagnostic.info",
+                "diagnostic.hint",
+            ][d.severity as usize - 1];
+            let mut style = base;
+            if let Some(fg) = self.theme.ui(key).fg {
+                style = style.fg(fg);
+            }
+            let tail = match (&d.source, &d.code) {
+                (Some(s), Some(c)) => format!(" [{s} {c}]"),
+                (Some(s), None) => format!(" [{s}]"),
+                (None, Some(c)) => format!(" [{c}]"),
+                (None, None) => String::new(),
+            };
+            for (i, text) in d.message.lines().enumerate() {
+                let mut l = vec![(text.to_string(), style)];
+                if i == 0 && d.message.lines().count() == 1 {
+                    l.push((tail.clone(), base.add_modifier(Modifier::DIM)));
+                }
+                lines.extend(wrap(l, width));
+            }
+            if d.message.lines().count() > 1 && !tail.is_empty() {
+                lines.push(vec![(tail.trim_start().to_string(), base.add_modifier(Modifier::DIM))]);
+            }
+        }
+        lines
+    }
+
+    // ---- replies --------------------------------------------------------------
+
+    fn on_reply(&mut self, server: usize, pending: Pending, result: Result<Value, String>) {
+        let name = self.lsp.get(server).map_or(String::new(), |s| s.name.clone());
+        let enc = self.lsp.get(server).map_or(PosEncoding::Utf16, |s| s.encoding);
+        let value = match result {
+            Ok(v) => v,
+            Err(e) => {
+                // A server may drop a completion request when the text changes
+                // before it answers ("content modified"): ask again.
+                if let Pending::Completion { ticket } = pending {
+                    let again = self
+                        .ide
+                        .completion
+                        .as_mut()
+                        .filter(|m| m.ticket == ticket && m.retries < 3);
+                    if let Some(m) = again {
+                        m.retries += 1;
+                        m.waiting = false;
+                        self.request_completion(None);
+                    }
+                    return;
+                }
+                if let Pending::SignatureHelp { ticket } = pending {
+                    if ticket == self.ide.sig_ticket && self.ide.sig_retries < 3 && self.mode == Mode::Insert {
+                        self.ide.sig_retries += 1;
+                        let typed = self.doc.char_at(self.cursor.saturating_sub(1)).unwrap_or(',');
+                        self.signature_request(Some(typed));
+                    }
+                    return;
+                }
+                // Only say so when something asked for directly failed.
+                if !matches!(
+                    pending,
+                    Pending::Completion { .. } | Pending::SignatureHelp { .. } | Pending::Shutdown
+                ) {
+                    self.error(format!("{name}: {e}"));
+                }
+                return;
+            }
+        };
+        match pending {
+            Pending::Initialize | Pending::Shutdown => {}
+            Pending::Goto { what, beside } => {
+                let places = lsp::locations(&value);
+                match places.len() {
+                    0 => self.info(format!("no {what} found")),
+                    1 if beside => self.in_other_window(|ed| ed.jump_to(&places[0], enc)),
+                    1 => self.jump_to(&places[0], enc),
+                    _ => {
+                        let title = format!("{}{}s", what[..1].to_uppercase(), &what[1..]);
+                        self.location_menu(&title, server, places, beside)
+                    }
+                }
+            }
+            Pending::References => {
+                let places = lsp::locations(&value);
+                if places.is_empty() {
+                    self.info("no references found");
+                } else {
+                    self.location_menu("References", server, places, false);
+                }
+            }
+            Pending::Hover => {
+                let text = value.get("contents").map(lsp::markup).unwrap_or_default();
+                if text.trim().is_empty() {
+                    return self.info("no information here");
+                }
+                let lines = self.render_markdown(&text, self.popup_width());
+                self.ide.popup = Some(Popup {
+                    kind: PopupKind::Hover,
+                    lines,
+                    scroll: 0,
+                });
+            }
+            Pending::Formatting { doc_id, version } => {
+                if doc_id != self.doc.id || version != self.doc.version {
+                    return self.error("the file changed while formatting; try again");
+                }
+                let edits = lsp::edits(&value);
+                let new = lsp::apply_to_string(&self.doc.full_text(), &edits, enc);
+                self.set_text_minimal(&new, &name);
+            }
+            Pending::Rename => match self.apply_workspace_edit(&value, enc) {
+                Ok((edits, files)) => {
+                    let s = |n: usize| if n == 1 { "" } else { "s" };
+                    self.info(format!(
+                        "renamed: {edits} change{} in {files} file{}",
+                        s(edits),
+                        s(files)
+                    ));
+                }
+                Err(e) => self.error(e),
+            },
+            Pending::CodeAction => {
+                let actions: Vec<Value> = value
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|a| a.get("disabled").is_none())
+                    .collect();
+                if actions.is_empty() {
+                    return self.info("no code actions here");
+                }
+                let items = actions
+                    .iter()
+                    .map(|a| {
+                        let title = a.get("title").and_then(Value::as_str).unwrap_or("?").to_string();
+                        let kind = a.get("kind").and_then(Value::as_str).unwrap_or("").to_string();
+                        (title, kind)
+                    })
+                    .collect();
+                self.open_menu(Menu::new(
+                    "Code actions",
+                    items,
+                    MenuAction::CodeActions { server, actions },
+                ));
+            }
+            Pending::Completion { ticket } => self.on_completion(ticket, &value, enc),
+            Pending::SignatureHelp { ticket } => {
+                if ticket != self.ide.sig_ticket {
+                    return;
+                }
+                match self.signature_lines(&value) {
+                    Some(lines) => {
+                        self.ide.popup = Some(Popup {
+                            kind: PopupKind::Signature,
+                            lines,
+                            scroll: 0,
+                        })
+                    }
+                    None => {
+                        if self.ide.popup.as_ref().is_some_and(|p| p.kind == PopupKind::Signature) {
+                            self.ide.popup = None;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn signature_lines(&self, v: &Value) -> Option<Vec<StyledLine>> {
+        let sigs = v.get("signatures")?.as_array()?;
+        let active = v.get("activeSignature").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let sig = sigs.get(active).or(sigs.first())?;
+        let label = sig.get("label")?.as_str()?;
+        let param_idx = sig
+            .get("activeParameter")
+            .or_else(|| v.get("activeParameter"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize;
+        let base = self.popup_style();
+        let hot = base.patch(self.theme.ui("signature.active"));
+        let param = sig
+            .get("parameters")
+            .and_then(Value::as_array)
+            .and_then(|p| p.get(param_idx));
+        // The parameter is named by its text, or by UTF-16 offsets into the label.
+        let span = param.and_then(|p| match p.get("label")? {
+            Value::String(s) => label.find(s.as_str()).map(|i| (i, i + s.len())),
+            Value::Array(a) => {
+                let (s, e) = (a.first()?.as_u64()? as usize, a.get(1)?.as_u64()? as usize);
+                let to_byte = |u: usize| {
+                    let mut units = 0;
+                    for (i, c) in label.char_indices() {
+                        if units >= u {
+                            return i;
+                        }
+                        units += c.len_utf16();
+                    }
+                    label.len()
+                };
+                Some((to_byte(s), to_byte(e)))
+            }
+            _ => None,
+        });
+        let first = match span {
+            Some((s, e)) if s <= e && e <= label.len() => vec![
+                (label[..s].to_string(), base),
+                (label[s..e].to_string(), hot),
+                (label[e..].to_string(), base),
+            ],
+            _ => vec![(label.to_string(), base)],
+        };
+        let width = self.popup_width();
+        let mut lines = wrap(first, width);
+        let doc = param
+            .and_then(|p| p.get("documentation"))
+            .or_else(|| sig.get("documentation"))
+            .map(lsp::markup)
+            .unwrap_or_default();
+        if let Some(para) = doc.split("\n\n").next().filter(|p| !p.trim().is_empty()) {
+            lines.extend(self.render_markdown(para, width));
+        }
+        Some(lines)
+    }
+
+    fn location_menu(&mut self, title: &str, server: usize, places: Vec<Location>, beside: bool) {
+        let mut files: std::collections::HashMap<String, Vec<String>> = Default::default();
+        let current = self.current_uri();
+        let items = places
+            .iter()
+            .map(|l| {
+                let path = lsp::uri_to_path(&l.uri).unwrap_or_default();
+                let text = if Some(&l.uri) == current.as_ref() {
+                    self.doc
+                        .text
+                        .get_line(l.start.0)
+                        .map(|s| s.to_string())
+                        .unwrap_or_default()
+                } else {
+                    let lines = files.entry(l.uri.clone()).or_insert_with(|| {
+                        std::fs::read_to_string(&path)
+                            .map(|s| s.lines().map(str::to_string).collect())
+                            .unwrap_or_default()
+                    });
+                    lines.get(l.start.0).cloned().unwrap_or_default()
+                };
+                (
+                    format!("{}:{}", rel_path(&path), l.start.0 + 1),
+                    text.trim().to_string(),
+                )
+            })
+            .collect();
+        self.open_menu(Menu::new(
+            format!("{title} ({})", places.len()),
+            items,
+            MenuAction::Locations { server, places, beside },
+        ));
+    }
+
+    fn jump_to(&mut self, loc: &Location, enc: PosEncoding) {
+        let Some(path) = lsp::uri_to_path(&loc.uri) else {
+            return self.error(format!("can't open {}", loc.uri));
+        };
+        self.push_jump();
+        let here = self.doc.path.as_deref().map(lsp::path_to_uri);
+        if here.as_deref() != Some(loc.uri.as_str()) && !self.switch_file(&path.display().to_string(), false) {
+            return;
+        }
+        let pos = self.doc.from_lsp_position(loc.start.0, loc.start.1, enc);
+        self.set_cursor(pos);
+    }
+
+    /// Applies a `WorkspaceEdit`: to the current document and files in the
+    /// background as changes you can undo, to other files on disk. Returns the
+    /// number of edits and files.
+    fn apply_workspace_edit(&mut self, edit: &Value, enc: PosEncoding) -> Result<(usize, usize), String> {
+        let (files, skipped) = lsp::workspace_edit(edit);
+        if skipped > 0 && files.is_empty() {
+            return Err("the server wants to create, rename or delete files, which bvm can't do yet".into());
+        }
+        let current = self.current_uri();
+        let mut count = 0;
+        for (uri, edits) in &files {
+            count += edits.len();
+            if Some(uri) == current.as_ref() {
+                let new = lsp::apply_to_string(&self.doc.full_text(), edits, enc);
+                self.doc.commit();
+                self.doc.begin(self.cursor);
+                let mut cursor = self.cursor;
+                replace_minimal(&mut self.doc, &new, &mut cursor);
+                self.doc.commit();
+                self.set_cursor(cursor);
+                continue;
+            }
+            let parked = self
+                .parked
+                .iter_mut()
+                .find(|p| p.doc.path.as_deref().map(lsp::path_to_uri).as_ref() == Some(uri));
+            if let Some(p) = parked {
+                let new = lsp::apply_to_string(&p.doc.full_text(), edits, enc);
+                p.doc.begin(p.cursor);
+                replace_minimal(&mut p.doc, &new, &mut p.cursor);
+                p.doc.commit();
+                continue;
+            }
+            let path = lsp::uri_to_path(uri).ok_or_else(|| format!("can't edit {uri}"))?;
+            let old = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let new = lsp::apply_to_string(&old, edits, enc);
+            std::fs::write(&path, new).map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+        Ok((count, files.len()))
+    }
+
+    // ---- popups and menus -------------------------------------------------------
+
+    pub(crate) fn popup_style(&self) -> Style {
+        self.theme.base.patch(self.theme.ui("popup"))
+    }
+
+    pub(crate) fn popup_width(&self) -> usize {
+        match self.view.width {
+            0 => POPUP_WIDTH, // not drawn yet
+            w => POPUP_WIDTH.min(w.saturating_sub(4)).max(20),
+        }
+    }
+
+    /// Markdown as styled lines, highlighted with the markdown grammar when it's
+    /// installed. Code fence lines are left out; their contents stay.
+    pub(crate) fn render_markdown(&self, text: &str, width: usize) -> Vec<StyledLine> {
+        let base = self.popup_style();
+        let mut doc = Document::empty();
+        let text = text.replace("\r\n", "\n");
+        doc.insert(0, text.trim_end());
+        let n = doc.len_lines();
+        let highlights = self.runtime.clone().and_then(|rt| {
+            let g = rt.grammar("markdown").ok()?;
+            let mut syn = crate::syntax::Syntax::new(g, &mut doc).ok()?;
+            syn.highlights(&mut doc, 0, n, &rt, &self.theme, self.theme_gen)
+        });
+        let code = base.patch(self.theme.syntax("markup.raw.block").unwrap_or_default());
+        let mut out: Vec<StyledLine> = Vec::new();
+        let mut in_fence = false;
+        for i in 0..n {
+            let line: String = doc.text.line(i).chars().filter(|c| *c != '\n').collect();
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+                in_fence = !in_fence;
+                continue;
+            }
+            if line.trim().is_empty() && out.last().is_none_or(|l| l.is_empty()) {
+                continue; // no leading or doubled blank lines
+            }
+            let hidden = if in_fence { Vec::new() } else { hidden_markup(&line) };
+            let mut runs: StyledLine = Vec::new();
+            for (col, c) in line.chars().enumerate() {
+                if hidden.get(col).copied().unwrap_or(false) {
+                    continue;
+                }
+                let style = match &highlights {
+                    Some(h) => base.patch(h.get(i, col)),
+                    None if in_fence => code,
+                    None => base,
+                };
+                match runs.last_mut() {
+                    Some((s, st)) if *st == style => s.push(c),
+                    _ => runs.push((c.to_string(), style)),
+                }
+            }
+            if line.trim().is_empty() {
+                out.push(Vec::new());
+            } else {
+                out.extend(wrap(runs, width));
+            }
+        }
+        while out.last().is_some_and(|l| l.is_empty()) {
+            out.pop();
+        }
+        out
+    }
+
+    pub(crate) fn close_popups(&mut self) {
+        self.ide.popup = None;
+        self.close_menu();
+        self.ide.completion = None;
+    }
+
+    /// Shows `menu`, closing any open one first.
+    pub(crate) fn open_menu(&mut self, menu: Menu) {
+        self.close_menu();
+        self.ide.menu = Some(menu);
+    }
+
+    /// Closes the open menu without a choice. Every way a menu closes, other
+    /// than a choice, comes through here, so a plugin's picker hears `Closed`.
+    pub(crate) fn close_menu(&mut self) {
+        self.ide.query_due = None;
+        self.ide.preview = None;
+        if let Some(Menu {
+            action: MenuAction::Plugin { index, id, .. },
+            ..
+        }) = self.ide.menu.take()
+        {
+            self.plugin_picker_event(index, id, crate::plugins::PickerMsg::Closed);
+        }
+    }
+
+    /// Keys while a hover or diagnostics popup shows: Esc closes it, Ctrl-d and
+    /// Ctrl-u scroll it, and any other key closes it and goes through.
+    pub(crate) fn popup_key(&mut self, c: char) -> bool {
+        let Some(p) = &mut self.ide.popup else { return false };
+        if p.kind == PopupKind::Signature {
+            if !matches!(self.mode, Mode::Insert | Mode::Replace) || c == keys::ESC {
+                self.ide.popup = None;
+            }
+            return false;
+        }
+        match c {
+            keys::ESC => {
+                self.ide.popup = None;
+                true
+            }
+            c if c == ctrl('d') => {
+                p.scroll = (p.scroll + 10).min(p.lines.len().saturating_sub(1));
+                true
+            }
+            c if c == ctrl('u') => {
+                p.scroll = p.scroll.saturating_sub(10);
+                true
+            }
+            _ => {
+                self.ide.popup = None;
+                false
+            }
+        }
+    }
+
+    /// Takes the open menu and acts on its selected item; plugin pickers get
+    /// `action`, the others only open.
+    pub(crate) fn choose_with(&mut self, action: &str) {
+        let Some(menu) = self.ide.menu.take() else { return };
+        let Some(i) = menu.current() else {
+            self.ide.menu = Some(menu);
+            return;
+        };
+        self.ide.query_due = None;
+        self.ide.preview = None;
+        let chosen = menu.chosen();
+        match menu.action {
+            MenuAction::Plugin { index, id, .. } => {
+                let msg = crate::plugins::PickerMsg::Chosen(chosen, action.to_string());
+                self.plugin_picker_event(index, id, msg);
+            }
+            MenuAction::Unsaved { quit } => self.answer_unsaved(quit, i),
+            MenuAction::Running { restart } if i == 1 => self.quit_editor(restart),
+            MenuAction::Running { .. } => {}
+            MenuAction::Sessions { list } => self.switch_session(&list[i]),
+            MenuAction::DeleteSession { info } if i == 1 => self.delete_session(&info, true),
+            MenuAction::DeleteSession { .. } => {}
+            MenuAction::Buffers { paths } => {
+                self.switch_file(&paths[i].to_string_lossy(), false);
+            }
+            MenuAction::Files { paths } => {
+                self.open_files(chosen.into_iter().map(|c| paths[c].clone()).collect());
+            }
+            MenuAction::Grep { hits, .. } => {
+                let (path, line, col) = &hits[i];
+                self.open_at(path, *line, *col);
+            }
+            MenuAction::Locations { server, places, beside } => {
+                let enc = self.lsp.get(server).map_or(PosEncoding::Utf16, |s| s.encoding);
+                if beside {
+                    self.in_other_window(|ed| ed.jump_to(&places[i], enc));
+                } else {
+                    self.jump_to(&places[i], enc);
+                }
+            }
+            MenuAction::Problems { places } => {
+                let (server, place) = &places[i];
+                let enc = self.lsp.get(*server).map_or(PosEncoding::Utf16, |s| s.encoding);
+                self.jump_to(place, enc);
+            }
+            MenuAction::CodeActions { server, actions } => {
+                let a = &actions[i];
+                let enc = self.lsp.get(server).map_or(PosEncoding::Utf16, |s| s.encoding);
+                if let Some(edit) = a.get("edit") {
+                    if let Err(e) = self.apply_workspace_edit(edit, enc) {
+                        return self.error(e);
+                    }
+                    self.lsp_sync();
+                }
+                // A Command, or a CodeAction carrying one.
+                let command = match a.get("command") {
+                    Some(Value::String(_)) => Some(a.clone()),
+                    Some(c @ Value::Object(_)) => Some(c.clone()),
+                    _ => None,
+                };
+                if let (Some(cmd), Some(s)) = (command, self.lsp.get(server)) {
+                    let params = json!({
+                        "command": cmd.get("command").cloned().unwrap_or(Value::Null),
+                        "arguments": cmd.get("arguments").cloned().unwrap_or(json!([])),
+                    });
+                    s.request("workspace/executeCommand", params, Pending::Shutdown);
+                }
+            }
+        }
+    }
+
+    // ---- completion -------------------------------------------------------------
+
+    /// Completion keys: Tab and Shift-Tab
+    /// move, Enter accepts, Ctrl-e hides, Ctrl-Space shows (or toggles the docs).
+    /// Returns whether the key was used.
+    pub(crate) fn completion_key(&mut self, c: char) -> bool {
+        let shown = self.ide.completion.as_ref().is_some_and(|m| !m.shown.is_empty());
+        match c {
+            '\0' if shown => {
+                let m = self.ide.completion.as_mut().expect("shown");
+                m.docs = !m.docs;
+                true
+            }
+            '\0' if self.opts.autocomplete || self.ide.server.is_some() => {
+                self.open_completion(None, true);
+                true
+            }
+            keys::TAB | keys::S_TAB if shown => {
+                let m = self.ide.completion.as_mut().expect("shown");
+                let n = m.shown.len();
+                m.selected = if c == keys::TAB {
+                    (m.selected + 1) % n
+                } else {
+                    (m.selected + n - 1) % n
+                };
+                m.moved = true;
+                true
+            }
+            keys::ENTER if shown => {
+                self.accept_completion();
+                true
+            }
+            c if c == ctrl('e') && self.ide.completion.is_some() => {
+                self.ide.completion = None;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// After a key typed in Insert mode: open, narrow or close the completion
+    /// menu, and ask for signature help after `(` or `,`.
+    pub(crate) fn after_insert_key(&mut self, c: char) {
+        if self.mode != Mode::Insert {
+            self.ide.completion = None;
+            return;
+        }
+        let before = self.text_before_cursor(64);
+        let server_triggers = self
+            .ide
+            .server
+            .and_then(|id| self.lsp.get(id))
+            .filter(|s| s.ready)
+            .map(|s| {
+                (
+                    s.trigger_chars("completionProvider"),
+                    s.trigger_chars("signatureHelpProvider"),
+                )
+            });
+        let (comp_triggers, sig_triggers) = server_triggers.unwrap_or_default();
+
+        // Signature help: on its trigger chars, and on `)` to close it.
+        let sig_open = self.ide.popup.as_ref().is_some_and(|p| p.kind == PopupKind::Signature);
+        if (sig_triggers.iter().any(|t| t.ends_with(c)) && c != ' ') || (c == ')' && sig_open) {
+            self.signature_help(Some(c));
+        }
+
+        let auto = self.opts.autocomplete;
+        let triggered = comp_triggers
+            .iter()
+            .find(|t| !t.is_empty() && before.ends_with(t.as_str()))
+            .cloned();
+        let word_start = self.word_start();
+        match c {
+            _ if triggered.is_some() && c != keys::BS => self.open_completion(triggered, false),
+            '/' if auto && self.path_token().is_some() => self.open_completion(None, false),
+            c if is_word(c) => {
+                let same = self
+                    .ide
+                    .completion
+                    .as_ref()
+                    .is_some_and(|m| m.start == word_start || m.start == self.cursor - 1);
+                if same {
+                    self.refilter(true);
+                } else if auto || self.ide.server.is_some() {
+                    self.open_completion(None, false);
+                }
+            }
+            keys::BS => match &self.ide.completion {
+                Some(m) if self.cursor > m.start => self.refilter(true),
+                _ => self.ide.completion = None,
+            },
+            _ => self.ide.completion = None,
+        }
+    }
+
+    fn text_before_cursor(&self, max: usize) -> String {
+        let start = self.doc.line_start(self.line()).max(self.cursor.saturating_sub(max));
+        self.doc.text.slice(start..self.cursor).to_string()
+    }
+
+    fn word_start(&self) -> usize {
+        let ls = self.doc.line_start(self.line());
+        let mut s = self.cursor;
+        while s > ls && self.doc.char_at(s - 1).is_some_and(is_word) {
+            s -= 1;
+        }
+        s
+    }
+
+    /// The path being typed before the cursor, when it has a `/` in it.
+    fn path_token(&self) -> Option<String> {
+        let before = self.text_before_cursor(256);
+        let token: String = before
+            .chars()
+            .rev()
+            .take_while(|c| !c.is_whitespace() && !"\"'`()[]{}<>,;=".contains(*c))
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        token.contains('/').then_some(token)
+    }
+
+    fn open_completion(&mut self, trigger: Option<String>, manual: bool) {
+        let start = if trigger.is_some() {
+            self.cursor
+        } else {
+            self.word_start()
+        };
+        if !manual && trigger.is_none() && self.cursor == start && self.path_token().is_none() {
+            self.ide.completion = None;
+            return;
+        }
+        let mut items = Vec::new();
+        if self.opts.autocomplete || manual {
+            items.extend(self.path_items());
+            if trigger.is_none() {
+                items.extend(self.buffer_items(start));
+            }
+        }
+        self.ide.completion = Some(Completion {
+            start,
+            items,
+            shown: Vec::new(),
+            selected: 0,
+            moved: false,
+            docs: true,
+            docs_cache: None,
+            ticket: 0,
+            waiting: false,
+            retries: 0,
+            incomplete: false,
+            req_cursor: self.cursor,
+            req_pos: (0, 0),
+            req_query: String::new(),
+        });
+        self.request_completion(trigger);
+        self.refilter(false);
+    }
+
+    fn request_completion(&mut self, trigger: Option<String>) {
+        self.lsp_sync();
+        let Ok(id) = self.ready_server("completionProvider", "completion") else {
+            return;
+        };
+        let Some(mut params) = self.cursor_params(id) else {
+            return;
+        };
+        params["context"] = match &trigger {
+            Some(t) => json!({"triggerKind": 2, "triggerCharacter": t}),
+            None => json!({"triggerKind": 1}),
+        };
+        self.ide.ticket += 1;
+        let ticket = self.ide.ticket;
+        let enc = self.lsp.get(id).map_or(PosEncoding::Utf16, |s| s.encoding);
+        let req_pos = self.doc.lsp_position(self.cursor, enc);
+        let query = self.query();
+        if let Some(m) = &mut self.ide.completion {
+            m.ticket = ticket;
+            m.waiting = true;
+            m.req_cursor = self.cursor;
+            m.req_pos = req_pos;
+            m.req_query = query;
+        }
+        if let Some(s) = self.lsp.get(id) {
+            s.cancel_like(|p| matches!(p, Pending::Completion { .. }));
+            s.request("textDocument/completion", params, Pending::Completion { ticket });
+        }
+    }
+
+    fn query(&self) -> String {
+        match &self.ide.completion {
+            Some(m) if m.start <= self.cursor => self.doc.text.slice(m.start..self.cursor).to_string(),
+            _ => String::new(),
+        }
+    }
+
+    fn on_completion(&mut self, ticket: u64, value: &Value, enc: PosEncoding) {
+        let cursor = self.cursor;
+        let line = self.line();
+        let Some(m) = &mut self.ide.completion else { return };
+        if m.ticket != ticket || cursor < m.req_cursor || self.doc.line_of(m.req_cursor) != line {
+            return; // a newer request went out, or the cursor left
+        }
+        m.waiting = false;
+        let (list, incomplete) = match value {
+            Value::Array(a) => (a.clone(), false),
+            Value::Object(o) => (
+                o.get("items").and_then(Value::as_array).cloned().unwrap_or_default(),
+                o.get("isIncomplete").and_then(Value::as_bool).unwrap_or(false),
+            ),
+            _ => (Vec::new(), false),
+        };
+        m.incomplete = incomplete;
+        // Remember the chosen item by name: the list is about to change under it.
+        let keep = m.shown.get(m.selected).map(|i| m.items[*i].label.clone());
+        let (req_cursor, req_pos) = (m.req_cursor, m.req_pos);
+        let typed_since = cursor - req_cursor;
+        let doc = &self.doc;
+        let parsed: Vec<CompItem> = list
+            .iter()
+            .filter_map(|it| {
+                let label = it.get("label")?.as_str()?.to_string();
+                let snippet = it.get("insertTextFormat").and_then(Value::as_u64) == Some(2);
+                let te = it.get("textEdit");
+                let mut text = te
+                    .and_then(|t| t.get("newText"))
+                    .or_else(|| it.get("insertText"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(&label)
+                    .to_string();
+                if snippet {
+                    text = strip_snippet(&text);
+                }
+                let (edit_start, after) = match te.and_then(|t| t.get("range").or_else(|| t.get("insert"))) {
+                    Some(r) => {
+                        let (s, e) = lsp::range(r)?;
+                        let start = doc.from_lsp_position(s.0, s.1, enc);
+                        // The range was for the text at request time; chars typed
+                        // since are inside it, and anything past the request
+                        // position is after the cursor now.
+                        let after = if e.0 == req_pos.0 {
+                            e.1.saturating_sub(req_pos.1)
+                        } else {
+                            0
+                        };
+                        (Some(start.min(req_cursor)), after.saturating_sub(0))
+                    }
+                    None => (None, 0),
+                };
+                let detail = it
+                    .get("labelDetails")
+                    .and_then(|d| d.get("description").or_else(|| d.get("detail")))
+                    .or_else(|| it.get("detail"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                let deprecated = it.get("deprecated").and_then(Value::as_bool).unwrap_or(false)
+                    || it
+                        .get("tags")
+                        .and_then(Value::as_array)
+                        .is_some_and(|t| t.iter().any(|x| x == 1));
+                let mut documentation = it.get("documentation").map(lsp::markup).unwrap_or_default();
+                if let Some(d) = it.get("detail").and_then(Value::as_str).filter(|d| !d.is_empty()) {
+                    let lang = self.language.as_deref().unwrap_or("");
+                    documentation = format!("```{lang}\n{d}\n```\n\n{documentation}");
+                }
+                Some(CompItem {
+                    filter: it
+                        .get("filterText")
+                        .and_then(Value::as_str)
+                        .unwrap_or(&label)
+                        .to_string(),
+                    sort: it.get("sortText").and_then(Value::as_str).unwrap_or(&label).to_string(),
+                    kind: kind_name(it.get("kind").and_then(Value::as_u64).unwrap_or(0)),
+                    label,
+                    detail,
+                    documentation,
+                    deprecated,
+                    source: Source::Lsp,
+                    text,
+                    edit_start,
+                    after,
+                    additional: it.get("additionalTextEdits").map(lsp::edits).unwrap_or_default(),
+                    encoding: enc,
+                })
+            })
+            .collect();
+        let _ = typed_since;
+        let m = self.ide.completion.as_mut().expect("checked");
+        m.items.retain(|i| i.source != Source::Lsp);
+        // Buffer words the server also offers would show twice.
+        let labels: std::collections::HashSet<&str> = parsed.iter().map(|i| i.label.as_str()).collect();
+        m.items
+            .retain(|i| i.source != Source::Buffer || !labels.contains(i.label.as_str()));
+        m.items.extend(parsed);
+        m.docs_cache = None;
+        m.shown = keep
+            .and_then(|label| m.items.iter().position(|i| i.label == label))
+            .into_iter()
+            .collect();
+        m.selected = 0;
+        // An incomplete list for a shorter query: ask for the rest now.
+        let stale = incomplete && self.doc.text.slice(m.start..cursor) != m.req_query.as_str();
+        self.refilter(false);
+        if stale && self.ide.completion.as_ref().is_some_and(|m| !m.waiting) {
+            self.request_completion(None);
+        }
+    }
+
+    /// Narrows the menu to what is typed now. `typed` is set when a key changed the
+    /// query, so an incomplete list from the server is asked for again.
+    fn refilter(&mut self, typed: bool) {
+        let query = self.query();
+        let Some(m) = &mut self.ide.completion else { return };
+        let mut scored: Vec<(i64, usize)> = m
+            .items
+            .iter()
+            .enumerate()
+            .filter_map(|(i, it)| {
+                let s = fuzzy_score(&query, &it.filter)?;
+                // Don't offer the word being typed back as its own completion.
+                if it.source == Source::Buffer && it.label == query {
+                    return None;
+                }
+                Some((s - if it.deprecated { 5 } else { 0 }, i))
+            })
+            .collect();
+        scored.sort_by(|a, b| {
+            let (x, y) = (&m.items[a.1], &m.items[b.1]);
+            b.0.cmp(&a.0)
+                .then(x.source.cmp(&y.source))
+                .then_with(|| x.sort.cmp(&y.sort))
+                .then_with(|| x.label.len().cmp(&y.label.len()))
+        });
+        scored.truncate(200);
+        // Typing starts over at the best match; otherwise a chosen item stays chosen.
+        let keep = m
+            .shown
+            .get(m.selected)
+            .map(|i| m.items[*i].label.clone())
+            .filter(|_| m.moved && !typed);
+        m.shown = scored.into_iter().map(|(_, i)| i).collect();
+        m.selected = keep
+            .and_then(|label| m.shown.iter().position(|i| m.items[*i].label == label))
+            .unwrap_or(0);
+        if typed {
+            m.moved = false;
+        }
+        m.docs_cache = None;
+        let again = typed && m.incomplete && !m.waiting && m.req_query != query;
+        if m.shown.is_empty() && !m.waiting && !again {
+            self.ide.completion = None;
+        }
+        if again {
+            self.request_completion(None);
+        }
+    }
+
+    fn buffer_items(&self, start: usize) -> Vec<CompItem> {
+        let line = self.line();
+        let (from, to) = (line.saturating_sub(3000), (line + 3000).min(self.last_line()));
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        let typing = self.doc.text.slice(start..self.cursor).to_string();
+        for l in from..=to {
+            let text = self.doc.text.line(l).to_string();
+            for w in text.split(|c: char| !is_word(c)) {
+                if w.chars().count() < 3 || w == typing || w.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+                    continue;
+                }
+                if seen.insert(w.to_string()) {
+                    out.push(CompItem {
+                        label: w.to_string(),
+                        detail: String::new(),
+                        kind: "buffer",
+                        documentation: String::new(),
+                        deprecated: false,
+                        source: Source::Buffer,
+                        filter: w.to_string(),
+                        sort: w.to_string(),
+                        text: w.to_string(),
+                        edit_start: None,
+                        after: 0,
+                        additional: Vec::new(),
+                        encoding: PosEncoding::Utf8,
+                    });
+                    if out.len() >= 5000 {
+                        return out;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn path_items(&self) -> Vec<CompItem> {
+        let Some(token) = self.path_token() else {
+            return Vec::new();
+        };
+        let (dir, _) = token.rsplit_once('/').expect("has a slash");
+        let dir = if dir.is_empty() && token.starts_with('/') {
+            "/"
+        } else {
+            dir
+        };
+        let dir = crate::languages::expand_home(&format!("{dir}/"));
+        let base = self
+            .doc
+            .path
+            .as_deref()
+            .and_then(Path::parent)
+            .filter(|p| !p.as_os_str().is_empty())
+            .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+        let full = if Path::new(&dir).is_absolute() {
+            PathBuf::from(&dir)
+        } else {
+            base.join(&dir)
+        };
+        let Ok(entries) = std::fs::read_dir(full) else {
+            return Vec::new();
+        };
+        let name_start = self.cursor - token.rsplit('/').next().unwrap_or("").chars().count();
+        entries
+            .flatten()
+            .take(500)
+            .map(|e| {
+                let name = e.file_name().to_string_lossy().to_string();
+                let is_dir = e.file_type().is_ok_and(|t| t.is_dir());
+                let label = if is_dir { format!("{name}/") } else { name.clone() };
+                CompItem {
+                    detail: String::new(),
+                    kind: if is_dir { "folder" } else { "file" },
+                    documentation: String::new(),
+                    deprecated: false,
+                    source: Source::Path,
+                    filter: name.clone(),
+                    sort: name.clone(),
+                    text: name,
+                    edit_start: Some(name_start),
+                    after: 0,
+                    additional: Vec::new(),
+                    encoding: PosEncoding::Utf8,
+                    label,
+                }
+            })
+            .collect()
+    }
+
+    pub(crate) fn accept_completion(&mut self) {
+        let Some(m) = self.ide.completion.take() else { return };
+        let Some(item) = m.shown.get(m.selected).and_then(|i| m.items.get(*i)).cloned() else {
+            return;
+        };
+        let line_end = self.line_end(self.line());
+        let start = item.edit_start.unwrap_or(m.start).min(self.cursor);
+        let end = (self.cursor + item.after).min(line_end);
+        // `.` replays typed keys, so the accepted text goes in as keys too.
+        if let Some(s) = &mut self.insert {
+            s.keys.extend(std::iter::repeat_n(keys::BS, self.cursor - start));
+            s.keys.extend(std::iter::repeat_n(keys::DEL, end - self.cursor));
+            s.keys.push_str(&item.text);
+        }
+        self.doc.remove(start, end);
+        self.doc.insert(start, &item.text);
+        self.cursor = start + item.text.chars().count();
+        // Additional edits (an import at the top) are relative to the text before;
+        // apply them back to front, keeping the cursor where it is.
+        if !item.additional.is_empty() {
+            const CURSOR: char = '\u{f8fe}';
+            self.doc.marks.insert(CURSOR, self.cursor);
+            let mut spans: Vec<(usize, usize, String)> = item
+                .additional
+                .iter()
+                .map(|e| {
+                    let s = self.doc.from_lsp_position(e.start.0, e.start.1, item.encoding);
+                    let t = self.doc.from_lsp_position(e.end.0, e.end.1, item.encoding).max(s);
+                    (s, t, e.text.clone())
+                })
+                .collect();
+            spans.sort_by_key(|s| std::cmp::Reverse(s.0));
+            for (s, e, t) in spans {
+                self.doc.remove(s, e);
+                self.doc.insert(s, &t);
+            }
+            self.cursor = self.doc.marks.remove(&CURSOR).unwrap_or(self.cursor);
+        }
+        self.want_col = self.display_col(self.line(), self.col());
+        self.auto_indent_line = None;
+    }
+
+    /// The selected completion's documentation, rendered for a pane `width` wide.
+    pub fn completion_docs(&mut self, width: usize) -> Option<Vec<StyledLine>> {
+        let m = self.ide.completion.as_ref()?;
+        if !m.docs {
+            return None;
+        }
+        let idx = *m.shown.get(m.selected)?;
+        if let Some((i, w, lines)) = &m.docs_cache {
+            if *i == idx && *w == width {
+                return Some(lines.clone()).filter(|l| !l.is_empty());
+            }
+        }
+        let text = m.items[idx].documentation.clone();
+        let lines = if text.trim().is_empty() {
+            Vec::new()
+        } else {
+            self.render_markdown(&text, width)
+        };
+        let m = self.ide.completion.as_mut()?;
+        m.docs_cache = Some((idx, width, lines.clone()));
+        Some(lines).filter(|l| !l.is_empty())
+    }
+
+    /// For the status line: the server's progress or state, when there's any.
+    pub fn lsp_status(&self) -> Option<String> {
+        let id = self.ide.server?;
+        self.lsp.servers.get(id)?.as_ref()?.status()
+    }
+
+    /// `:lsp`, `:lsp restart`, `:lsp stop`.
+    pub(crate) fn lsp_command(&mut self, arg: &str) {
+        match arg.trim() {
+            "" | "info" => {
+                let list = self.lsp.describe();
+                if list.is_empty() {
+                    self.info("no language servers running");
+                } else {
+                    self.info(list.join(" | "));
+                }
+            }
+            "restart" => {
+                self.lsp.restart();
+                self.ide.problems.clear();
+                for doc in std::iter::once(&mut self.doc).chain(self.parked.iter_mut().map(|p| &mut p.doc)) {
+                    doc.lsp_encoding = None;
+                    doc.diagnostics.clear();
+                }
+                self.close_popups();
+                self.lsp_attach();
+                if self.ide.server.is_some() {
+                    self.info("language server restarted");
+                }
+            }
+            "stop" => {
+                self.lsp.shutdown_all();
+                self.ide.problems.clear();
+                self.ide.server = None;
+                for doc in std::iter::once(&mut self.doc).chain(self.parked.iter_mut().map(|p| &mut p.doc)) {
+                    doc.lsp_encoding = None;
+                    doc.diagnostics.clear();
+                }
+                self.close_popups();
+                self.info("language servers stopped");
+            }
+            other => self.error(format!("unknown :lsp command {other:?} (info, restart, stop)")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diff_finds_small_hunks() {
+        let a = ["a", "b", "c", "d", "e"];
+        let b = ["a", "x", "c", "d", "e", "f"];
+        assert_eq!(diff_lines(&a, &b, 100), vec![(1, 2, 1, 2), (5, 5, 5, 6)]);
+        assert_eq!(diff_lines(&a, &a, 100), vec![]);
+        let c = ["q", "a", "b", "c", "d", "e"];
+        assert_eq!(diff_lines(&a, &c, 100), vec![(0, 0, 0, 1)]);
+        // Too many differences: one range between the shared start and end.
+        assert_eq!(diff_lines(&["1", "2", "3"], &["4", "5", "6"], 1), vec![(0, 3, 0, 3)]);
+    }
+
+    #[test]
+    fn minimal_replace_keeps_the_cursor() {
+        let mut d = Document::empty();
+        d.insert(0, "fn a(){\nlet x=1;\n}\nfn b() {}");
+        let mut cursor = d.line_start(3) + 3; // on `b`
+        let n = replace_minimal(&mut d, "fn a() {\n    let x = 1;\n}\nfn b() {}\n", &mut cursor);
+        assert_eq!(d.text.to_string(), "fn a() {\n    let x = 1;\n}\nfn b() {}");
+        assert_eq!(n, 1);
+        assert_eq!(d.char_at(cursor), Some('b'));
+        // A cursor inside a changed line stays on it, at its column.
+        let mut c = d.line_start(1) + 6;
+        replace_minimal(&mut d, "fn a() {\n  let x = 1;\n}\nfn b() {}\n", &mut c);
+        assert_eq!((d.line_of(c), c - d.line_start(1)), (1, 6));
+        // Changing the last lines, and everything.
+        let mut c = 0;
+        replace_minimal(&mut d, "fn a() {\n    let x = 1;\n}\n", &mut c);
+        assert_eq!(d.text.to_string(), "fn a() {\n    let x = 1;\n}");
+        replace_minimal(&mut d, "z", &mut c);
+        assert_eq!(d.text.to_string(), "z");
+    }
+
+    #[test]
+    fn random_minimal_replaces() {
+        let mut seed = 7u64;
+        let mut rnd = |n: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        let words = ["a", "b", "c", "", "dd"];
+        for _ in 0..2000 {
+            let make = |rnd: &mut dyn FnMut(u64) -> u64| {
+                (0..rnd(8))
+                    .map(|_| words[rnd(5) as usize])
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            let old = make(&mut rnd);
+            let new = make(&mut rnd);
+            let mut d = Document::empty();
+            d.insert(0, &old);
+            let mut c = 0;
+            // The document keeps a final newline, so the new text comes with one.
+            replace_minimal(&mut d, &format!("{new}\n"), &mut c);
+            assert_eq!(d.text.to_string(), new, "from {old:?}");
+        }
+    }
+
+    #[test]
+    fn fuzzy_prefers_prefixes_and_word_starts() {
+        assert!(fuzzy_score("ve", "vec").unwrap() > fuzzy_score("ve", "move").unwrap());
+        assert!(fuzzy_score("ws", "with_scope").unwrap() > fuzzy_score("ws", "towns").unwrap());
+        assert_eq!(fuzzy_score("xyz", "vec"), None);
+        assert_eq!(fuzzy_score("", "vec"), Some(0));
+    }
+
+    #[test]
+    fn markdown_markers_hidden() {
+        let show = |s: &str| -> String {
+            let h = hidden_markup(s);
+            s.chars().zip(h).filter(|(_, h)| !h).map(|(c, _)| c).collect()
+        };
+        assert_eq!(show("Docs for *x* and **y**."), "Docs for x and y.");
+        assert_eq!(show("`Vec<T>` is ``a `b` c``"), "Vec<T> is a `b` c");
+        assert_eq!(show("see [the book](https://x.y/z) now"), "see the book now");
+        assert_eq!(
+            show("snake_case_name and _em_ and \\_x"),
+            "snake_case_name and em and _x"
+        );
+        assert_eq!(show("a * b * c, `*not*`"), "a * b * c, *not*");
+    }
+
+    #[test]
+    fn wraps_at_spaces() {
+        let text = |lines: Vec<StyledLine>| -> Vec<String> {
+            lines
+                .into_iter()
+                .map(|l| l.into_iter().map(|(t, _)| t).collect())
+                .collect()
+        };
+        let st = Style::new();
+        let line = vec![
+            ("Opens path in place".to_string(), st),
+            (" of the current".to_string(), st.bold()),
+        ];
+        assert_eq!(text(wrap(line, 12)), ["Opens path", "in place of", "the current"]);
+        assert_eq!(text(wrap(vec![("abcdefgh".into(), st)], 3)), ["abc", "def", "gh"]);
+        assert_eq!(text(wrap(vec![("漢字漢字".into(), st)], 5)), ["漢字", "漢字"]);
+    }
+
+    #[test]
+    fn snippets_as_text() {
+        assert_eq!(strip_snippet("push(${1:value})$0"), "push(value)");
+        assert_eq!(strip_snippet("${1|a,b|} \\$x"), "a $x");
+        assert_eq!(strip_snippet("fn ${1:name}(${2}) {\n\t$0\n}"), "fn name() {\n\t\n}");
+    }
+}

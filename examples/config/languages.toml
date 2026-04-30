@@ -1,0 +1,39 @@
+# Per-language settings. Entries named like a built-in language (see
+# `bvm grammar list`) change only the keys they set; other names add a language.
+# A server is started for the first file of its language in each project (the
+# folder holding one of `roots`); `bvm health` checks each one runs.
+# `{file}` in a formatter's args becomes the file's path.
+
+[[language]]
+name = "rust"
+roots = ["Cargo.toml"]
+tab_width = 4
+server = { command = "rust-analyzer" }
+# No formatter: rust-analyzer runs rustfmt with the crate's edition and
+# rustfmt.toml, which rustfmt reading stdin can't know.
+
+[[language]]
+name = "lua"
+server = { command = "lua-language-server" }
+formatter = { command = "stylua", args = ["--stdin-filepath", "{file}", "-"] }
+
+[[language]]
+name = "zig"
+roots = ["build.zig"]
+tab_width = 4
+server = { command = "zls" }
+formatter = { command = "zig", args = ["fmt", "--stdin"] }
+
+# Format on :w, and settings for a server:
+# [[language]]
+# name = "lua"
+# format_on_save = true
+# server = { command = "lua-language-server", config = { Lua = { diagnostics = { disable = ["lowercase-global"] } } } }
+
+# Adding a grammar the registry doesn't have takes a repo and a pinned commit:
+# [[language]]
+# name = "nix"
+# repo = "https://github.com/nix-community/tree-sitter-nix"
+# rev = "<40-character commit>"
+# extensions = ["nix"]
+# highlights = ["queries/highlights.scm"]
