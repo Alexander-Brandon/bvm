@@ -1,0 +1,312 @@
+# mmte's config. mmte wrote this file the first time it started without one;
+# it's yours now, and mmte won't write to it again. Saving it while mmte runs
+# reloads it. `mmte config default` prints the version this mmte ships with.
+#
+# How to read it:
+#   - A line that starts with # is a comment and does nothing. Some are examples:
+#     remove the "# " in front to turn one on.
+#   - Text goes in quotes ("right"); numbers, true and false don't.
+#   - A line in brackets, like [options], starts a section. The lines below belong to
+#     it until the next one, so add an option under [options], and a key under [keys.normal].
+#   - With a mistake here, mmte says what is wrong and uses the rest.
+
+theme = "default"            # or "terminal", which uses your terminal's colours
+
+# Syntax colours need a grammar per language. List the ones you want, then run
+# `mmte grammar sync` (it downloads and compiles them, so it needs network
+# access and a C compiler). `mmte grammar list` shows every language mmte knows.
+# languages = ["rust", "lua", "toml", "markdown", "bash", "json", "yaml"]
+
+# Add bundled plugins to the list below and save. Only custom plugins need `mmte plugin sync`.
+#   changes  marks lines changed since the file was opened or saved
+#   debug    runs a program step by step (its settings are at the end of this file)
+# Others are Rust crates in plugins/<name>/ here; `mmte plugin sync` builds them in.
+# <leader>P shows which you have and which are in effect.
+# plugins = ["changes"]
+
+# Language servers: the bvm-lspconfig plugin sets up the usual one for each language, and
+# https://github.com/Alexander-Brandon/bvm-lspconfig says how to add it. Without it, name
+# them in languages.toml here. That file also has a server's settings, and comes first.
+
+# Folders searched before PATH for language servers and formatters.
+# tool_path = ["~/.local/bin"]
+
+# How mmte looks and behaves. To try one out first, type it in mmte:
+# `:set scrolloff=4`, `:set number` or `:set nonumber`. That lasts until you quit.
+[options]
+number = true                # line numbers
+relative_number = true       # distance from the cursor line on the others
+cursorline = true            # shade the line the cursor is on
+scrolloff = 8                # lines kept in view above and below the cursor
+# Long lines go on on the next row in Markdown and text files, and scroll sideways in
+# the others. true or false here is for every file.
+# wrap = true
+# When wrap is on, limit text to this many display columns (e.g. 40 or 140).
+# Zero follows the window width. Wrapping never inserts line breaks in the file.
+# textWrapMaxLength = 0
+undo_file = true             # undo history survives closing a file
+ignore_case = true           # searches ignore case...
+smart_case = true            # ...unless they have a capital
+incsearch = true             # jump to matches while typing a search
+hlsearch = false             # leave matches unmarked after a search
+tab_stop = 2                 # how wide a tab looks
+shift_width = 2              # how far one indent goes
+expand_tab = true            # indent with spaces
+smart_indent = true          # indent after {, ( and [ at a line's end
+autopairs = true             # typing a bracket or quote types its closing half too
+sign_column = "yes"          # "no" hides the column for diagnostics and plugin signs
+# Click, drag and scroll in mmte. To select with the terminal instead, hold Shift
+# (in most terminals) while dragging.
+mouse = false
+# "keyboard" has modes: Normal for commands, Insert for typing. "mouse" is for editing
+# as in most desktop editors: typing always inserts, Shift with the arrows selects,
+# Ctrl-C/X/V/Z/S work, and the mouse is on. Ctrl-E there opens the command line.
+editor_style = "keyboard"
+# The control panel holds the file tree, the search, the plugins page, the theme
+# page and the sessions. Drag its title row or the dock to move them; mmte remembers where, until you
+# change the option here.
+panel_side = "right"         # or "left"; the agent pane is on the other side
+# Cmd-Option-B opens the agent panel. Name one command, as you would type it, or a list
+# of them; each gets a tab, in this order, and all start when the panel first opens:
+#   agents = ["first-agent", "second-agent --flag"]
+# An empty one is a plain shell. :agent COMMAND adds a tab until you close it.
+agents = ""
+scrollback = 10000           # rows per terminal or agent tab, 0 disables history
+# The dock is a strip of icons that open the panel's views. Without it there is no panel at
+# the side: each view opens in a box in the middle, as the file finder does. The
+# mouse style has it on and the keyboard style off, unless you say here.
+# dock = true
+dock_side = "right"          # or "left", "top", "bottom"
+# `mmte` on its own opens what you had open in this folder last time, unsaved changes
+# included: it keeps a private copy of those, and only :w writes to your files.
+# In a repository that session is called after the repository's folder.
+#   mmte --new          starts empty, and keeps the last session for later
+#   :Session           shows this folder's sessions in the control panel
+#   :Session x         goes to the session called x, made if there is none
+#   :Session_Delete x  deletes it, but none of your files
+#   :session name x    names the one you are in, for `mmte --session x`
+# false turns this off, the private copies too. Programs are never started again.
+session = true
+# Yanks and puts use the system clipboard. Add ",osc52" to copy through the
+# terminal instead, which also works over ssh.
+clipboard = "unnamedplus"
+
+# Keys. Each line is: the keys you press = what they do.
+#
+# Writing the keys:
+#   "gd"          g, then d
+#   "<C-s>"       Ctrl-s         "<M-s>"  Alt-s (Option)       "<S-Up>"  Shift-Up
+#   "<leader>w"   the leader key, then w. The leader is set below: the space bar.
+#
+# What they can do, with an example of each to turn on:
+#   the name of an action      "find.files", as in the lines further down
+#   a command, with its colon  ":w" is what you would type to save
+#   :terminal and a program    runs it in the terminal at the bottom
+#   other keys                 pressed for you
+#   a program out of sight     runs in the background, and shows nothing
+#
+# With { do = ..., name = "..." }, the name shows in the list of keys that opens when
+# you press the leader and wait.
+[keys.normal]
+leader = "space"
+
+# "<leader>w" = ":w"
+# "<leader>q" = { do = ":q", name = "Quit" }
+# "<leader>m" = { do = ":terminal make", name = "Make" }
+# "<leader>a" = { keys = "ggVG", name = "Select all" }
+# "<leader>M" = { run = "make", in = "background", name = "Make, out of sight" }
+
+# These work in Normal mode. Keys that work everywhere, such as the one that opens the
+# terminal, are in [keys.global] at the end.
+
+# Find, under <leader>f. Type to filter; Ctrl-j/k move; Tab marks several files.
+"<leader>f" = { name = "Find" }
+"<leader>ff" = { do = "find.files", name = "Files" }
+"<leader>fb" = { do = "find.buffers", name = "Open files" }
+"<leader>fg" = { do = "find.grep", name = "Grep" }
+# In the control panel, where the results stay up. Ctrl-r there types :Replace, which
+# asks before it replaces them in every file; :Replace_Undo puts them back.
+"<leader>fs" = { do = "search.toggle", name = "Search" }
+"<leader>fn" = { do = "search.next_result", name = "Next result" }
+"<leader>fp" = { do = "search.prev_result", name = "Previous result" }
+# Every file:line that the terminal printed, such as compiler errors.
+"<leader>fo" = { do = "find.places", name = "Places in the output" }
+
+# Language servers, under <leader>e. Servers are set up in languages.toml.
+"<leader>e" = { name = "LSP" }
+"<leader>ed" = { do = "lsp.definition", name = "Go to definition" }
+"<leader>eD" = { do = "lsp.declaration", name = "Go to declaration" }
+"<leader>eh" = { do = "lsp.hover", name = "Hover" }
+"<leader>es" = { do = "lsp.symbols", name = "Symbols in this file" }
+"<leader>eS" = { do = "lsp.project_symbols", name = "Symbols in the project" }
+"<leader>ef" = { do = "diagnostic.float", name = "Show diagnostic" }
+"<leader>ej" = { do = "diagnostic.next", name = "Next diagnostic" }
+"<leader>ek" = { do = "diagnostic.prev", name = "Previous diagnostic" }
+# The language's formatter from languages.toml, else the server's formatting.
+"<leader>em" = { do = "lsp.format", name = "Format" }
+"<leader>ep" = { do = "diagnostic.list", name = "Problems" }
+# Shorter keys for the same, and a few more.
+K = "lsp.hover"
+grn = "lsp.rename"
+gra = "lsp.code_action"
+grr = "lsp.references"
+gri = "lsp.implementation"
+grt = "lsp.type_definition"
+"[d" = "diagnostic.prev"
+"]d" = "diagnostic.next"
+
+# The file beside its last commit: open or close that, and put the change at the cursor
+# back as it was. > and < go to the next and previous change there.
+"<leader>D" = { do = "diff.toggle", name = "Compare with last commit" }
+"<leader>cu" = { do = "diff.put_back", name = "Put change back" }
+# Stage only that change in git, or unstage it.
+"<leader>cs" = { do = "diff.stage", name = "Stage change" }
+
+# Select the code around the cursor, then more of it each time; <BS> goes back a step.
+"<C-Space>" = "select.grow"
+
+# Several cursors, under <leader>c: each key you press then happens at all of them.
+# <leader>c. and c, start Caret mode, with one picked: moving then moves only that one, x removes it, u undoes that, Esc is done.
+"<leader>c" = { name = "Cursors" }
+"<leader>ca" = { do = "cursor.up", name = "Add above" }
+"<leader>cb" = { do = "cursor.down", name = "Add below" }
+"<leader>cd" = { do = "cursor.next_match", name = "Select word, then add next match" }
+"<leader>cD" = { do = "cursor.all_matches", name = "Add at every match" }
+"<leader>c." = { do = "cursor.next", name = "Pick next" }
+"<leader>c," = { do = "cursor.prev", name = "Pick previous" }
+"<leader>cx" = { do = "cursor.remove", name = "Remove this one" }
+"<leader>cz" = { do = "cursor.undo", name = "Undo the last cursor change" }
+
+# The control panel's pages, and the dock.
+"<leader>t" = { do = "filetree.toggle", name = "File tree" }
+"<leader>G" = { do = "git.toggle", name = "Git" }
+"<leader>P" = { do = "plugins.toggle", name = "Plugins" }
+"<leader>T" = { do = "theme.toggle", name = "Theme" }
+"<leader>S" = { do = "sessions.toggle", name = "Sessions" }
+"<leader>d" = { do = "dock.toggle", name = "Dock" }
+# All of those views in one picker.
+"<leader>fd" = { do = "dock.pick", name = "Dock" }
+
+# Ctrl with h, j, k and l moves left, down, up and right, between splits, the control
+# panel, the terminal and the agent pane.
+"<C-h>" = "window.left"
+"<C-j>" = "window.down"
+"<C-k>" = "window.up"
+"<C-l>" = "window.right"
+
+# Splits, under <leader>s. Closing one keeps its file open.
+"<leader>s" = { name = "Splits" }
+"<leader>sv" = { do = "window.split_right", name = "Split right" }
+"<leader>ss" = { do = "window.split_below", name = "Split below" }
+"<leader>sd" = { do = "lsp.definition_beside", name = "Definition beside" }
+"<leader>sq" = { do = "window.close", name = "Close split" }
+"<leader>so" = { do = "window.only", name = "Close the others" }
+"<leader>sr" = { do = "window.resize", name = "Resize (hjkl, Esc)" }
+"<leader>s=" = { do = "window.equal", name = "Even out sizes" }
+"<S-Left>" = "window.resize_left"
+"<S-Right>" = "window.resize_right"
+"<S-Up>" = "window.resize_up"
+"<S-Down>" = "window.resize_down"
+
+# Buffers, in the row along the top: :ls lists them, :bd closes one.
+"]b" = "buffer.next"
+"[b" = "buffer.prev"
+"<leader>b" = { name = "Buffers" }
+"<leader>b1" = { do = "buffer.1", name = "Buffer 1" }
+"<leader>b2" = { do = "buffer.2", name = "Buffer 2" }
+"<leader>b3" = { do = "buffer.3", name = "Buffer 3" }
+"<leader>b4" = { do = "buffer.4", name = "Buffer 4" }
+"<leader>b5" = { do = "buffer.5", name = "Buffer 5" }
+"<leader>b6" = { do = "buffer.6", name = "Buffer 6" }
+"<leader>b7" = { do = "buffer.7", name = "Buffer 7" }
+"<leader>b8" = { do = "buffer.8", name = "Buffer 8" }
+"<leader>b9" = { do = "buffer.9", name = "Buffer 9" }
+"<leader>bd" = { do = "buffer.delete", name = "Delete buffer" }
+
+# Keys while text is selected.
+[keys.visual]
+"<leader>em" = { do = "lsp.format", name = "Format" }
+"<leader>c" = { name = "Cursors" }
+"<leader>cd" = { do = "cursor.next_match", name = "Add next match" }
+"<leader>cD" = { do = "cursor.all_matches", name = "Add at every match" }
+"<leader>cl" = { do = "cursor.lines", name = "One on each line" }
+"<leader>c." = { do = "cursor.next", name = "Pick next" }
+"<leader>c," = { do = "cursor.prev", name = "Pick previous" }
+"<leader>cx" = { do = "cursor.remove", name = "Remove this one" }
+"<leader>cz" = { do = "cursor.undo", name = "Undo the last cursor change" }
+gra = "lsp.code_action"
+"<C-Space>" = "select.grow"
+"<BS>" = "select.shrink"
+
+# Keys while typing. Completion keys are built in: Tab and Shift-Tab move, Enter accepts, Ctrl-e
+# hides, Ctrl-Space shows the menu or toggles the docs.
+[keys.insert]
+"<C-s>" = "lsp.signature_help"
+
+# Keys of the mouse editing style; the other tables don't apply there.
+# [keys.mouse]
+# "<M-t>" = "filetree.toggle"
+
+# Keys that work everywhere: in every mode, and in the terminal and agent panes too.
+# Here a key is written in <...>, with Cmd, C (Ctrl), M (Option) or S (Shift):
+# "<Cmd-S-k>" is Cmd-Shift-k. Each needs Cmd, Ctrl or Option, or is an F key.
+#
+# To change one, put another key in front of the same action:
+#   "<C-t>" = "terminal.toggle"
+# To turn one off, use "none"; taking its line out only brings the usual key back:
+#   "<Cmd-j>" = "none"
+#
+# Your terminal keeps some Cmd keys for itself, and not every terminal passes on the
+# rest. If a Cmd key does nothing, use one with Ctrl or Option.
+[keys.global]
+"<M-z>" = "wrap.toggle"           # Alt/Option-Z toggles line wrapping for this file
+"<Cmd-j>" = "terminal.toggle"      # open the terminal, go into it, or hide it
+"<Cmd-M-b>" = "agent.toggle"       # the same for the agent panel
+"<Cmd-M-.>" = "agent.next_tab"
+"<Cmd-M-,>" = "agent.prev_tab"
+"<Cmd-M-n>" = "agent.new_tab"      # a plain shell; agent.close_tab closes one
+"<Cmd-M-bslash>" = "agent.split"   # two tabs side by side, or one again
+"<Cmd-S-k>" = "pane.bigger"        # the pane you are in, or else the terminal
+"<Cmd-S-j>" = "pane.smaller"
+"<Cmd-S-h>" = "agent.line_left"    # move the line beside the agent pane
+"<Cmd-S-l>" = "agent.line_right"
+"<Cmd-M-Up>" = "cursor.up"         # one more cursor on the line above, or below
+"<Cmd-M-Down>" = "cursor.down"
+
+# Keys for inside the terminal and agent panes only. All others go to the program there,
+# but for the Ctrl-h, j, k and l above when there is something that way.
+[keys.panes]
+"<Cmd-Up>" = "pane.leave"          # back to the code, leaving the pane open
+"<Cmd-Left>" = "window.left"
+"<Cmd-Right>" = "window.right"
+
+# Keys for inside the agent pane only. On a Mac, Cmd-Option-H is also "Hide Others" in
+# most terminals; if yours keeps it, change that one there or use another key here.
+[keys.agent]
+"<Cmd-M-h>" = "agent.prev_tab"
+"<Cmd-M-l>" = "agent.next_tab"
+"<Cmd-M-1>" = "agent.1"            # the first tab, and so on
+"<Cmd-M-2>" = "agent.2"
+"<Cmd-M-3>" = "agent.3"
+"<Cmd-M-4>" = "agent.4"
+"<Cmd-M-5>" = "agent.5"
+"<Cmd-M-6>" = "agent.6"
+"<Cmd-M-7>" = "agent.7"
+"<Cmd-M-8>" = "agent.8"
+"<Cmd-M-9>" = "agent.9"
+
+# The debugger needs a debug adapter, a program that can control yours, and a program
+# built with debug information. Nothing starts before you type :Debug path/to/program.
+# `:DebugBreak` sets a breakpoint; then :DebugOver, :DebugInto, :DebugOut, :DebugVars,
+# :DebugStop, and :Debug alone to go on. :DebugPage shows all of it in the control panel,
+# and with the mouse on, a click beside a line sets a breakpoint.
+# :DebugBreak n > 3 sets one that stops only when that is true. No keys are set; to add some, bind these in
+# [keys.normal]: debug.continue, debug.breakpoint, debug.over, debug.into, debug.out,
+# debug.pause, debug.stop, debug.variables, debug.where,
+# debug.output, debug.page and debug.value.
+# [plugin.debug]
+# adapter = "my-adapter"          # its command, or a list: ["my-adapter", "--flag"]
+# program = "target/debug/app"    # what :Debug starts when you don't name one
+# args = ["--verbose"]            # and with what
+# launch = { stopOnEntry = true } # more settings, as your adapter describes them; often
+#                                 # { runInTerminal = true } gives the program the terminal pane

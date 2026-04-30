@@ -1,0 +1,113 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="552" viewBox="0 0 1080 552" role="img">
+<title>MMTE Live Grep searching for scrollback in the MMTE repository</title>
+<rect width="1080" height="552" rx="12" fill="#272839"/>
+<g font-family="Menlo,Consolas,monospace" font-size="16" xml:space="preserve">
+<rect x="90" y="16" width="970" height="20" fill="#303246"/>
+<text x="70" y="31" fill="#cdbff5" textLength="10" lengthAdjust="spacingAndGlyphs">1</text>
+<text x="90" y="31" fill="#d6e0f5" textLength="730" lengthAdjust="spacingAndGlyphs">//! A terminal&#x27;s screen: what the program running in it has drawn so far.</text>
+<text x="70" y="51" fill="#535675" textLength="10" lengthAdjust="spacingAndGlyphs">1</text>
+<text x="90" y="51" fill="#d6e0f5" textLength="30" lengthAdjust="spacingAndGlyphs">//!</text>
+<text x="70" y="71" fill="#535675" textLength="10" lengthAdjust="spacingAndGlyphs">2</text>
+<text x="90" y="71" fill="#d6e0f5" textLength="810" lengthAdjust="spacingAndGlyphs">//! [`Emulator`] takes the bytes a program prints. The `vte` crate works out what</text>
+<text x="70" y="91" fill="#535675" textLength="10" lengthAdjust="spacingAndGlyphs">3</text>
+<text x="90" y="91" fill="#d6e0f5" textLength="780" lengthAdjust="spacingAndGlyphs">//! they mean, and [`Screen`] does it: puts characters down, moves the cursor,</text>
+<text x="70" y="111" fill="#535675" textLength="10" lengthAdjust="spacingAndGlyphs">4</text>
+<text x="90" y="111" fill="#d6e0f5" textLength="790" lengthAdjust="spacingAndGlyphs">//! scrolls, clears. Nothing here runs a program or draws anything, and nothing</text>
+<text x="70" y="131" fill="#535675" textLength="10" lengthAdjust="spacingAndGlyphs">5</text>
+<text x="90" y="131" fill="#d6e0f5" textLength="620" lengthAdjust="spacingAndGlyphs">//! outside this file uses `vte`, so either could be replaced.</text>
+<rect x="190" y="136" width="700" height="20" fill="#1b1b2b"/>
+<text x="70" y="151" fill="#535675" textLength="10" lengthAdjust="spacingAndGlyphs">6</text>
+<text x="90" y="151" fill="#d6e0f5" textLength="30" lengthAdjust="spacingAndGlyphs">//!</text>
+<text x="190" y="151" fill="#303246" textLength="20" lengthAdjust="spacingAndGlyphs">╭─</text>
+<text x="220" y="151" fill="#cdbff5" textLength="90" lengthAdjust="spacingAndGlyphs">Live Grep</text>
+<text x="320" y="151" fill="#303246" textLength="570" lengthAdjust="spacingAndGlyphs">──────────────────────────────────────────────── 14/14 ─╮</text>
+<rect x="190" y="156" width="700" height="20" fill="#1b1b2b"/>
+<text x="70" y="171" fill="#535675" textLength="10" lengthAdjust="spacingAndGlyphs">7</text>
+<text x="90" y="171" fill="#d6e0f5" textLength="90" lengthAdjust="spacingAndGlyphs">//! Lines</text>
+<text x="190" y="171" fill="#303246" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+<text x="210" y="171" fill="#d6e0f5" textLength="130" lengthAdjust="spacingAndGlyphs">&gt; scrollback▏</text>
+<text x="880" y="171" fill="#303246" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+<rect x="190" y="176" width="20" height="20" fill="#1b1b2b"/>
+<rect x="210" y="176" width="660" height="20" fill="#3c3e58"/>
+<rect x="870" y="176" width="20" height="20" fill="#1b1b2b"/>
+<text x="70" y="191" fill="#535675" textLength="10" lengthAdjust="spacingAndGlyphs">8</text>
+<text x="90" y="191" fill="#d6e0f5" textLength="100" lengthAdjust="spacingAndGlyphs">//! the ne</text>
+<text x="190" y="191" fill="#303246" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+<text x="210" y="191" fill="#d6e0f5" textLength="660" lengthAdjust="spacingAndGlyphs">runtime/config.toml:70  scrollback = 10000           # rows per te</text>
+<text x="880" y="191" fill="#303246" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+<rect x="190" y="196" width="700" height="20" fill="#1b1b2b"/>
+<text x="70" y="211" fill="#535675" textLength="10" lengthAdjust="spacingAndGlyphs">9</text>
+<text x="190" y="211" fill="#303246" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+<text x="210" y="211" fill="#d6e0f5" textLength="170" lengthAdjust="spacingAndGlyphs">src/options.rs:63</text>
+<text x="400" y="211" fill="#767a9a" textLength="220" lengthAdjust="spacingAndGlyphs">pub scrollback: usize,</text>
+<text x="880" y="211" fill="#303246" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+<rect x="190" y="216" width="700" height="20" fill="#1b1b2b"/>
+<text x="60" y="231" fill="#535675" textLength="20" lengthAdjust="spacingAndGlyphs">10</text>
+<text x="90" y="231" fill="#d6e0f5" textLength="100" lengthAdjust="spacingAndGlyphs">use std::c</text>
+<text x="190" y="231" fill="#303246" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+<text x="210" y="231" fill="#d6e0f5" textLength="180" lengthAdjust="spacingAndGlyphs">src/options.rs:131</text>
+<text x="410" y="231" fill="#767a9a" textLength="350" lengthAdjust="spacingAndGlyphs">scrollback: crate::screen::HISTORY,</text>
+<text x="880" y="231" fill="#303246" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+<rect x="190" y="236" width="700" height="20" fill="#1b1b2b"/>
+<text x="60" y="251" fill="#535675" textLength="20" lengthAdjust="spacingAndGlyphs">11</text>
+<text x="90" y="251" fill="#d6e0f5" textLength="100" lengthAdjust="spacingAndGlyphs">use std::t</text>
+<text x="190" y="251" fill="#303246" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+<text x="210" y="251" fill="#d6e0f5" textLength="180" lengthAdjust="spacingAndGlyphs">src/options.rs:182</text>
+<text x="410" y="251" fill="#767a9a" textLength="130" lengthAdjust="spacingAndGlyphs">&quot;scrollback&quot;,</text>
+<text x="880" y="251" fill="#303246" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+<rect x="190" y="256" width="700" height="20" fill="#1b1b2b"/>
+<text x="60" y="271" fill="#535675" textLength="20" lengthAdjust="spacingAndGlyphs">12</text>
+<text x="190" y="271" fill="#303246" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+<text x="210" y="271" fill="#d6e0f5" textLength="180" lengthAdjust="spacingAndGlyphs">src/options.rs:201</text>
+<text x="410" y="271" fill="#767a9a" textLength="340" lengthAdjust="spacingAndGlyphs">self.scrollback = from.scrollback;</text>
+<text x="880" y="271" fill="#303246" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+<rect x="190" y="276" width="700" height="20" fill="#1b1b2b"/>
+<text x="60" y="291" fill="#535675" textLength="20" lengthAdjust="spacingAndGlyphs">13</text>
+<text x="90" y="291" fill="#d6e0f5" textLength="100" lengthAdjust="spacingAndGlyphs">use ratatu</text>
+<text x="190" y="291" fill="#303246" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+<text x="210" y="291" fill="#d6e0f5" textLength="180" lengthAdjust="spacingAndGlyphs">src/options.rs:264</text>
+<text x="410" y="291" fill="#767a9a" textLength="460" lengthAdjust="spacingAndGlyphs">&quot;scrollback&quot; =&gt; (&quot;scrollback&quot;, Opt::Num(&amp;mut s</text>
+<text x="880" y="291" fill="#303246" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+<rect x="190" y="296" width="700" height="20" fill="#1b1b2b"/>
+<text x="60" y="311" fill="#535675" textLength="20" lengthAdjust="spacingAndGlyphs">14</text>
+<text x="90" y="311" fill="#d6e0f5" textLength="100" lengthAdjust="spacingAndGlyphs">use unicod</text>
+<text x="190" y="311" fill="#303246" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+<text x="210" y="311" fill="#d6e0f5" textLength="160" lengthAdjust="spacingAndGlyphs">src/shell.rs:465</text>
+<text x="390" y="311" fill="#767a9a" textLength="470" lengthAdjust="spacingAndGlyphs">fn read(&amp;mut self, scrollback: usize) -&gt; bool {</text>
+<text x="880" y="311" fill="#303246" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+<rect x="190" y="316" width="700" height="20" fill="#1b1b2b"/>
+<text x="60" y="331" fill="#535675" textLength="20" lengthAdjust="spacingAndGlyphs">15</text>
+<text x="90" y="331" fill="#d6e0f5" textLength="100" lengthAdjust="spacingAndGlyphs">pub use vt</text>
+<text x="190" y="331" fill="#303246" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+<text x="210" y="331" fill="#d6e0f5" textLength="160" lengthAdjust="spacingAndGlyphs">src/shell.rs:468</text>
+<text x="390" y="331" fill="#767a9a" textLength="480" lengthAdjust="spacingAndGlyphs">let trimmed = screen.history_len() &gt; scrollback;</text>
+<text x="880" y="331" fill="#303246" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+<rect x="190" y="336" width="700" height="20" fill="#1b1b2b"/>
+<text x="60" y="351" fill="#535675" textLength="20" lengthAdjust="spacingAndGlyphs">16</text>
+<text x="90" y="351" fill="#d6e0f5" textLength="100" lengthAdjust="spacingAndGlyphs">use vte::a</text>
+<text x="190" y="351" fill="#303246" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+<text x="210" y="351" fill="#d6e0f5" textLength="160" lengthAdjust="spacingAndGlyphs">src/shell.rs:469</text>
+<text x="390" y="351" fill="#767a9a" textLength="370" lengthAdjust="spacingAndGlyphs">screen.set_history_limit(scrollback);</text>
+<text x="880" y="351" fill="#303246" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+<rect x="190" y="356" width="700" height="20" fill="#1b1b2b"/>
+<text x="60" y="371" fill="#535675" textLength="20" lengthAdjust="spacingAndGlyphs">17</text>
+<text x="130" y="371" fill="#d6e0f5" textLength="50" lengthAdjust="spacingAndGlyphs">Attr,</text>
+<text x="190" y="371" fill="#303246" textLength="700" lengthAdjust="spacingAndGlyphs">╰─ Ctrl-j/k · Enter · Esc ───────────────────────────────────────────╯</text>
+<text x="890" y="371" fill="#d6e0f5" textLength="160" lengthAdjust="spacingAndGlyphs">ClearMode, Mode,</text>
+<text x="60" y="391" fill="#535675" textLength="20" lengthAdjust="spacingAndGlyphs">18</text>
+<text x="130" y="391" fill="#d6e0f5" textLength="880" lengthAdjust="spacingAndGlyphs">NamedPrivateMode, PrivateMode, Processor, StandardCharset, TabulationClearMode, Timeout,</text>
+<text x="60" y="411" fill="#535675" textLength="20" lengthAdjust="spacingAndGlyphs">19</text>
+<text x="90" y="411" fill="#d6e0f5" textLength="20" lengthAdjust="spacingAndGlyphs">};</text>
+<text x="60" y="431" fill="#535675" textLength="20" lengthAdjust="spacingAndGlyphs">20</text>
+<text x="60" y="451" fill="#535675" textLength="20" lengthAdjust="spacingAndGlyphs">21</text>
+<text x="90" y="451" fill="#d6e0f5" textLength="310" lengthAdjust="spacingAndGlyphs">/// Rows kept above the screen.</text>
+<text x="60" y="471" fill="#535675" textLength="20" lengthAdjust="spacingAndGlyphs">22</text>
+<text x="90" y="471" fill="#d6e0f5" textLength="340" lengthAdjust="spacingAndGlyphs">pub const HISTORY: usize = 10_000;</text>
+<text x="60" y="491" fill="#535675" textLength="20" lengthAdjust="spacingAndGlyphs">23</text>
+<text x="90" y="491" fill="#d6e0f5" textLength="790" lengthAdjust="spacingAndGlyphs">/// A program can print this much without drawing anything before the parser is</text>
+<rect x="20" y="496" width="80" height="20" fill="#7fa6f0"/>
+<rect x="100" y="496" width="960" height="20" fill="#1b1b2b"/>
+<text x="30" y="511" fill="#1b1b2b" textLength="60" lengthAdjust="spacingAndGlyphs">NORMAL</text>
+<text x="110" y="511" fill="#d6e0f5" textLength="940" lengthAdjust="spacingAndGlyphs">src/screen.rs                                                                        rust  1:1</text>
+</g>
+</svg>
