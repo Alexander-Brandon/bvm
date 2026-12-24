@@ -627,6 +627,25 @@ impl Editor {
         }
     }
 
+    /// Like [`Editor::swap_attached`], for a document that is current only for
+    /// a moment: it gets no syntax tree unless a window already has one for it.
+    /// The second value says so, for [`Editor::return_attached`].
+    pub(crate) fn borrow_attached(&mut self) -> (Attached, bool) {
+        let kept = self.windows.attached.remove(&self.doc.id);
+        let was_kept = kept.is_some();
+        let mut new = kept.unwrap_or_else(|| self.attach_options().0);
+        new.opts.keep_editor_wide(&self.config_opts);
+        (self.set_attached(new), was_kept)
+    }
+
+    /// Undoes [`Editor::borrow_attached`], while the same document is current.
+    pub(crate) fn return_attached(&mut self, old: Attached, was_kept: bool) {
+        let theirs = self.set_attached(old);
+        if was_kept {
+            self.windows.attached.insert(self.doc.id, theirs);
+        }
+    }
+
     /// `:close`: closes this window. Its file stays open. Returns whether it closed.
     pub(crate) fn close_window(&mut self) -> bool {
         if self.windows.count() == 1 {

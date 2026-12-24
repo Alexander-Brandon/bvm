@@ -1,8 +1,9 @@
 //! A file's text and history: a rope, its undo tree, and how it maps to disk.
 //!
-//! The rope never holds the file's final newline or any `\r`: a trailing newline
-//! and CRLF line endings are remembered as flags and restored on save.
-//! That keeps line math simple everywhere else.
+//! The rope never holds the file's final newline, nor the `\r`s of a file that
+//! ends every line with CRLF: both are remembered as flags and restored on save.
+//! That keeps line math simple everywhere else. A file that mixes line endings
+//! keeps each `\r` as text, so saving changes no line that wasn't edited.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -84,6 +85,24 @@ pub struct Checkpoint {
     places: HashMap<u32, (usize, usize)>,
     diagnostics: Vec<Diagnostic>,
     decorations: BTreeMap<usize, Decorations>,
+}
+
+/// What [`Document::save`] wrote.
+#[derive(Debug)]
+pub struct Saved {
+    pub lines: usize,
+    pub bytes: usize,
+    /// Why the undo history couldn't be kept. The file itself is written.
+    pub undo_error: Option<io::Error>,
+}
+
+/// The longest file name the common file systems take, in bytes.
+const NAME_MAX: usize = 255;
+
+/// Whether every line break in `text` is CRLF, and there is one.
+pub(crate) fn is_crlf(text: &str) -> bool {
+    let crlf = text.matches("\r\n").count();
+    crlf > 0 && crlf == text.matches('\n').count()
 }
 
 static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -195,7 +214,7 @@ impl Document {
     fn decode(&mut self, bytes: Vec<u8>) -> io::Result<String> {
         let s = String::from_utf8(bytes)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "file is not valid UTF-8"))?;
-        self.crlf = s.contains("\r\n");
+        self.crlf = is_crlf(&s);
         let s = if self.crlf { s.replace("\r\n", "\n") } else { s };
         self.final_newline = s.ends_with('\n');
         Ok(s)
@@ -241,12 +260,18 @@ impl Document {
         }
     }
 
-    /// Undo files are named after the absolute path with `/` turned into `%`.
+    /// Undo files are named after the absolute path with `/` turned into `%`,
+    /// or after its hash when that is too long for a file name. Should two
+    /// paths share a hash, the hash of the text in the file tells them apart.
     fn undo_file(&self) -> Option<PathBuf> {
         let dir = self.undo_dir.as_ref()?;
         let path = self.path.as_ref()?;
         let abs = fs::canonicalize(path).ok()?;
-        Some(dir.join(abs.to_string_lossy().replace('/', "%")))
+        let name = abs.to_string_lossy().replace('/', "%");
+        if name.len() <= NAME_MAX {
+            return Some(dir.join(name));
+        }
+        Some(dir.join(format!("long-{:016x}", hash_bytes(name.as_bytes()))))
     }
 
     pub(crate) fn disk_stamp(&self) -> Option<crate::fsutil::Stamp> {
@@ -278,6 +303,13 @@ impl Document {
         self.disk = None;
     }
 
+    /// Takes back a new name the file could not be written under. `disk` is
+    /// what was known of the file under the old one.
+    pub(crate) fn restore_name(&mut self, path: Option<PathBuf>, disk: Option<crate::fsutil::Stamp>) {
+        self.path = path;
+        self.disk = disk;
+    }
+
     /// Whether another program changed, replaced or created the file since
     /// bvm read or wrote it.
     pub fn changed_on_disk(&self) -> bool {
@@ -296,8 +328,9 @@ impl Document {
             .map_or("[No Name]".into(), |p| p.display().to_string())
     }
 
-    /// Writes the file, then its undo history. Returns lines and bytes written.
-    pub fn save(&mut self) -> io::Result<(usize, usize)> {
+    /// Writes the file, then its undo history. Once the file is written this
+    /// has worked, whatever becomes of the history.
+    pub fn save(&mut self) -> io::Result<Saved> {
         self.commit();
         let path = self.path.clone().ok_or_else(|| io::Error::other("no file name"))?;
         let mut out = String::with_capacity(self.text.len_bytes() + 1);
@@ -308,14 +341,36 @@ impl Document {
         if self.final_newline || self.text.len_chars() > 0 {
             out.push('\n');
         }
-        if self.crlf {
-            out = out.replace('\n', "\r\n");
-        }
+        let out = self.with_line_ends(out);
         crate::fsutil::write_file(&path, out.as_bytes())?;
         self.disk = crate::fsutil::stamp(&path);
         self.saved_node = Some(self.undo.current);
-        self.write_undo(hash_bytes(out.as_bytes()))?;
-        Ok((self.len_lines(), out.len()))
+        Ok(Saved {
+            lines: self.len_lines(),
+            bytes: out.len(),
+            undo_error: self.write_undo(hash_bytes(out.as_bytes())).err(),
+        })
+    }
+
+    fn with_line_ends(&self, text: String) -> String {
+        if self.crlf { text.replace('\n', "\r\n") } else { text }
+    }
+
+    /// Writes lines `l1..=l2` to `path`, leaving this document as it is.
+    /// Returns lines and bytes written.
+    pub(crate) fn save_lines(&self, path: &Path, l1: usize, l2: usize) -> io::Result<(usize, usize)> {
+        let end = self.line_start(l2) + self.line_len(l2);
+        let text = format!("{}\n", self.text.slice(self.line_start(l1)..end));
+        let out = self.with_line_ends(text);
+        crate::fsutil::write_file(path, out.as_bytes())?;
+        Ok((l2 - l1 + 1, out.len()))
+    }
+
+    /// Only some of the lines were written to the document's own file: the
+    /// text here counts as unsaved, and that file as known.
+    pub(crate) fn partly_saved(&mut self) {
+        self.disk = self.path.as_deref().and_then(crate::fsutil::stamp);
+        self.saved_node = None;
     }
 
     fn write_undo(&self, hash: u64) -> io::Result<()> {
@@ -334,7 +389,7 @@ impl Document {
             .and_then(|p| fs::metadata(p).ok())
             .map_or(0o600, |m| m.permissions().mode() & 0o666);
         // Write beside it and rename, so a crash never leaves half an undo file.
-        let tmp = file.with_extension(format!("{}.tmp", std::process::id()));
+        let tmp = file.with_file_name(format!(".{}.tmp", std::process::id()));
         let f = fs::OpenOptions::new()
             .write(true)
             .create(true)
@@ -903,6 +958,25 @@ mod tests {
         let mut d = Document::open(&q, None).unwrap();
         d.save().unwrap();
         assert_eq!(fs::read_to_string(&q).unwrap(), "a\n");
+    }
+
+    #[test]
+    fn mixed_line_endings_are_kept() {
+        let p = scratch("mixed").join("f.txt");
+        for text in ["a\nb\r\nc\n", "a\r\nb\n", "a\nb\r\n", "a\rb\r\nc\r\n", "a\r\r\n"] {
+            fs::write(&p, text).unwrap();
+            let mut d = Document::open(&p, None).unwrap();
+            d.save().unwrap();
+            assert_eq!(fs::read_to_string(&p).unwrap(), text);
+        }
+        // Editing one line leaves the others as they were.
+        fs::write(&p, "a\nb\r\nc\n").unwrap();
+        let mut d = Document::open(&p, None).unwrap();
+        assert_eq!(d.text.to_string(), "a\nb\r\nc");
+        d.begin(0);
+        d.insert(0, "x");
+        d.save().unwrap();
+        assert_eq!(fs::read_to_string(&p).unwrap(), "xa\nb\r\nc\n");
     }
 
     #[test]

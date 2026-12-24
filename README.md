@@ -102,6 +102,7 @@ a language server client, TOML config and themes, and a small dependency tree.
 - **Files:** opening another file keeps the current one in the background, changes
   and undo included (the `hidden` option, on by default). `Ctrl-o` and `Ctrl-i` walk the
   jump list across files; `:wa` writes every changed file.
+  `:1,5w part.txt` writes only those lines, as a copy (`!` to replace a file).
 - **Files changed elsewhere:** when another program changes an open file, bvm reads it
   again, as a change `u` takes back. A file with unsaved changes is left alone, with
   a warning. `:set noautoread` turns this off.
@@ -113,7 +114,8 @@ a language server client, TOML config and themes, and a small dependency tree.
   `find.grep` searches the folder's text as you type (the text as typed, not a
   regex; case ignored unless it has a capital) and opens the hit where it matched;
   `Ctrl-o` comes back. It uses `rg`, or `grep -r` when rg isn't installed (which
-  doesn't read `.gitignore`, but skips `.git`, `target` and `node_modules`). On screens 120
+  doesn't read `.gitignore`, but skips `.git`, `target` and `node_modules`), and stops
+  after 5 seconds or 2000 hits. On screens 120
   columns wide, a pane shows the highlighted file.
 - **Buffer list:** each file gets a number when first opened. `:ls` opens a picker of
   the open files on the one shown before; `:b` takes a number or part of a name;
@@ -500,7 +502,10 @@ the debugger.
 cargo test
 GOLDEN=dw cargo test --test golden           # one golden case
 FUZZ_ROUNDS=20000 cargo test --test fuzz     # longer random run
+BVM_TEST_SHELL=/bin/dash cargo test --test shell   # the terminal pane with another shell
 ```
+
+CI runs rustfmt, clippy and the tests on Linux and macOS (`.github/workflows/ci.yml`).
 
 The syntax tests use tree-sitter-rust and tree-sitter-md as dev-dependencies, at the
 revisions the registry pins, so they need no network and no installed grammars.
@@ -568,6 +573,7 @@ Undo history and global marks live in `$XDG_STATE_HOME/bvm` (default `~/.local/s
 | `tests/finder.rs` | The finders; grep with both rg and grep |
 | `tests/gui.rs` | The mouse editing style |
 | `tests/search.rs` | The control panel's search |
+| `tests/slow_search.rs` | Searches with an `rg` that prints nothing |
 | `tests/clipboard.rs` | Pasting, `Ctrl-c`, the clipboard actions |
 | `tests/decorations.rs` | Plugin decorations drawn, moved with edits, and kept per file |
 | `tests/fuzz.rs` | Random key sequences, with highlighting and completion on, must not panic |

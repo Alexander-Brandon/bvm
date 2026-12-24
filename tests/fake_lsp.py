@@ -14,7 +14,7 @@ step. Its first argument picks the position encoding: utf-8 or utf-16 (default).
   implementation   every line `impl <word>`
   references       every occurrence of the word
   rename           every occurrence, through a workspace edit
-  completion       alpha, alphabet (adds an import), beta (replaces the word)
+  completion       alpha, alphabet (adds an import, in two edits at one place), beta (replaces the word)
   formatting       trailing white space removed
   codeAction       "Add semicolon" at the end of the line
   signatureHelp    for f(a, b) while the cursor is inside the parentheses
@@ -149,6 +149,10 @@ def handle(msg):
             a, b = offset(t, c["range"]["start"]), offset(t, c["range"]["end"])
             docs[uri] = t[:a] + c["text"] + t[b:]
         publish(uri)
+    elif method == "textDocument/didSave":
+        # To the log, for tests to read.
+        sys.stderr.write("saved %s\n" % p["textDocument"]["uri"].rsplit("/", 1)[1])
+        sys.stderr.flush()
     elif method == "textDocument/hover":
         text = docs[p["textDocument"]["uri"]]
         word = word_at(text, offset(text, p["position"]))
@@ -191,7 +195,8 @@ def handle(msg):
         reply({"isIncomplete": False, "items": [
             {"label": "alpha", "kind": 3, "detail": "fn alpha()", "documentation": "The first letter."},
             {"label": "alphabet", "kind": 6, "additionalTextEdits": [
-                {"range": rng(text, 0, 0), "newText": "use letters;\n"}]},
+                {"range": rng(text, 0, 0), "newText": "use "},
+                {"range": rng(text, 0, 0), "newText": "letters;\n"}]},
             {"label": "beta", "kind": 14, "textEdit": {"range": rng(text, s, e), "newText": "beta_value"}},
         ]})
     elif method == "textDocument/formatting":

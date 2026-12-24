@@ -535,3 +535,173 @@ fn definition_in_another_window() {
     s.action("window.right");
     assert!(s.ed.doc.path.as_ref().unwrap().ends_with("another.rs"));
 }
+
+/// `:wa` tells the server about files in the background too, and formats them.
+#[test]
+fn saving_every_file() {
+    let Some(mut s) = Session::start("save-all", "fn main() {}\n", "utf-16") else {
+        return;
+    };
+    // A formatter for the language, run on save.
+    let languages = fs::read_to_string(s.dir.join("languages.toml")).unwrap()
+        + "formatter = { command = \"sed\", args = [\"s/  */ /g\"] }\nformat_on_save = true\n";
+    fs::write(s.dir.join("languages.toml"), languages).unwrap();
+    let cfg = bvm::config::Config::load(&s.dir);
+    assert!(cfg.errors.is_empty(), "{:?}", cfg.errors);
+    s.ed.apply_config(&cfg);
+
+    s.keys("GA  // a<Esc>");
+    let other = s.dir.join("another.rs");
+    s.ed.run_ex(&format!("e {}", other.display()));
+    s.wait("the server to open the other file", |ed| ed.doc.lsp_encoding.is_some());
+    s.keys("A  // b<Esc>");
+    s.ed.run_ex("wa");
+    assert_eq!(fs::read_to_string(&other).unwrap(), "fn other() {} // b\n");
+    let main = fs::read_to_string(s.dir.join("main.rs")).unwrap();
+    assert_eq!(main, "fn main() {} // a\n");
+    let log = s.dir.join("logs/rust.log");
+    s.wait("both saves", |_| {
+        let log = fs::read_to_string(&log).unwrap_or_default();
+        log.contains("saved main.rs") && log.contains("saved another.rs")
+    });
+    // The server saw the formatter's change to the file in the background.
+    s.ed.run_ex(&format!("e {}", s.dir.join("main.rs").display()));
+    s.in_step();
+}
+
+/// Text typed between asking for a rename and the answer moves what the answer
+/// is about: nothing is changed, rather than the wrong places.
+#[test]
+fn a_stale_rename_is_refused() {
+    let Some(mut s) = Session::start("stale", "fn f() {}\nfn g() { f() }\n", "utf-16") else {
+        return;
+    };
+    s.keys("4|:rename call<CR>");
+    // Typed before the answer is read.
+    s.keys("Oabcdef<Esc>");
+    let typed = "abcdef\nfn f() {}\nfn g() { f() }";
+    s.wait("the answer", |ed| ed.message.is_some() || ed.doc.text != typed);
+    assert_eq!(s.ed.doc.text.to_string(), typed);
+    let m = s.ed.message.as_ref().unwrap();
+    assert!(m.error && m.text.contains("changed since"), "{}", m.text);
+    // Asked again, it works.
+    s.keys("j4|:rename call<CR>");
+    s.wait("the rename", |ed| ed.doc.text.to_string().contains("g() { call() }"));
+    s.in_step();
+}
+
+/// A code action chosen after the text changed is refused too.
+#[test]
+fn a_stale_code_action_is_refused() {
+    let Some(mut s) = Session::start("stale-action", "fn f() {}\nlet x = 1\n", "utf-16") else {
+        return;
+    };
+    s.keys("j");
+    s.action("lsp.code_action");
+    s.wait("code actions", |ed| ed.ide.menu.is_some());
+    // As reading a file changed on disk does, with the list open.
+    s.ed.doc.insert(0, "// new\n");
+    s.keys("<CR>");
+    assert_eq!(s.ed.doc.text.to_string(), "// new\nfn f() {}\nlet x = 1");
+    let m = s.ed.message.as_ref().unwrap();
+    assert!(m.error && m.text.contains("changed since"), "{}", m.text);
+}
+
+impl Session {
+    /// The server asks for `edit`; returns what bvm says about it.
+    fn server_edits(&mut self, edit: serde_json::Value) -> String {
+        self.ed.message = None;
+        self.ed.handle_lsp(Incoming::Message {
+            server: 0,
+            msg: serde_json::json!({"id": 900, "method": "workspace/applyEdit", "params": {"edit": edit}}),
+        });
+        self.ed.message.as_ref().map(|m| m.text.clone()).unwrap_or_default()
+    }
+
+    /// A `TextDocumentEdit` that puts `text` at the start of `file`.
+    fn at_start(&self, file: &str, version: Option<i64>, text: &str) -> serde_json::Value {
+        let start = serde_json::json!({"line": 0, "character": 0});
+        serde_json::json!({
+            "textDocument": {"uri": bvm::lsp::path_to_uri(&self.dir.join(file)), "version": version},
+            "edits": [{"range": {"start": start, "end": start}, "newText": text}],
+        })
+    }
+
+    fn read(&self, file: &str) -> String {
+        fs::read_to_string(self.dir.join(file)).unwrap()
+    }
+}
+
+#[test]
+fn workspace_edits_are_all_or_nothing() {
+    use serde_json::json;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let Some(mut s) = Session::start("all-or-nothing", "fn main() {}\n", "utf-16") else {
+        return;
+    };
+    let main = "fn main() {}";
+    let other = "fn other() {}\n";
+
+    // The last file isn't there: those before it stay as they are.
+    let changes = [
+        s.at_start("main.rs", None, "A"),
+        s.at_start("another.rs", None, "B"),
+        s.at_start("missing.rs", None, "C"),
+    ];
+    let said = s.server_edits(json!({"documentChanges": changes}));
+    assert!(said.contains("missing.rs"), "{said}");
+    assert_eq!(
+        (s.ed.doc.text.to_string().as_str(), s.read("another.rs").as_str()),
+        (main, other)
+    );
+
+    // The last one can't be written: the one before it gets its text back.
+    let locked = s.dir.join("locked");
+    fs::create_dir_all(&locked).unwrap();
+    fs::write(locked.join("l.rs"), "locked\n").unwrap();
+    let mode = |p: &Path, m| fs::set_permissions(p, fs::Permissions::from_mode(m)).unwrap();
+    mode(&locked.join("l.rs"), 0o444);
+    mode(&locked, 0o555);
+    let changes = [
+        s.at_start("main.rs", None, "A"),
+        s.at_start("another.rs", None, "B"),
+        s.at_start("locked/l.rs", None, "C"),
+    ];
+    let said = s.server_edits(json!({"documentChanges": changes}));
+    mode(&locked, 0o755);
+    assert!(said.contains("l.rs") && said.contains("nothing was changed"), "{said}");
+    assert_eq!(
+        (s.ed.doc.text.to_string().as_str(), s.read("another.rs").as_str()),
+        (main, other)
+    );
+
+    // An old version of an open file.
+    let said = s.server_edits(json!({"documentChanges": [
+        s.at_start("another.rs", None, "B"),
+        s.at_start("main.rs", Some(-1), "A"),
+    ]}));
+    assert!(said.contains("changed since"), "{said}");
+    assert_eq!(
+        (s.ed.doc.text.to_string().as_str(), s.read("another.rs").as_str()),
+        (main, other)
+    );
+
+    // It works: the file on disk is replaced whole, and what bvm can't do is said.
+    let ino = |s: &Session| fs::metadata(s.dir.join("another.rs")).unwrap().ino();
+    let before = ino(&s);
+    let said = s.server_edits(json!({"documentChanges": [
+        {"kind": "create", "uri": "file:///nowhere"},
+        s.at_start("main.rs", Some(0), "A"),
+        s.at_start("another.rs", None, "B"),
+    ]}));
+    assert!(said.starts_with("left out 1 file operation:"), "{said}");
+    assert_eq!(s.ed.doc.text.to_string(), "Afn main() {}");
+    assert_eq!(s.read("another.rs"), "Bfn other() {}\n");
+    assert_ne!(ino(&s), before, "a new file renamed over it");
+    s.in_step();
+
+    // A CRLF file keeps its line endings.
+    fs::write(s.dir.join("another.rs"), "a\r\nb\r\n").unwrap();
+    s.server_edits(json!({"documentChanges": [s.at_start("another.rs", None, "x\n")]}));
+    assert_eq!(s.read("another.rs"), "x\r\na\r\nb\r\n");
+}

@@ -1,11 +1,11 @@
 //! The control panel's search: a query, and every place the project has it,
 //! grouped by file. The results stay up while you work through them.
 //!
-//! The search itself is `find.grep`'s (see [`crate::finder`]), run on a thread
-//! so that typing never waits for it. A new query kills the one before.
+//! The search itself, a [`Searcher`], is also `find.grep`'s (see
+//! [`crate::finder`]). It runs on a thread, so that typing never waits for it,
+//! and a new query kills the one before.
 
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use crate::editor::{Editor, Mode};
 use crate::explorer::Focus;
-use crate::finder::{GrepTool, match_col, parse_hit};
+use crate::finder::{GrepTool, lines_within, match_col, parse_hit};
 use crate::keys::{self, ctrl};
 use crate::ops::Region;
 
@@ -49,14 +49,23 @@ pub enum Row {
     Hit(usize, usize),
 }
 
+/// Who asked for a search.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum For {
+    Panel,
+    /// `find.grep`.
+    Picker,
+}
+
 /// What a search came back with.
 pub struct Found {
     number: u64,
-    files: Vec<FileHits>,
+    who: For,
+    pub(crate) files: Vec<FileHits>,
     cut: bool,
 }
 
-type Notify = Arc<dyn Fn(Found) + Send + Sync>;
+pub(crate) type Notify = Arc<dyn Fn(Found) + Send + Sync>;
 
 /// The search that is running, shared with its thread.
 #[derive(Default)]
@@ -64,7 +73,67 @@ struct Running {
     /// Goes up with every search; results of an older one are dropped.
     number: u64,
     child: Option<Child>,
-    expired: bool,
+}
+
+/// Runs searches on a thread, one at a time.
+#[derive(Default)]
+pub(crate) struct Searcher {
+    running: Arc<Mutex<Running>>,
+    busy: bool,
+}
+
+impl Searcher {
+    /// Searches `root` for `query` in place of the search before. What it finds
+    /// goes to `notify`; without one (in tests), or with nothing to search
+    /// for, it is returned.
+    pub(crate) fn start(
+        &mut self,
+        who: For,
+        tool: GrepTool,
+        root: &Path,
+        query: &str,
+        notify: Option<Notify>,
+    ) -> Option<Found> {
+        self.stop();
+        let number = lock(&self.running).number;
+        if query.trim().is_empty() {
+            return Some(Found {
+                number,
+                who,
+                files: Vec::new(),
+                cut: false,
+            });
+        }
+        let Some(notify) = notify else {
+            return run(who, tool, root, query, &self.running, number);
+        };
+        self.busy = true;
+        let (root, query, running) = (root.to_path_buf(), query.to_string(), self.running.clone());
+        std::thread::spawn(move || {
+            if let Some(found) = run(who, tool, &root, &query, &running, number) {
+                notify(found);
+            }
+        });
+        None
+    }
+
+    /// Whether `found` answers the search started last, which is then over.
+    pub(crate) fn finish(&mut self, found: &Found) -> bool {
+        let last = found.number == lock(&self.running).number;
+        self.busy &= !last;
+        last
+    }
+
+    /// Kills the search that is running, if any.
+    pub(crate) fn stop(&mut self) {
+        let mut r = lock(&self.running);
+        r.number += 1;
+        if let Some(mut child) = r.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        self.busy = false;
+    }
 }
 
 #[derive(Default)]
@@ -85,8 +154,7 @@ pub struct SearchView {
     searched: String,
     /// When to run the search typed.
     due: Option<Instant>,
-    since: Option<Instant>,
-    running: Arc<Mutex<Running>>,
+    searcher: Searcher,
     tool: Option<GrepTool>,
     notify: Option<Notify>,
 }
@@ -95,9 +163,9 @@ fn lock(running: &Mutex<Running>) -> MutexGuard<'_, Running> {
     running.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Runs one search to its end. `None` when a newer one took over.
-fn run(tool: GrepTool, root: &Path, query: &str, running: &Mutex<Running>, number: u64) -> Option<Found> {
-    let mut lines = Vec::new();
+/// Runs one search to its end, or to a limit. `None` when a newer one took over.
+fn run(who: For, tool: GrepTool, root: &Path, query: &str, running: &Mutex<Running>, number: u64) -> Option<Found> {
+    let (mut lines, mut cut) = (Vec::new(), false);
     let mut cmd = tool.command(query);
     cmd.current_dir(root)
         .stdin(Stdio::null())
@@ -114,12 +182,8 @@ fn run(tool: GrepTool, root: &Path, query: &str, running: &Mutex<Running>, numbe
             }
             r.child = Some(child);
         }
-        for line in out.into_iter().flat_map(|o| BufReader::new(o).split(b'\n')) {
-            let Ok(line) = line else { break };
-            lines.push(String::from_utf8_lossy(&line).into_owned());
-            if lines.len() >= MAX_HITS {
-                break;
-            }
+        if let Some(out) = out {
+            (lines, cut) = lines_within(out, MAX_HITS, LIMIT);
         }
     }
     let mut r = lock(running);
@@ -130,7 +194,6 @@ fn run(tool: GrepTool, root: &Path, query: &str, running: &Mutex<Running>, numbe
         let _ = child.kill();
         let _ = child.wait();
     }
-    let cut = r.expired || lines.len() >= MAX_HITS;
     drop(r);
     let mut files: BTreeMap<String, Vec<Hit>> = BTreeMap::new();
     for line in &lines {
@@ -151,36 +214,37 @@ fn run(tool: GrepTool, root: &Path, query: &str, running: &Mutex<Running>, numbe
             folded: false,
         })
         .collect();
-    Some(Found { number, files, cut })
+    Some(Found {
+        number,
+        who,
+        files,
+        cut,
+    })
 }
 
 impl SearchView {
-    /// Where results go when they are ready. Without it (in tests) a search
-    /// finishes before the call that started it returns.
+    /// Where results go when they are ready, `find.grep`'s too. Without it (in
+    /// tests) a search finishes before the call that started it returns.
     pub fn set_notify(&mut self, notify: Notify) {
         self.notify = Some(notify);
     }
 
+    pub(crate) fn notify(&self) -> Option<Notify> {
+        self.notify.clone()
+    }
+
     /// When [`Editor::search_tick`] has something to do.
     pub(crate) fn deadline(&self) -> Option<Instant> {
-        let limit = self.since.map(|s| s + LIMIT);
-        [self.due, limit].into_iter().flatten().min()
+        self.due
     }
 
     pub fn searching(&self) -> bool {
-        self.due.is_some() || self.since.is_some()
+        self.due.is_some() || self.searcher.busy
     }
 
     /// Kills the search that is running, if any.
     pub(crate) fn stop(&mut self) {
-        let mut r = lock(&self.running);
-        r.number += 1;
-        r.expired = false;
-        if let Some(mut child) = r.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-        self.since = None;
+        self.searcher.stop();
     }
 
     /// Results found, and in how many files.
@@ -231,10 +295,9 @@ impl SearchView {
     }
 
     fn accept(&mut self, found: Found) {
-        if found.number != lock(&self.running).number {
+        if !self.searcher.finish(&found) {
             return;
         }
-        self.since = None;
         let same = self.searched == self.query;
         // Searched again after a save: stay on the same result, folds and all.
         let place = |v: &SearchView| match v.rows.get(v.selected)? {
@@ -412,32 +475,12 @@ impl Editor {
         true
     }
 
-    /// Starts the search once typing has paused, and stops one that takes too
-    /// long.
+    /// Starts the search once typing has paused.
     pub fn search_tick(&mut self) {
-        let now = Instant::now();
-        if self.finds.since.is_some_and(|s| now >= s + LIMIT) {
-            self.finds.since = None;
-            let mut r = lock(&self.finds.running);
-            r.expired = true;
-            if let Some(child) = &mut r.child {
-                let _ = child.kill();
-            }
-        }
-        if self.finds.due.is_none_or(|due| due > now) {
+        if self.finds.due.is_none_or(|due| due > Instant::now()) {
             return;
         }
         self.finds.due = None;
-        self.finds.stop();
-        let number = lock(&self.finds.running).number;
-        let query = self.finds.query.clone();
-        if query.trim().is_empty() {
-            return self.search_found(Found {
-                number,
-                files: Vec::new(),
-                cut: false,
-            });
-        }
         if self.finds.tool.is_none() {
             self.finds.tool = GrepTool::find();
         }
@@ -447,22 +490,9 @@ impl Editor {
         if self.finds.root.as_os_str().is_empty() {
             self.finds.root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         }
-        let root = self.finds.root.clone();
-        let running = self.finds.running.clone();
-        match self.finds.notify.clone() {
-            Some(notify) => {
-                self.finds.since = Some(now);
-                std::thread::spawn(move || {
-                    if let Some(found) = run(tool, &root, &query, &running, number) {
-                        notify(found);
-                    }
-                });
-            }
-            None => {
-                if let Some(found) = run(tool, &root, &query, &running, number) {
-                    self.search_found(found);
-                }
-            }
+        let f = &mut self.finds;
+        if let Some(found) = f.searcher.start(For::Panel, tool, &f.root, &f.query, f.notify.clone()) {
+            self.search_found(found);
         }
     }
 
@@ -471,7 +501,11 @@ impl Editor {
         self.finds.root = root.to_path_buf();
     }
 
+    /// What a search found, for the panel or a `find.grep` picker.
     pub fn search_found(&mut self, found: Found) {
+        if found.who == For::Picker {
+            return self.grep_found(found);
+        }
         self.finds.accept(found);
         self.finds_opened = false;
     }

@@ -51,6 +51,8 @@ pub enum MenuAction {
     CodeActions {
         server: usize,
         actions: Vec<Value>,
+        /// The documents when the actions were asked for.
+        seen: lsp::Versions,
     },
     /// A plugin's picker: plugin `index`, its own `id`, and extra keys with the
     /// action each reports.
@@ -60,33 +62,19 @@ pub enum MenuAction {
         actions: Vec<(char, String)>,
     },
     /// `diagnostic.list`: the server that reported each, and where it is.
-    Problems {
-        places: Vec<(usize, Location)>,
-    },
+    Problems { places: Vec<(usize, Location)> },
     /// The buffer list: the file each item opens.
-    Buffers {
-        paths: Vec<std::path::PathBuf>,
-    },
+    Buffers { paths: Vec<std::path::PathBuf> },
     /// Quitting would end what runs in a pane.
-    Running {
-        restart: bool,
-    },
+    Running { restart: bool },
     /// `:session`: the session each item opens.
-    Sessions {
-        list: Vec<crate::session::Info>,
-    },
+    Sessions { list: Vec<crate::session::Info> },
     /// Keep the session or delete it.
-    DeleteSession {
-        info: crate::session::Info,
-    },
+    DeleteSession { info: crate::session::Info },
     /// Save, don't save or cancel, before closing this file or quitting.
-    Unsaved {
-        quit: bool,
-    },
+    Unsaved { quit: bool },
     /// `find.files`: the file each item opens; several when marked.
-    Files {
-        paths: Vec<std::path::PathBuf>,
-    },
+    Files { paths: Vec<std::path::PathBuf> },
     /// `find.grep`: each hit's file, line and column, 0-based.
     Grep {
         root: std::path::PathBuf,
@@ -167,6 +155,8 @@ pub struct Ide {
     pub problems: crate::problems::Problems,
     /// When a Live picker's query goes to its plugin.
     pub(crate) query_due: Option<std::time::Instant>,
+    /// `find.grep`'s search.
+    pub(crate) grep: crate::search::Searcher,
     /// The picker's preview pane: what it shows, for how many rows, and the lines.
     pub preview: Option<(bvm_api::Preview, usize, Vec<StyledLine>)>,
     ticket: u64,
@@ -471,6 +461,51 @@ pub fn replace_minimal(doc: &mut Document, new: &str, cursor: &mut usize) -> usi
     let target = target.min(doc.len_lines() - 1);
     *cursor = doc.line_start(target) + col.min(doc.line_len(target));
     hunks.len()
+}
+
+/// What [`Editor::apply_workspace_edit`] did.
+struct Applied {
+    edits: usize,
+    files: usize,
+    /// File creates, renames and deletes left out.
+    skipped: usize,
+}
+
+impl Applied {
+    fn skipped_note(&self) -> Option<String> {
+        let s = if self.skipped == 1 { "" } else { "s" };
+        (self.skipped > 0).then(|| {
+            format!(
+                "left out {} file operation{s}: bvm can't create, rename or delete files for a server yet",
+                self.skipped
+            )
+        })
+    }
+}
+
+/// A file that isn't open, with its text before and after a `WorkspaceEdit`.
+struct DiskEdit {
+    path: PathBuf,
+    old: String,
+    new: String,
+}
+
+/// Writes every file, each in one go. When one can't be written, those
+/// before it get their old text back.
+fn write_all_or_none(files: &[DiskEdit]) -> Result<(), String> {
+    for (i, f) in files.iter().enumerate() {
+        let Err(e) = crate::fsutil::write_file(&f.path, f.new.as_bytes()) else {
+            continue;
+        };
+        let mut text = format!("{}: {e}; nothing was changed", f.path.display());
+        for done in &files[..i] {
+            if let Err(e) = crate::fsutil::write_file(&done.path, done.old.as_bytes()) {
+                text = format!("{text}, except {}, which can't be put back: {e}", done.path.display());
+            }
+        }
+        return Err(text);
+    }
+    Ok(())
 }
 
 /// Runs a formatter: the text goes to its stdin, the result comes from stdout.
@@ -822,10 +857,21 @@ impl Editor {
                 } => self.on_diagnostics(server, &uri, &diagnostics),
                 Event::ApplyEdit { server, id, edit } => {
                     let enc = self.lsp.get(server).map_or(PosEncoding::Utf16, |s| s.encoding);
-                    let applied = self.apply_workspace_edit(&edit, enc).is_ok();
+                    let answer = match self.apply_workspace_edit(&edit, enc, None) {
+                        Ok(done) => {
+                            if let Some(note) = done.skipped_note() {
+                                self.error(note);
+                            }
+                            json!({"applied": true})
+                        }
+                        Err(e) => {
+                            self.error(e.clone());
+                            json!({"applied": false, "failureReason": e})
+                        }
+                    };
                     self.lsp_sync();
                     if let Some(s) = self.lsp.get(server) {
-                        s.reply(id, json!({"applied": applied}));
+                        s.reply(id, answer);
                     }
                 }
                 Event::Message { error, text } => {
@@ -1061,7 +1107,7 @@ impl Editor {
             "rename",
             "textDocument/rename",
             json!({"newName": new_name}),
-            Pending::Rename,
+            Pending::Rename { seen: self.versions() },
         );
     }
 
@@ -1120,7 +1166,7 @@ impl Editor {
             "code actions",
             "textDocument/codeAction",
             json!({"range": range, "context": {"diagnostics": diags, "triggerKind": 1}}),
-            Pending::CodeAction,
+            Pending::CodeAction { seen: self.versions() },
         );
     }
 
@@ -1204,32 +1250,28 @@ impl Editor {
         }
     }
 
-    /// Before writing: run the formatter when the language asks for it.
-    pub(crate) fn format_before_save(&mut self) {
+    /// Before writing: run the formatter when the language asks for it. Saving
+    /// goes ahead without it; the error says why the file isn't formatted.
+    pub(crate) fn format_before_save(&mut self) -> Result<(), String> {
         let lang = self
             .language
             .clone()
             .and_then(|l| self.runtime.as_ref()?.languages.get(&l).cloned());
-        let Some(lang) = lang.filter(|l| l.format_on_save) else {
-            return;
+        let Some(cmd) = lang.filter(|l| l.format_on_save).and_then(|l| l.formatter) else {
+            return Ok(());
         };
-        let Some(cmd) = lang.formatter else { return };
-        match run_formatter(
+        let out = run_formatter(
             &cmd,
             &self.doc.full_text(),
             self.doc.path.as_deref(),
             &self.lsp.tool_path,
-        ) {
-            Ok(out) => {
-                self.doc.begin(self.cursor);
-                let mut cursor = self.cursor;
-                replace_minimal(&mut self.doc, &out, &mut cursor);
-                self.doc.commit();
-                self.set_cursor(cursor);
-            }
-            // Saving still goes ahead; the message says why it wasn't formatted.
-            Err(e) => self.error(e),
-        }
+        )?;
+        self.doc.begin(self.cursor);
+        let mut cursor = self.cursor;
+        replace_minimal(&mut self.doc, &out, &mut cursor);
+        self.doc.commit();
+        self.set_cursor(cursor);
+        Ok(())
     }
 
     /// Replaces the text with `new`, one undo step, changing only lines that differ.
@@ -1409,18 +1451,24 @@ impl Editor {
                 let new = lsp::apply_to_string(&self.doc.full_text(), &edits, enc);
                 self.set_text_minimal(&new, &name);
             }
-            Pending::Rename => match self.apply_workspace_edit(&value, enc) {
-                Ok((edits, files)) => {
+            Pending::Rename { seen } => match self.apply_workspace_edit(&value, enc, Some(&seen)) {
+                Ok(done) => {
                     let s = |n: usize| if n == 1 { "" } else { "s" };
-                    self.info(format!(
-                        "renamed: {edits} change{} in {files} file{}",
-                        s(edits),
-                        s(files)
-                    ));
+                    let text = format!(
+                        "renamed: {} change{} in {} file{}",
+                        done.edits,
+                        s(done.edits),
+                        done.files,
+                        s(done.files)
+                    );
+                    match done.skipped_note() {
+                        Some(note) => self.error(format!("{text}; {note}")),
+                        None => self.info(text),
+                    }
                 }
                 Err(e) => self.error(e),
             },
-            Pending::CodeAction => {
+            Pending::CodeAction { seen } => {
                 let actions: Vec<Value> = value
                     .as_array()
                     .cloned()
@@ -1442,7 +1490,7 @@ impl Editor {
                 self.open_menu(Menu::new(
                     "Code actions",
                     items,
-                    MenuAction::CodeActions { server, actions },
+                    MenuAction::CodeActions { server, actions, seen },
                 ));
             }
             Pending::Completion { ticket } => self.on_completion(ticket, &value, enc),
@@ -1571,45 +1619,105 @@ impl Editor {
         self.set_cursor(pos);
     }
 
-    /// Applies a `WorkspaceEdit`: to the current document and files in the
-    /// background as changes you can undo, to other files on disk. Returns the
-    /// number of edits and files.
-    fn apply_workspace_edit(&mut self, edit: &Value, enc: PosEncoding) -> Result<(usize, usize), String> {
+    /// Every open document and its version, for [`Editor::apply_workspace_edit`].
+    fn versions(&self) -> lsp::Versions {
+        let docs = std::iter::once(&self.doc).chain(self.parked.iter().map(|p| &p.doc));
+        docs.map(|d| (d.id, d.version)).collect()
+    }
+
+    /// Whether edits to the open document `doc` are for a text it no longer
+    /// has: it changed since `seen`, or the server names an older version.
+    fn is_stale(&self, doc: &Document, edits: &lsp::FileEdits, seen: Option<&lsp::Versions>) -> bool {
+        // One opened since then has what is on disk until it is changed.
+        let then = |seen: &lsp::Versions| seen.iter().find(|(id, _)| *id == doc.id).map_or(0, |(_, v)| *v);
+        if seen.is_some_and(|s| then(s) != doc.version) {
+            return true;
+        }
+        let uri = doc.path.as_deref().map(lsp::path_to_uri).unwrap_or_default();
+        let sent = self
+            .lsp
+            .running()
+            .find_map(|s| s.open.get(&uri).filter(|(id, _)| *id == doc.id));
+        matches!((edits.version, sent), (Some(v), Some((_, sent))) if v != *sent)
+    }
+
+    /// Applies a `WorkspaceEdit`: to open files as changes you can undo, to
+    /// other files on disk. All of it or, with an error, nothing: every file's
+    /// new text is worked out before the first is changed. `seen` is what the
+    /// documents were when the server was asked.
+    fn apply_workspace_edit(
+        &mut self,
+        edit: &Value,
+        enc: PosEncoding,
+        seen: Option<&lsp::Versions>,
+    ) -> Result<Applied, String> {
+        if self.sub_preview.is_some() {
+            return Err("can't change files while a substitute is previewed".into());
+        }
+        // The versions sent are then those of the texts here.
+        self.lsp_sync();
         let (files, skipped) = lsp::workspace_edit(edit);
         if skipped > 0 && files.is_empty() {
             return Err("the server wants to create, rename or delete files, which bvm can't do yet".into());
         }
-        let current = self.current_uri();
+        let mut open: Vec<(u64, String)> = Vec::new();
+        let mut on_disk: Vec<DiskEdit> = Vec::new();
         let mut count = 0;
-        for (uri, edits) in &files {
-            count += edits.len();
-            if Some(uri) == current.as_ref() {
-                let new = lsp::apply_to_string(&self.doc.full_text(), edits, enc);
+        for f in &files {
+            count += f.edits.len();
+            let path = lsp::uri_to_path(&f.uri).ok_or_else(|| format!("can't edit {}", f.uri))?;
+            if let Some(doc) = self.open_doc(&path) {
+                if self.is_stale(doc, f, seen) {
+                    let name = rel_path(&path);
+                    return Err(format!(
+                        "{name} changed since the server was asked; nothing was changed"
+                    ));
+                }
+                // A file can come twice: the second edits are for what the first made.
+                match open.iter_mut().find(|(id, _)| *id == doc.id) {
+                    Some((_, text)) => *text = lsp::apply_to_string(text, &f.edits, enc),
+                    None => open.push((doc.id, lsp::apply_to_string(&doc.full_text(), &f.edits, enc))),
+                }
+                continue;
+            }
+            let i = match on_disk.iter().position(|d| d.path == path) {
+                Some(i) => i,
+                None => {
+                    let old = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+                    let new = old.clone();
+                    on_disk.push(DiskEdit { path, old, new });
+                    on_disk.len() - 1
+                }
+            };
+            let d = &mut on_disk[i];
+            d.new = lsp::apply_to_string(&d.new, &f.edits, enc);
+            // Servers send new lines with LF.
+            if crate::document::is_crlf(&d.old) {
+                d.new = d.new.replace("\r\n", "\n").replace('\n', "\r\n");
+            }
+        }
+        // Files on disk first, as only these can fail.
+        write_all_or_none(&on_disk)?;
+        let changed = open.len() + on_disk.len();
+        for (id, new) in open {
+            if self.doc.id == id {
                 self.doc.commit();
                 self.doc.begin(self.cursor);
                 let mut cursor = self.cursor;
                 replace_minimal(&mut self.doc, &new, &mut cursor);
                 self.doc.commit();
                 self.set_cursor(cursor);
-                continue;
-            }
-            let parked = self
-                .parked
-                .iter_mut()
-                .find(|p| p.doc.path.as_deref().map(lsp::path_to_uri).as_ref() == Some(uri));
-            if let Some(p) = parked {
-                let new = lsp::apply_to_string(&p.doc.full_text(), edits, enc);
+            } else if let Some(p) = self.parked.iter_mut().find(|p| p.doc.id == id) {
                 p.doc.begin(p.cursor);
                 replace_minimal(&mut p.doc, &new, &mut p.cursor);
                 p.doc.commit();
-                continue;
             }
-            let path = lsp::uri_to_path(uri).ok_or_else(|| format!("can't edit {uri}"))?;
-            let old = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-            let new = lsp::apply_to_string(&old, edits, enc);
-            std::fs::write(&path, new).map_err(|e| format!("{}: {e}", path.display()))?;
         }
-        Ok((count, files.len()))
+        Ok(Applied {
+            edits: count,
+            files: changed,
+            skipped,
+        })
     }
 
     // ---- popups and menus -------------------------------------------------------
@@ -1695,6 +1803,7 @@ impl Editor {
     /// than a choice, comes through here, so a plugin's picker hears `Closed`.
     pub(crate) fn close_menu(&mut self) {
         self.ide.query_due = None;
+        self.ide.grep.stop();
         self.ide.preview = None;
         if let Some(Menu {
             action: MenuAction::Plugin { index, id, .. },
@@ -1744,6 +1853,7 @@ impl Editor {
             return;
         };
         self.ide.query_due = None;
+        self.ide.grep.stop();
         self.ide.preview = None;
         let chosen = menu.chosen();
         match menu.action {
@@ -1780,12 +1890,17 @@ impl Editor {
                 let enc = self.lsp.get(*server).map_or(PosEncoding::Utf16, |s| s.encoding);
                 self.jump_to(place, enc);
             }
-            MenuAction::CodeActions { server, actions } => {
+            MenuAction::CodeActions { server, actions, seen } => {
                 let a = &actions[i];
                 let enc = self.lsp.get(server).map_or(PosEncoding::Utf16, |s| s.encoding);
                 if let Some(edit) = a.get("edit") {
-                    if let Err(e) = self.apply_workspace_edit(edit, enc) {
-                        return self.error(e);
+                    match self.apply_workspace_edit(edit, enc, Some(&seen)) {
+                        Ok(done) => {
+                            if let Some(note) = done.skipped_note() {
+                                self.error(note);
+                            }
+                        }
+                        Err(e) => return self.error(e),
                     }
                     self.lsp_sync();
                 }
@@ -2281,7 +2396,7 @@ impl Editor {
         if !item.additional.is_empty() {
             const CURSOR: char = '\u{f8fe}';
             self.doc.marks.insert(CURSOR, self.cursor);
-            let mut spans: Vec<(usize, usize, String)> = item
+            let spans: Vec<(usize, usize, String)> = item
                 .additional
                 .iter()
                 .map(|e| {
@@ -2290,8 +2405,7 @@ impl Editor {
                     (s, t, e.text.clone())
                 })
                 .collect();
-            spans.sort_by_key(|s| std::cmp::Reverse(s.0));
-            for (s, e, t) in spans {
+            for (s, e, t) in lsp::back_to_front(spans) {
                 self.doc.remove(s, e);
                 self.doc.insert(s, &t);
             }

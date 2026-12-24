@@ -3,6 +3,7 @@
 //! buffer list (`:ls`, `:b`, `:bn`, `:bp`, `:bd`), and
 //! plugin commands (see [`crate::plugins`]).
 
+use crate::buffers::same_file;
 use crate::document::Document;
 use crate::editor::{Editor, Mode};
 use crate::regex::Match;
@@ -130,6 +131,13 @@ impl Cursor<'_> {
     fn rest(&self) -> String {
         self.s[self.i.min(self.s.len())..].iter().collect()
     }
+}
+
+/// What [`Editor::write_with_hooks`] wrote, and what went wrong beside it.
+pub(crate) struct Written {
+    lines: usize,
+    bytes: usize,
+    pub(crate) notes: Vec<String>,
 }
 
 /// The editor as it was before a previewed `:s`, to put back.
@@ -328,7 +336,17 @@ impl Editor {
             }
             "write" => {
                 let arg = c.rest();
-                self.write_as(Some(arg.trim()).filter(|a| !a.is_empty()), bang);
+                let arg = Some(arg.trim()).filter(|a| !a.is_empty());
+                match range {
+                    // Every line, to the file itself, is a plain write.
+                    Some((0, last)) if arg.is_none() && last == self.last_line() => {
+                        self.write_as(None, bang);
+                    }
+                    Some((l1, l2)) => self.write_lines(l1, l2, arg, bang),
+                    None => {
+                        self.write_as(arg, bang);
+                    }
+                }
             }
             "rename" => {
                 let arg = c.rest();
@@ -349,6 +367,8 @@ impl Editor {
                 self.close_window();
             }
             "only" => self.only_window(),
+            // Quitting after writing some of the lines would lose the others.
+            "wq" | "wqall" | "xit" | "xall" if range.is_some() => self.error("E481: No range allowed"),
             "wq" | "wqall" | "xit" | "xall" => {
                 let arg = c.rest();
                 let arg = Some(arg.trim()).filter(|a| !a.is_empty());
@@ -510,27 +530,39 @@ impl Editor {
         self.quit = true;
     }
 
-    /// Saves, optionally under a new name. Reports the result; returns whether it worked.
     /// `:w [path]`, or with `force` `:w!`: also over a file that another
     /// program changed since bvm read it, or another file already there.
+    /// Reports the result; returns whether it worked. If not, the buffer keeps
+    /// the name it had.
     pub(crate) fn write_as(&mut self, path: Option<&str>, force: bool) -> bool {
-        let same = |a: &std::path::Path, b: &std::path::Path| {
-            a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y)
+        let Some(p) = path else {
+            return self.write_current(force);
         };
-        if let Some(p) = path {
-            let p = std::path::Path::new(p);
-            let other = self.doc.path.as_deref().is_none_or(|cur| !same(cur, p));
-            if other && !force && p.exists() {
-                self.error("E13: File exists (add ! to override)");
-                return false;
-            }
-            if other {
-                // Another file: what was on disk for the old name says nothing about it.
-                self.doc.forget_disk();
-            }
-            self.doc.path = Some(p.into());
-            self.regs.file_name = Some(p.display().to_string());
+        let p = std::path::Path::new(p);
+        let other = self.doc.path.as_deref().is_none_or(|cur| !same_file(cur, p));
+        if other && !force && p.exists() {
+            self.error("E13: File exists (add ! to override)");
+            return false;
         }
+        let (id, old, disk) = (self.doc.id, self.doc.path.clone(), self.doc.disk_stamp());
+        let old_name = self.regs.file_name.clone();
+        if other {
+            // Another file: what was on disk for the old name says nothing about it.
+            self.doc.forget_disk();
+        }
+        self.doc.path = Some(p.into());
+        self.regs.file_name = Some(p.display().to_string());
+        let ok = self.write_current(force);
+        // Unless a plugin asked about the write switched files.
+        if !ok && self.doc.id == id {
+            self.doc.restore_name(old, disk);
+            self.regs.file_name = old_name;
+        }
+        ok
+    }
+
+    /// Writes the current file under its own name.
+    fn write_current(&mut self, force: bool) -> bool {
         if self.doc.path.is_none() {
             self.error("E32: No file name");
             return false;
@@ -542,26 +574,76 @@ impl Editor {
             ));
             return false;
         }
-        self.plugin_write_event(true);
-        self.format_before_save();
-        let format_error = self.message.as_ref().filter(|m| m.error).map(|m| m.text.clone());
-        match self.doc.save() {
-            Ok((lines, bytes)) => {
-                let mut text = format!("\"{}\" {lines}L, {bytes}B written", self.doc.display_name());
-                if let Some(e) = format_error {
-                    text = format!("{text} (not formatted: {e})");
-                }
-                self.info(text);
-                self.save_global_marks();
-                self.lsp_sync();
-                self.lsp_did_save();
+        match self.write_with_hooks() {
+            Ok(w) => {
+                let notes: String = w.notes.iter().map(|n| format!(" ({n})")).collect();
+                let name = self.doc.display_name();
+                self.info(format!("\"{name}\" {}L, {}B written{notes}", w.lines, w.bytes));
                 self.plugin_write_event(false);
                 true
             }
             Err(e) => {
-                self.error(format!("E212: Can't write \"{}\": {e}", self.doc.display_name()));
+                self.error(e);
                 false
             }
+        }
+    }
+
+    /// Every step of saving the current document: plugins, the formatter, the
+    /// file itself and the language server. [`Editor::plugin_write_event`] for
+    /// after the write is left to the caller, as it may show a message.
+    pub(crate) fn write_with_hooks(&mut self) -> Result<Written, String> {
+        let id = self.doc.id;
+        self.message = None;
+        self.plugin_write_event(true);
+        if self.doc.id != id {
+            return Err("a plugin switched files before the write; nothing was written".into());
+        }
+        let mut notes: Vec<String> = self
+            .message
+            .take()
+            .filter(|m| m.error)
+            .map(|m| m.text)
+            .into_iter()
+            .collect();
+        if let Err(e) = self.format_before_save() {
+            notes.push(format!("not formatted: {e}"));
+        }
+        let saved = self
+            .doc
+            .save()
+            .map_err(|e| format!("E212: Can't write \"{}\": {e}", self.doc.display_name()))?;
+        if let Some(e) = saved.undo_error {
+            notes.push(format!("undo history not saved: {e}"));
+        }
+        self.save_global_marks();
+        self.lsp_sync();
+        self.lsp_did_save();
+        Ok(Written {
+            lines: saved.lines,
+            bytes: saved.bytes,
+            notes,
+        })
+    }
+
+    /// `:{range}w[!] [path]`: a copy of those lines, as they are. The buffer
+    /// keeps its name and its unsaved changes, so no plugin or formatter runs.
+    fn write_lines(&mut self, l1: usize, l2: usize, path: Option<&str>, force: bool) {
+        let Some(path) = path.map(std::path::PathBuf::from).or_else(|| self.doc.path.clone()) else {
+            return self.error("E32: No file name");
+        };
+        if !force && path.exists() {
+            return self.error("E13: File exists (add ! to write only these lines to it)");
+        }
+        let own = self.doc.path.as_deref().is_some_and(|cur| same_file(cur, &path));
+        match self.doc.save_lines(&path, l1, l2) {
+            Ok((lines, bytes)) => {
+                if own {
+                    self.doc.partly_saved();
+                }
+                self.info(format!("\"{}\" {lines}L, {bytes}B written", path.display()));
+            }
+            Err(e) => self.error(format!("E212: Can't write \"{}\": {e}", path.display())),
         }
     }
 

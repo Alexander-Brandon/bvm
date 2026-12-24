@@ -275,37 +275,90 @@ impl Editor {
             .collect()
     }
 
-    /// `:wall`: writes every changed file, the current one and those in the background.
+    /// `:wall`: writes every changed file, the current one and those in the
+    /// background, all through the same steps.
     pub(crate) fn write_all(&mut self, force: bool) -> bool {
         let ok = !self.doc.is_modified() || self.doc.path.is_none() || self.write_as(None, force);
+        let changed = |p: &&Parked| p.doc.is_modified() && p.doc.path.is_some();
+        let ids: Vec<u64> = self.parked.iter().filter(changed).map(|p| p.doc.id).collect();
         let mut written = 0;
-        for p in &mut self.parked {
-            if p.doc.is_modified() && p.doc.path.is_some() {
-                if !force && p.doc.changed_on_disk() {
-                    let msg = format!(
-                        "W12: \"{}\" changed on disk since it was read (:wa! overwrites it)",
-                        p.doc.display_name()
-                    );
-                    self.message = Some(crate::editor::Message { text: msg, error: true });
+        let mut notes = Vec::new();
+        for id in ids {
+            let result = self.with_parked(id, |ed| {
+                let name = ed.doc.display_name();
+                if !force && ed.doc.changed_on_disk() {
+                    return Err(format!(
+                        "W12: \"{name}\" changed on disk since it was read (:wa! overwrites it)"
+                    ));
+                }
+                let w = ed.write_with_hooks()?;
+                ed.plugin_write_event(false);
+                Ok(w.notes
+                    .into_iter()
+                    .map(|n| format!(" (\"{name}\": {n})"))
+                    .collect::<String>())
+            });
+            match result {
+                Some(Ok(n)) => {
+                    written += 1;
+                    notes.push(n);
+                }
+                Some(Err(e)) => {
+                    self.error(e);
                     return false;
                 }
-                match p.doc.save() {
-                    Ok(_) => written += 1,
-                    Err(e) => {
-                        let msg = format!("E212: Can't write \"{}\": {e}", p.doc.display_name());
-                        self.message = Some(crate::editor::Message { text: msg, error: true });
-                        return false;
-                    }
-                }
+                // Closed by a plugin while another file was written.
+                None => {}
             }
         }
         if written > 0 && ok {
             self.info(format!(
-                "{written} more file{} written",
-                if written == 1 { "" } else { "s" }
+                "{written} more file{} written{}",
+                if written == 1 { "" } else { "s" },
+                notes.concat()
             ));
         }
         ok
+    }
+
+    /// Runs `f` with the background file `id` as the current one, with its own
+    /// options and language, then puts everything back. `None` when it isn't
+    /// in the background. Should `f` (a plugin) switch files, that stands.
+    fn with_parked<R>(&mut self, id: u64, f: impl FnOnce(&mut Editor) -> R) -> Option<R> {
+        let at = |ed: &Editor, id: u64| ed.parked.iter().position(|p| p.doc.id == id);
+        let i = at(self, id)?;
+        let here = self.doc.id;
+        let swap = |ed: &mut Editor, i: usize| {
+            std::mem::swap(&mut ed.doc, &mut ed.parked[i].doc);
+            std::mem::swap(&mut ed.cursor, &mut ed.parked[i].cursor);
+        };
+        swap(self, i);
+        let (attached, was_attached) = self.borrow_attached();
+        let uri = self
+            .doc
+            .path
+            .as_deref()
+            .map(crate::lsp::path_to_uri)
+            .unwrap_or_default();
+        let open = self.lsp.running().find(|s| s.open.contains_key(&uri)).map(|s| s.id);
+        let server = std::mem::replace(&mut self.ide.server, open);
+        let mode = std::mem::replace(&mut self.mode, Mode::Normal);
+        let (view, want_col) = (self.view, self.want_col);
+        let (insert, select) = (self.insert.take(), self.select.take());
+
+        let out = f(self);
+
+        if let Some(i) = at(self, here).filter(|_| self.doc.id == id) {
+            self.return_attached(attached, was_attached);
+            swap(self, i);
+            self.ide.server = server;
+            self.mode = mode;
+            (self.view, self.want_col) = (view, want_col);
+            (self.insert, self.select) = (insert, select);
+            // Plugins last saw the other file.
+            self.plugins.saw_file(id);
+        }
+        Some(out)
     }
 }
 

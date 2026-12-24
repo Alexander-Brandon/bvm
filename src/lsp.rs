@@ -39,6 +39,9 @@ pub enum Incoming {
 /// Delivers messages from reader threads; the main loop wakes on each.
 pub type Notify = Arc<dyn Fn(Incoming) + Send + Sync>;
 
+/// The id and version of each open document at some moment.
+pub type Versions = Vec<(u64, u64)>;
+
 /// What a request was for, so its reply can be routed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Pending {
@@ -60,8 +63,13 @@ pub enum Pending {
         version: u64,
     },
     References,
-    Rename,
-    CodeAction,
+    /// `seen` is what the documents were when asking, to refuse a stale answer.
+    Rename {
+        seen: Versions,
+    },
+    CodeAction {
+        seen: Versions,
+    },
     SignatureHelp {
         ticket: u64,
     },
@@ -817,27 +825,51 @@ pub fn edits(v: &Value) -> Vec<Edit> {
         .collect()
 }
 
-/// The edits of a `WorkspaceEdit`, per file uri, in the order given. File
+/// What a `WorkspaceEdit` changes in one file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileEdits {
+    pub uri: String,
+    /// The version of the open document the edits are for, when the server says.
+    pub version: Option<i64>,
+    pub edits: Vec<Edit>,
+}
+
+/// The edits of a `WorkspaceEdit`, per file, in the order given. File
 /// creates, renames and deletes are left out and counted in the second value.
-pub fn workspace_edit(v: &Value) -> (Vec<(String, Vec<Edit>)>, usize) {
-    let mut out: Vec<(String, Vec<Edit>)> = Vec::new();
+pub fn workspace_edit(v: &Value) -> (Vec<FileEdits>, usize) {
+    let mut out = Vec::new();
     let mut skipped = 0;
     if let Some(changes) = v.get("documentChanges").and_then(Value::as_array) {
         for c in changes {
             match (c.get("textDocument"), c.get("edits")) {
-                (Some(td), Some(e)) => {
-                    let uri = td.get("uri").and_then(Value::as_str).unwrap_or("").to_string();
-                    out.push((uri, edits(e)));
-                }
+                (Some(td), Some(e)) => out.push(FileEdits {
+                    uri: td.get("uri").and_then(Value::as_str).unwrap_or("").to_string(),
+                    version: td.get("version").and_then(Value::as_i64),
+                    edits: edits(e),
+                }),
                 _ => skipped += 1,
             }
         }
     } else if let Some(changes) = v.get("changes").and_then(Value::as_object) {
         for (uri, e) in changes {
-            out.push((uri.clone(), edits(e)));
+            out.push(FileEdits {
+                uri: uri.clone(),
+                version: None,
+                edits: edits(e),
+            });
         }
     }
     (out, skipped)
+}
+
+/// Puts `(start, end, text)` edits, all relative to the same text, in the order
+/// to apply them: last first, so the offsets of those still to come stay valid.
+/// Edits at the same place end up in the text in the server's order, and an
+/// insert goes before text replaced from the same start.
+pub(crate) fn back_to_front<T>(mut spans: Vec<(usize, usize, T)>) -> impl Iterator<Item = (usize, usize, T)> {
+    // Stable, which keeps the server's order for ties.
+    spans.sort_by_key(|(start, end, _)| (*start, *end));
+    spans.into_iter().rev()
 }
 
 /// Applies edits given in (line, byte column) positions to a string, as one
@@ -865,14 +897,12 @@ pub fn apply_to_string(text: &str, edits: &[Edit], enc: PosEncoding) -> String {
         }
         le
     };
-    let mut spans: Vec<(usize, usize, &str)> = edits
+    let spans: Vec<(usize, usize, &str)> = edits
         .iter()
         .map(|e| (offset(e.start), offset(e.end), e.text.as_str()))
         .collect();
-    // Back to front, so earlier offsets stay valid; edits at the same place keep their order.
-    spans.sort_by_key(|s| std::cmp::Reverse(s.0));
     let mut out = text.to_string();
-    for (s, e, t) in spans {
+    for (s, e, t) in back_to_front(spans) {
         if s <= e && e <= out.len() {
             out.replace_range(s..e, t);
         }
@@ -936,6 +966,22 @@ mod tests {
             apply_to_string(text, &e8, PosEncoding::Utf8),
             "fn a() {\n    y = 1;\n}\n"
         );
+    }
+
+    #[test]
+    fn edits_at_one_place() {
+        let edit = |from, to, text: &str| Edit {
+            start: (0, from),
+            end: (0, to),
+            text: text.into(),
+        };
+        let apply = |text: &str, e: &[Edit]| apply_to_string(text, e, PosEncoding::Utf16);
+        // Inserts end up in the order the server gave them.
+        assert_eq!(apply("x", &[edit(0, 0, "A"), edit(0, 0, "B")]), "ABx");
+        // An insert goes before the text replaced there, whichever comes first.
+        let (insert, replace) = (edit(1, 1, "I"), edit(1, 2, "R"));
+        assert_eq!(apply("abc", &[insert.clone(), replace.clone()]), "aIRc");
+        assert_eq!(apply("abc", &[replace, insert]), "aIRc");
     }
 
     #[test]

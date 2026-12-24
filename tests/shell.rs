@@ -13,6 +13,12 @@ use bvm::shell::{Pane, encode};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers as Mods, MouseButton, MouseEvent, MouseEventKind};
 use ropey::Rope;
 
+/// It reads no config of the user's. `/bin/sh` is a different shell on each
+/// system; BVM_TEST_SHELL tries another.
+fn shell_program() -> String {
+    std::env::var("BVM_TEST_SHELL").unwrap_or_else(|_| "/bin/sh".into())
+}
+
 fn editor() -> Editor {
     let mut doc = Document::empty();
     doc.text = Rope::from_str("the code\n");
@@ -20,8 +26,7 @@ fn editor() -> Editor {
     ed.regs.use_clipboard = false;
     ed.opts.set("mouse").unwrap();
     ed.caps.keyboard = true;
-    // The same everywhere, and it reads no config of the user's.
-    ed.shell.program = Some("/bin/sh".into());
+    ed.shell.program = Some(shell_program());
     ed
 }
 
@@ -66,7 +71,31 @@ fn cmd_j(ed: &mut Editor) {
     screen(ed);
 }
 
-/// Types a line into the shell.
+/// Whether the shell in the active pane waits for a command, with nothing
+/// typed yet.
+fn at_prompt(ed: &Editor) -> bool {
+    let pane = if ed.active_pane() == Some(Pane::Agent) {
+        &ed.agent
+    } else {
+        &ed.shell
+    };
+    let Some(e) = pane.emulator() else { return false };
+    e.screen.row(e.screen.cursor().0, 0).unwrap().text().ends_with('$')
+}
+
+/// Gives the shell a command. Typed before the prompt is there, it would be
+/// shown twice or have the prompt after it, depending on the shell.
+fn command(ed: &mut Editor, text: &str) {
+    until(ed, "prompt", |ed, _| at_prompt(ed));
+    for c in text.chars() {
+        press(ed, KeyCode::Char(c), Mods::NONE);
+    }
+    // Shown now, so the next command can't take this prompt for its own.
+    until(ed, "echo", |ed, _| !at_prompt(ed));
+    press(ed, KeyCode::Enter, Mods::NONE);
+}
+
+/// Types a line into a program.
 fn line(ed: &mut Editor, text: &str) {
     for c in text.chars() {
         press(ed, KeyCode::Char(c), Mods::NONE);
@@ -91,7 +120,7 @@ fn typing_hiding_and_exit() {
     assert!(!ed.shell.running(), "nothing runs until asked for");
     cmd_j(&mut ed);
     assert!((ed.active_pane() == Some(Pane::Terminal)) && ed.shell.running());
-    line(&mut ed, "echo sum-$((40+2))");
+    command(&mut ed, "echo sum-$((40+2))");
     until_row(&mut ed, "sum-42");
     let rows = screen(&mut ed);
     assert!(rows[0].contains("the code"), "{rows:?}");
@@ -100,21 +129,21 @@ fn typing_hiding_and_exit() {
     assert_eq!(ed.doc.text.to_string(), "the code\n");
 
     // Hidden, the shell goes on, and the keys are the editor's again.
-    line(&mut ed, "x=kept");
+    command(&mut ed, "x=kept");
     cmd_j(&mut ed);
     assert!(!ed.shell.shown && ed.shell.running());
     ed.type_keys("x");
     assert_eq!(ed.doc.text.to_string(), "he code\n");
     cmd_j(&mut ed);
-    line(&mut ed, "echo $x-$x");
+    command(&mut ed, "echo $x-$x");
     until_row(&mut ed, "kept-kept");
 
-    line(&mut ed, "exit");
+    command(&mut ed, "exit");
     until(&mut ed, "end", |ed, _| !ed.shell.running());
     assert!(!ed.shell.shown && ed.focus == Focus::Editor);
     // And a new one can start.
     ed.run_ex("terminal");
-    line(&mut ed, "echo a$((1+1))");
+    command(&mut ed, "echo a$((1+1))");
     until_row(&mut ed, "a2");
 }
 
@@ -150,13 +179,13 @@ fn the_shell_knows_its_size() {
     let mut ed = editor();
     cmd_j(&mut ed);
     // 22 rows without the status lines: a third is the pane's, one its title.
-    line(&mut ed, "stty size");
+    command(&mut ed, "stty size");
     until_row(&mut ed, "6 60");
     // Dragged by its title row.
     mouse(&mut ed, MouseEventKind::Down(MouseButton::Left), 5, 15);
     mouse(&mut ed, MouseEventKind::Drag(MouseButton::Left), 5, 10);
     mouse(&mut ed, MouseEventKind::Up(MouseButton::Left), 5, 10);
-    line(&mut ed, "stty size");
+    command(&mut ed, "stty size");
     until_row(&mut ed, "11 60");
     // The code keeps some rows.
     mouse(&mut ed, MouseEventKind::Down(MouseButton::Left), 5, 10);
@@ -168,15 +197,13 @@ fn the_shell_knows_its_size() {
 fn control_c_reaches_the_program() {
     let mut ed = editor();
     cmd_j(&mut ed);
-    line(&mut ed, "echo go; sleep 60; echo $?-status");
+    command(&mut ed, "echo go; sleep 60; echo $?-status");
     until_row(&mut ed, "go");
     press(&mut ed, KeyCode::Char('c'), Mods::CONTROL);
     until(&mut ed, "prompt after ^C", |ed, rows| {
-        let screen = &ed.shell.emulator().unwrap().screen;
-        let at_prompt = screen.row(screen.cursor().0, 0).unwrap().text().ends_with('$');
-        at_prompt && rows.iter().any(|r| r.starts_with("^C"))
+        at_prompt(ed) && rows.iter().any(|r| r.starts_with("^C"))
     });
-    line(&mut ed, "echo ba''ck");
+    command(&mut ed, "echo ba''ck");
     until_row(&mut ed, "back");
 }
 
@@ -184,7 +211,7 @@ fn control_c_reaches_the_program() {
 fn scrolling_back() {
     let mut ed = editor();
     cmd_j(&mut ed);
-    line(&mut ed, "i=0; while [ $i -lt 50 ]; do i=$((i+1)); echo n$i; done");
+    command(&mut ed, "i=0; while [ $i -lt 50 ]; do i=$((i+1)); echo n$i; done");
     until_row(&mut ed, "n50");
     for _ in 0..5 {
         mouse(&mut ed, MouseEventKind::ScrollUp, 5, 18);
@@ -203,7 +230,7 @@ fn scrolling_back() {
 fn output_without_end_and_stopping() {
     let mut ed = editor();
     cmd_j(&mut ed);
-    line(&mut ed, "echo pid=$$; while :; do echo again; done");
+    command(&mut ed, "echo pid=$$; while :; do echo again; done");
     until_row(&mut ed, "again");
     let e = ed.shell.emulator().unwrap();
     let (rows, back) = (e.screen.size().0, e.screen.history_len());
@@ -224,8 +251,9 @@ fn pasting() {
     let mut ed = editor();
     cmd_j(&mut ed);
     ed.handle_paste("echo one-$((1))\necho two-$((2))\n");
-    until_row(&mut ed, "two-2");
-    assert!(screen(&mut ed).iter().any(|r| r == "one-1"));
+    // Both lines are there at once, so a prompt may come before the output.
+    until(&mut ed, "output", |_, rows| rows.iter().any(|r| r.ends_with("two-2")));
+    assert!(screen(&mut ed).iter().any(|r| r.ends_with("one-1")));
     assert_eq!(ed.doc.text.to_string(), "the code\n");
 }
 
@@ -283,7 +311,7 @@ fn selecting_and_copying() {
     let mut ed = editor();
     cmd_j(&mut ed);
     // Cleared first, so the rows are known. The pane's text starts at row 16.
-    line(
+    command(
         &mut ed,
         "clear; printf 'one two\\nsee /tmp/a-b.txt:3, ok\\n\\346\\227\\245 x\\n'; sleep 60",
     );
@@ -321,7 +349,7 @@ fn selecting_and_copying() {
 fn a_selection_stays_on_its_text() {
     let mut ed = editor();
     cmd_j(&mut ed);
-    line(
+    command(
         &mut ed,
         "clear; echo keep me; read x; for i in 1 2 3 4 5 6 7 8 9; do echo n$i; done",
     );
@@ -347,7 +375,7 @@ fn a_long_line_copies_as_one() {
     let mut ed = editor();
     cmd_j(&mut ed);
     let long = "0123456789".repeat(7);
-    line(&mut ed, &format!("clear; echo {long}; sleep 60"));
+    command(&mut ed, &format!("clear; echo {long}; sleep 60"));
     until(&mut ed, "output", |_, rows| rows[17] == "0123456789");
     for _ in 0..3 {
         mouse(&mut ed, MouseEventKind::Down(MouseButton::Left), 3, 17);
@@ -371,7 +399,7 @@ fn resizing_with_keys() {
     shift_cmd(&mut ed, 'K');
     shift_cmd(&mut ed, 'K');
     assert_eq!(title(&mut ed), 11);
-    line(&mut ed, "stty size");
+    command(&mut ed, "stty size");
     until_row(&mut ed, "10 60");
     shift_cmd(&mut ed, 'J');
     assert_eq!(title(&mut ed), 13);
@@ -399,7 +427,7 @@ fn resizing_with_keys() {
 
 fn agent(command: &str) -> Editor {
     let mut ed = editor();
-    ed.agent.program = Some("/bin/sh".into());
+    ed.agent.program = Some(shell_program());
     ed.opts.agentcommand = command.into();
     ed
 }
@@ -498,7 +526,7 @@ fn both_panes_and_the_dock() {
     // The terminal goes under the code only, and each has its own keys.
     cmd_j(&mut ed);
     assert_eq!(ed.active_pane(), Some(Pane::Terminal));
-    line(&mut ed, "echo in-$((3+4))");
+    command(&mut ed, "echo in-$((3+4))");
     until(&mut ed, "both", |_, rows| {
         rows[1].starts_with("from-agent") && rows.iter().any(|r| r.ends_with("│in-7"))
     });
@@ -521,7 +549,7 @@ fn the_agent_pane_starts_nothing_by_itself() {
     assert_eq!(bvm::options::Options::default().agentcommand, "");
     let mut ed = agent("");
     cmd_option_b(&mut ed);
-    line(&mut ed, "echo shell-$((1+1))");
+    command(&mut ed, "echo shell-$((1+1))");
     until(&mut ed, "a shell", |_, rows| {
         rows.iter().any(|r| r.starts_with("shell-2"))
     });
@@ -533,7 +561,7 @@ fn quitting_asks_while_something_runs() {
     // A shell that waits for a command is no reason to ask.
     let mut ed = editor();
     cmd_j(&mut ed);
-    line(&mut ed, "echo up");
+    command(&mut ed, "echo up");
     until_row(&mut ed, "up");
     press(&mut ed, KeyCode::Up, Mods::SUPER);
     ed.run_ex("q");
@@ -542,7 +570,7 @@ fn quitting_asks_while_something_runs() {
     for (ex, restart) in [("q", false), ("qa", false), ("restart", true)] {
         let mut ed = editor();
         cmd_j(&mut ed);
-        line(&mut ed, "echo go; sleep 60");
+        command(&mut ed, "echo go; sleep 60");
         until_row(&mut ed, "go");
         let start = Instant::now();
         while !ed.shell.busy() && start.elapsed() < Duration::from_secs(5) {
@@ -711,13 +739,13 @@ fn a_command_in_the_terminal() {
 
     // A shell is still there afterwards, and one that prints nothing closes itself.
     cmd_j(&mut ed);
-    line(&mut ed, "X=kept");
+    command(&mut ed, "X=kept");
     ed.run_ex("terminal read x");
     line(&mut ed, "");
     until(&mut ed, "the shell", |ed, _| ed.focus == Focus::Editor);
     assert!(ed.shell.shown && ed.shell.running());
     cmd_j(&mut ed);
-    line(&mut ed, "echo $X-1");
+    command(&mut ed, "echo $X-1");
     until_row(&mut ed, "kept-1");
 }
 
@@ -844,7 +872,7 @@ fn a_plugins_program_in_the_terminal() {
 
     // Shown, but the keys stay with the code. A shell that was there comes back.
     cmd_j(&mut ed);
-    line(&mut ed, "X=kept");
+    command(&mut ed, "X=kept");
     cmd_j(&mut ed);
     ed.plugin_action("runs.cat");
     let pid: i32 = message(&ed).strip_prefix("process ").unwrap().parse().unwrap();
@@ -875,6 +903,6 @@ fn a_plugins_program_in_the_terminal() {
     });
     press(&mut ed, KeyCode::Enter, Mods::NONE);
     cmd_j(&mut ed);
-    line(&mut ed, "echo $X-1");
+    command(&mut ed, "echo $X-1");
     until_row(&mut ed, "kept-1");
 }

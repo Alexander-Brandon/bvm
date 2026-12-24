@@ -154,6 +154,14 @@ impl Plugins {
         }
     }
 
+    /// Plugins were shown file `id` for a moment: the next tick tells them that
+    /// another file is the current one.
+    pub(crate) fn saw_file(&mut self, id: u64) {
+        if let Some(seen) = &mut self.seen {
+            seen.doc = id;
+        }
+    }
+
     pub fn set_notify(&mut self, notify: Notify) {
         self.notify = Some(notify);
     }

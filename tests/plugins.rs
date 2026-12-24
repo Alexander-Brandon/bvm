@@ -89,6 +89,32 @@ fn trim_on_save() {
     assert!(message(&ed).contains("written"), "{}", message(&ed));
 }
 
+/// `:wa` saves files in the background like the one shown.
+#[test]
+fn trim_on_save_of_every_file() {
+    let dir = scratch("save-all");
+    let config = format!("{TRIM}[plugin.trim]\non_save = true\n");
+    let (mut ed, _) = editor(&dir, "one  \ntwo\n", &config, &[&trim::PLUGIN]);
+    let other = dir.join("other.txt");
+    fs::write(&other, "x\ny\n").unwrap();
+    ed.type_keys("jA \t<Esc>");
+    ed.run_ex(&format!("e {}", other.display()));
+    ed.type_keys("A  <Esc>j");
+    let id = ed.doc.id;
+    ed.run_ex("wa");
+    assert_eq!(fs::read_to_string(dir.join("file.txt")).unwrap(), "one\ntwo\n");
+    assert_eq!(fs::read_to_string(&other).unwrap(), "x\ny\n");
+    assert_eq!(message(&ed), "1 more file written");
+    // The file shown and its cursor are as they were.
+    assert_eq!((ed.doc.id, ed.line()), (id, 1));
+    assert!(ed.modified_parked().is_empty() && !ed.doc.is_modified());
+    // What the plugin did can be undone there too, and the cursor is still in the text.
+    ed.run_ex(&format!("e {}", dir.join("file.txt").display()));
+    assert_eq!(ed.line(), 1);
+    ed.type_keys("u");
+    assert_eq!(ed.doc.text.to_string(), "one  \ntwo \t");
+}
+
 #[test]
 fn unlisted_and_unbuilt_plugins() {
     let dir = scratch("unlisted");
@@ -690,4 +716,16 @@ fn plugins_reach_other_files_and_are_asked_before_quitting() {
     ed.quit = false;
     ed.run_ex("qa");
     assert!(ed.quit, "nothing runs any more");
+}
+
+/// A plugin that panics is caught only while panics unwind. `cargo test`
+/// ignores the profile's setting, so this reads it.
+#[test]
+fn release_builds_unwind() {
+    let manifest: toml::Table = include_str!("../Cargo.toml").parse().unwrap();
+    for (name, profile) in manifest["profile"].as_table().unwrap() {
+        let panic = profile.get("panic").and_then(|p| p.as_str());
+        assert_ne!(panic, Some("abort"), "profile {name}");
+    }
+    assert_eq!(manifest["profile"]["release"]["panic"].as_str(), Some("unwind"));
 }

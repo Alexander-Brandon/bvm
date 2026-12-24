@@ -33,7 +33,7 @@ use crate::{install, mouse, ui};
 enum Msg {
     Term(Event),
     Lsp(crate::lsp::Incoming),
-    /// What the control panel's search found.
+    /// What the control panel's search or `find.grep` found.
     Search(crate::search::Found),
     /// The program in the terminal or the agent's pane printed something, or ended.
     Shell,
@@ -195,6 +195,7 @@ pub fn run(plugins: &[&'static PluginSpec]) {
     ratatui::restore();
     editor.lsp.shutdown_all();
     editor.finds.stop();
+    editor.ide.grep.stop();
     editor.shell.stop();
     editor.agent.stop();
     editor.plugins.stop();

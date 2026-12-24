@@ -3,28 +3,58 @@
 //! Files are listed with `rg --files` (which skips what `.gitignore` does),
 //! falling back to a plain walk. Never `git`: run inside a folder, git obeys
 //! that folder's `.git/config`, which can name commands to run. Grep runs `rg` on each
-//! query of a Live picker, or `grep -r` when rg isn't installed. Both search
+//! query of a Live picker, or `grep -r` when rg isn't installed, on a thread it
+//! shares the code of with the panel's search (see [`crate::search`]). Both search
 //! for the text as typed, as half-typed regexes would mostly fail, and ignore
 //! case unless the query has a capital. Both stop at a size and a time limit,
 //! so a search from a home folder can't hang the editor.
 
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{ChildStdout, Command, Stdio};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use bvm_api::{Filter, Preview};
 
 use crate::editor::Editor;
 use crate::ide::{Menu, MenuAction};
+use crate::search::{For, Found};
 
 const MAX_FILES: usize = 100_000;
-const MAX_HITS: usize = 2_000;
 const FILES_TIME: Duration = Duration::from_secs(2);
-const GREP_TIME: Duration = Duration::from_secs(1);
 
 /// Folders the plain walk skips.
 const SKIP: &[&str] = &[".git", "target", "node_modules", "zig-cache", ".zig-cache"];
+
+/// Reads the lines of `out` until `max` of them or `limit` has passed, even
+/// when none arrive. The second value says that one of those cut it short.
+pub(crate) fn lines_within(out: ChildStdout, max: usize, limit: Duration) -> (Vec<String>, bool) {
+    let until = Instant::now() + limit;
+    let (tx, rx) = mpsc::channel();
+    // Reading can't be given a time limit, so a thread does it. It ends with
+    // the output, or at the first line nobody waits for any more.
+    std::thread::spawn(move || {
+        for line in BufReader::new(out).split(b'\n') {
+            let Ok(line) = line else { return };
+            if tx.send(String::from_utf8_lossy(&line).into_owned()).is_err() {
+                return;
+            }
+        }
+    });
+    let mut lines = Vec::new();
+    loop {
+        let left = until.saturating_duration_since(Instant::now());
+        if lines.len() >= max || left.is_zero() {
+            return (lines, true);
+        }
+        match rx.recv_timeout(left) {
+            Ok(line) => lines.push(line),
+            Err(RecvTimeoutError::Timeout) => return (lines, true),
+            Err(RecvTimeoutError::Disconnected) => return (lines, false),
+        }
+    }
+}
 
 /// Runs `cmd`, keeping its output lines until `max` of them or `limit` has
 /// passed. `None` when it can't start or fails without output.
@@ -36,16 +66,9 @@ fn lines_of(mut cmd: Command, max: usize, limit: Duration) -> Option<Vec<String>
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
-    let out = child.stdout.take()?;
-    let start = Instant::now();
-    let mut lines = Vec::new();
-    for line in BufReader::new(out).split(b'\n') {
-        let Ok(line) = line else { break };
-        lines.push(String::from_utf8_lossy(&line).into_owned());
-        if lines.len() >= max || start.elapsed() > limit {
-            let _ = child.kill();
-            break;
-        }
+    let (lines, cut) = lines_within(child.stdout.take()?, max, limit);
+    if cut {
+        let _ = child.kill();
     }
     let ok = child.wait().is_ok_and(|s| s.success());
     (ok || !lines.is_empty()).then_some(lines)
@@ -101,16 +124,13 @@ pub enum GrepTool {
 }
 
 impl GrepTool {
-    /// rg when it runs, else grep; `None` when neither does.
+    /// rg when it is on PATH, else grep; `None` when neither is. Doesn't run
+    /// them, as a key waits for this.
     pub fn find() -> Option<GrepTool> {
-        let runs = |name: &str| {
-            let mut c = Command::new(name);
-            c.arg("--version");
-            lines_of(c, 1, GREP_TIME).is_some()
-        };
-        if runs("rg") {
+        let there = |name: &str| crate::languages::find_program(name, &[]).is_some();
+        if there("rg") {
             Some(GrepTool::Rg)
-        } else if runs("grep") {
+        } else if there("grep") {
             Some(GrepTool::Grep)
         } else {
             None
@@ -238,32 +258,44 @@ impl Editor {
         self.open_menu(menu);
     }
 
-    /// A grep picker's query changed: search again and show the hits.
+    /// A grep picker's query changed: search again. The hits come to
+    /// [`Editor::grep_found`]; until then the old ones stay.
     pub(crate) fn grep_query(&mut self) {
-        let Some(menu) = self.ide.menu.as_mut() else { return };
-        let query = menu.query.clone();
+        let Some(menu) = &self.ide.menu else { return };
         let MenuAction::Grep { root, tool, .. } = &menu.action else {
             return;
         };
-        let (root, tool) = (root.clone(), *tool);
-        let mut hits = Vec::new();
+        let (query, root, tool) = (menu.query.clone(), root.clone(), *tool);
+        let notify = self.finds.notify();
+        if let Some(found) = self.ide.grep.start(For::Picker, tool, &root, &query, notify) {
+            self.grep_found(found);
+        }
+    }
+
+    /// Shows what a grep picker's search found, unless a newer one is running.
+    pub(crate) fn grep_found(&mut self, found: Found) {
+        if !self.ide.grep.finish(&found) {
+            return;
+        }
+        let Some(menu) = self.ide.menu.as_mut() else { return };
+        let MenuAction::Grep { root, hits, .. } = &mut menu.action else {
+            return;
+        };
+        hits.clear();
         let mut items = Vec::new();
         let mut previews = Vec::new();
-        if !query.is_empty() {
-            let mut cmd = tool.command(&query);
-            cmd.current_dir(&root);
-            for line in lines_of(cmd, MAX_HITS, GREP_TIME).unwrap_or_default() {
-                let Some((path, l, text)) = parse_hit(&line) else {
-                    continue;
-                };
-                let abs = root.join(&path);
-                let line = l.saturating_sub(1);
-                hits.push((abs.clone(), line, match_col(&text, &query)));
-                items.push((format!("{path}:{l}"), text.trim().to_string()));
-                previews.push(Some(Preview::File { path: abs, line }));
+        for file in found.files {
+            let abs = root.join(&file.path);
+            for hit in file.hits {
+                hits.push((abs.clone(), hit.line, hit.col));
+                let label = format!("{}:{}", file.path.display(), hit.line + 1);
+                items.push((label, hit.text.trim().to_string()));
+                previews.push(Some(Preview::File {
+                    path: abs.clone(),
+                    line: hit.line,
+                }));
             }
         }
-        menu.action = MenuAction::Grep { root, tool, hits };
         menu.set_items(items, previews, false);
     }
 

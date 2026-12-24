@@ -636,6 +636,122 @@ fn write_refuses_files_changed_on_disk() {
     assert_eq!(fs::read_to_string(dir.join("b.txt")).unwrap(), "one\n");
 }
 
+/// A write that fails leaves the buffer with the name it had.
+#[test]
+fn a_failed_write_keeps_the_name() {
+    let dir = scratch("failed-name");
+    fs::write(dir.join("a.txt"), "one\n").unwrap();
+    let mut ed = open(&dir, "a.txt");
+    ed.type_keys("Ax<Esc>");
+    ed.run_ex(&format!("w {}", dir.join("missing/b.txt").display()));
+    assert!(message_text(&ed).starts_with("E212:"), "{}", message_text(&ed));
+    assert_eq!(ed.doc.path.as_deref(), Some(dir.join("a.txt").as_path()));
+    assert!(ed.doc.is_modified());
+    // `:w` still knows what is on disk for the old name.
+    ed.run_ex("w");
+    assert_eq!(fs::read_to_string(dir.join("a.txt")).unwrap(), "onex\n");
+
+    // A buffer without a name still has none.
+    let mut ed = Editor::new(Document::empty());
+    ed.regs.use_clipboard = false;
+    ed.type_keys("ihi<Esc>");
+    ed.run_ex(&format!("w {}", dir.join("missing/c.txt").display()));
+    assert_eq!((&ed.doc.path, &ed.regs.file_name), (&None, &None));
+}
+
+/// `:{range}w` writes those lines only, and the buffer stays as it was.
+#[test]
+fn writing_a_range() {
+    let dir = scratch("range");
+    let read = |f: &str| fs::read_to_string(dir.join(f)).unwrap();
+    fs::write(dir.join("a.txt"), "1\n2\n3\n").unwrap();
+    let mut ed = open(&dir, "a.txt");
+    let part = dir.join("part.txt").display().to_string();
+    ed.type_keys("Ax<Esc>");
+    ed.run_ex(&format!("1w {part}"));
+    assert_eq!(read("part.txt"), "1x\n");
+    assert_eq!(ed.doc.path.as_deref(), Some(dir.join("a.txt").as_path()));
+    assert!(ed.doc.is_modified());
+    // Over a file that exists only with `!`.
+    ed.run_ex(&format!("2,3w {part}"));
+    assert!(message_text(&ed).starts_with("E13:"), "{}", message_text(&ed));
+    assert_eq!(read("part.txt"), "1x\n");
+    ed.run_ex(&format!("2,3w! {part}"));
+    assert_eq!(read("part.txt"), "2\n3\n");
+
+    // Its own file too: without a name, that is where the lines would go.
+    ed.run_ex("2w");
+    assert!(message_text(&ed).starts_with("E13:"), "{}", message_text(&ed));
+    assert_eq!(read("a.txt"), "1\n2\n3\n");
+    ed.run_ex("2w!");
+    assert_eq!(read("a.txt"), "2\n");
+    // The other lines are only here now, so nothing may read the file again.
+    assert!(ed.doc.is_modified());
+    ed.run_ex("w");
+    assert_eq!(read("a.txt"), "1x\n2\n3\n");
+    // Every line is a plain write.
+    ed.type_keys("x");
+    ed.run_ex("%w");
+    assert_eq!(read("a.txt"), "1\n2\n3\n");
+    assert!(!ed.doc.is_modified());
+
+    // Quitting after writing part of the file would lose the rest.
+    ed.run_ex("1wq");
+    assert!(message_text(&ed).starts_with("E481:"), "{}", message_text(&ed));
+    assert!(!ed.quit);
+
+    // Line endings are the file's own.
+    fs::write(dir.join("crlf.txt"), "1\r\n2\r\n").unwrap();
+    let mut ed = open(&dir, "crlf.txt");
+    ed.run_ex(&format!("1w! {part}"));
+    assert_eq!(read("part.txt"), "1\r\n");
+}
+
+/// Undo files are named after the whole path, which can be longer than a file
+/// name may be. The history is kept all the same.
+#[test]
+fn long_paths_save_and_keep_their_history() {
+    let dir = fs::canonicalize(scratch("long")).unwrap();
+    let mut deep = dir.clone();
+    while deep.display().to_string().len() < 272 {
+        let room = 272 - deep.display().to_string().len();
+        deep = deep.join("d".repeat((room - 1).clamp(1, 60)));
+    }
+    fs::create_dir_all(&deep).unwrap();
+    let file = deep.join("notes.x");
+    assert_eq!(file.display().to_string().len(), 280);
+    fs::write(&file, "one\n").unwrap();
+    let mut ed = open(&dir, file.to_str().unwrap());
+    ed.type_keys("Ax<Esc>:wq<CR>");
+    assert!(ed.quit, "{}", message_text(&ed));
+    assert_eq!(fs::read_to_string(&file).unwrap(), "onex\n");
+
+    let mut ed = open(&dir, file.to_str().unwrap());
+    ed.type_keys("u");
+    assert_eq!(ed.doc.text.to_string(), "one");
+}
+
+/// The file is what counts: without its undo history it is still saved.
+#[test]
+fn a_failed_undo_file_is_only_a_note() {
+    let dir = scratch("undo-fails");
+    fs::write(dir.join("a.txt"), "one\n").unwrap();
+    // A file where the folder for undo history should be.
+    fs::write(dir.join("state"), "").unwrap();
+    let mut ed = Editor::new(Document::open(&dir.join("a.txt"), Some(dir.join("state/undo"))).unwrap());
+    ed.regs.use_clipboard = false;
+    ed.type_keys("Ax<Esc>:w<CR>");
+    let m = ed.message.as_ref().unwrap();
+    assert!(
+        !m.error && m.text.contains("written (undo history not saved: "),
+        "{}",
+        m.text
+    );
+    assert_eq!(fs::read_to_string(dir.join("a.txt")).unwrap(), "onex\n");
+    ed.type_keys("x:wq<CR>");
+    assert!(ed.quit);
+}
+
 /// Undo history is as private as its file, in a folder only the user opens.
 #[test]
 fn undo_files_are_private() {

@@ -438,29 +438,10 @@ impl Editor {
     /// The current document's language, options and syntax tree, and anything
     /// worth saying about them.
     pub(crate) fn attach_doc(&mut self) -> (crate::windows::Attached, Option<Result<String, String>>) {
-        let mut a = crate::windows::Attached {
-            opts: self.config_opts.clone(),
-            language: None,
-            syntax: None,
-        };
-        let Some(rt) = self.runtime.clone() else {
+        let (mut a, lang) = self.attach_options();
+        let (Some(rt), Some(lang)) = (self.runtime.clone(), lang) else {
             return (a, None);
         };
-        let first_line: String = self.doc.text.line(0).chars().take(200).collect();
-        let Some(lang) = rt.languages.detect(self.doc.path.as_deref(), &first_line) else {
-            return (a, None);
-        };
-        a.language = Some(lang.name.clone());
-        if let Some(n) = lang.tab_width {
-            a.opts.tabstop = n;
-            a.opts.shiftwidth = lang.shift_width.unwrap_or(n);
-        }
-        if let Some(n) = lang.shift_width {
-            a.opts.shiftwidth = n;
-        }
-        if let Some(e) = lang.expand_tab {
-            a.opts.expandtab = e;
-        }
         let mut message = None;
         match rt.grammar(&lang.name).and_then(|g| Syntax::new(g, &mut self.doc)) {
             Ok(s) => {
@@ -477,6 +458,35 @@ impl Editor {
             Err(_) => {}
         }
         (a, message)
+    }
+
+    /// The same without the syntax tree, and the language's settings.
+    pub(crate) fn attach_options(&self) -> (crate::windows::Attached, Option<crate::languages::Language>) {
+        let mut a = crate::windows::Attached {
+            opts: self.config_opts.clone(),
+            language: None,
+            syntax: None,
+        };
+        let Some(rt) = self.runtime.clone() else {
+            return (a, None);
+        };
+        let first_line: String = self.doc.text.line(0).chars().take(200).collect();
+        let Some(lang) = rt.languages.detect(self.doc.path.as_deref(), &first_line) else {
+            return (a, None);
+        };
+        let lang = lang.clone();
+        a.language = Some(lang.name.clone());
+        if let Some(n) = lang.tab_width {
+            a.opts.tabstop = n;
+            a.opts.shiftwidth = lang.shift_width.unwrap_or(n);
+        }
+        if let Some(n) = lang.shift_width {
+            a.opts.shiftwidth = n;
+        }
+        if let Some(e) = lang.expand_tab {
+            a.opts.expandtab = e;
+        }
+        (a, Some(lang))
     }
 
     /// Syntax styles for the visible lines, when the buffer has a grammar.
