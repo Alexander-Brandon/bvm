@@ -118,7 +118,11 @@ def handle(msg):
     rid = msg.get("id")
     reply = lambda result: send({"id": rid, "result": result})
 
-    if method == "initialize":
+    if method is None:
+        # bvm's answer to a request, to the log for tests to read.
+        sys.stderr.write("answer %s\n" % json.dumps(msg.get("result")))
+        sys.stderr.flush()
+    elif method == "initialize":
         offered = p.get("capabilities", {}).get("general", {}).get("positionEncodings", [])
         enc = ENC if ENC in offered or ENC == "utf-16" else "utf-16"
         reply({"capabilities": {

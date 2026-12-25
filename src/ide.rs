@@ -878,12 +878,14 @@ impl Editor {
                 Event::ApplyEdit { server, id, edit } => {
                     let enc = self.lsp.get(server).map_or(PosEncoding::Utf16, |s| s.encoding);
                     let answer = match self.apply_workspace_edit(&edit, enc, None) {
-                        Ok(done) => {
-                            if let Some(note) = done.skipped_note() {
-                                self.error(note);
+                        Ok(done) => match done.skipped_note() {
+                            // Not all of it, so the server must not count on the rest.
+                            Some(note) => {
+                                self.error(note.clone());
+                                json!({"applied": false, "failureReason": note})
                             }
-                            json!({"applied": true})
-                        }
+                            None => json!({"applied": true}),
+                        },
                         Err(e) => {
                             self.error(e.clone());
                             json!({"applied": false, "failureReason": e})
@@ -2313,10 +2315,21 @@ impl Editor {
         let mut seen = std::collections::HashSet::new();
         let mut out = Vec::new();
         let typing = self.doc.text.slice(start..self.cursor).to_string();
+        // A word with a cursor in it or at its end is one being typed.
+        let mut cursors: Vec<usize> = self.doc.carets.iter().map(|p| p.at[0]).collect();
+        cursors.push(self.cursor);
+        cursors.sort_unstable();
         for l in from..=to {
             let text = self.doc.text.line(l).to_string();
+            let mut next = self.doc.line_start(l);
             for w in text.split(|c: char| !is_word(c)) {
-                if w.chars().count() < 3 || w == typing || w.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+                let (at, len) = (next, w.chars().count());
+                next += len + 1;
+                let after = cursors.partition_point(|c| *c < at);
+                if cursors.get(after).is_some_and(|c| *c <= at + len) {
+                    continue;
+                }
+                if len < 3 || w == typing || w.chars().next().is_some_and(|c| c.is_ascii_digit()) {
                     continue;
                 }
                 if seen.insert(w.to_string()) {

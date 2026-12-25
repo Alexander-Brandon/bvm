@@ -277,16 +277,24 @@ impl Editor {
     }
 
     /// `:wall`: writes every changed file, the current one and those in the
-    /// background, all through the same steps.
+    /// background, all through the same steps. One that can't be written doesn't
+    /// stop the others; returns whether all were.
     pub(crate) fn write_all(&mut self, force: bool) -> bool {
-        let ok = !self.doc.is_modified() || self.doc.path.is_none() || self.write_as(None, force);
+        // The name of each file that wasn't written, and why.
+        let mut failed: Vec<(String, String)> = Vec::new();
+        if self.doc.is_modified() && self.doc.path.is_some() {
+            let name = self.doc.display_name();
+            if !self.write_as(None, force) {
+                failed.push((name, self.message.take().map(|m| m.text).unwrap_or_default()));
+            }
+        }
         let changed = |p: &&Parked| p.doc.is_modified() && p.doc.path.is_some();
-        let ids: Vec<u64> = self.parked.iter().filter(changed).map(|p| p.doc.id).collect();
+        let files = self.parked.iter().filter(changed);
+        let files: Vec<(u64, String)> = files.map(|p| (p.doc.id, p.doc.display_name())).collect();
         let mut written = 0;
-        let mut notes = Vec::new();
-        for id in ids {
-            let result = self.with_parked(id, |ed| {
-                let name = ed.doc.display_name();
+        let mut notes = String::new();
+        for (id, name) in files {
+            let write = |ed: &mut Editor| {
                 if !force && ed.doc.changed_on_disk() {
                     return Err(format!(
                         "W12: \"{name}\" changed on disk since it was read (:wa! overwrites it)"
@@ -298,28 +306,43 @@ impl Editor {
                     .into_iter()
                     .map(|n| format!(" (\"{name}\": {n})"))
                     .collect::<String>())
-            });
+            };
+            // A plugin may have switched to it while another file was written.
+            let result = if self.doc.id == id {
+                Some(write(self))
+            } else {
+                self.with_parked(id, write)
+            };
             match result {
                 Some(Ok(n)) => {
                     written += 1;
-                    notes.push(n);
+                    notes += &n;
                 }
-                Some(Err(e)) => {
-                    self.error(e);
-                    return false;
-                }
+                Some(Err(e)) => failed.push((name, e)),
                 // Closed by a plugin while another file was written.
                 None => {}
             }
         }
-        if written > 0 && ok {
-            self.info(format!(
-                "{written} more file{} written{}",
-                if written == 1 { "" } else { "s" },
-                notes.concat()
-            ));
+        match &failed[..] {
+            [] if written > 0 => {
+                let s = if written == 1 { "" } else { "s" };
+                self.info(format!("{written} more file{s} written{notes}"));
+            }
+            [] => {}
+            [(_, why)] => self.error(why.clone()),
+            // The names first: the reasons may not fit on the line.
+            _ => {
+                let names: Vec<String> = failed.iter().map(|(name, _)| format!("\"{name}\"")).collect();
+                let why: Vec<&str> = failed.iter().map(|(_, why)| why.as_str()).collect();
+                self.error(format!(
+                    "{} files not written: {} ({})",
+                    failed.len(),
+                    names.join(", "),
+                    why.join("; ")
+                ));
+            }
         }
-        ok
+        failed.is_empty()
     }
 
     /// Runs `f` with the background file `id` as the current one, with its own

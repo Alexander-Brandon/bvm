@@ -705,3 +705,34 @@ fn workspace_edits_are_all_or_nothing() {
     s.server_edits(json!({"documentChanges": [s.at_start("another.rs", None, "x\n")]}));
     assert_eq!(s.read("another.rs"), "x\r\na\r\nb\r\n");
 }
+
+/// A server isn't told that all of its edit was made when a rename was left out.
+#[test]
+fn a_partly_made_edit_is_not_applied() {
+    use serde_json::json;
+    let Some(mut s) = Session::start("partly", "fn main() {}\n", "utf-16") else {
+        return;
+    };
+    let log = s.dir.join("logs/rust.log");
+    let answer = |s: &mut Session| {
+        let mut last = serde_json::Value::Null;
+        let until = Instant::now() + Duration::from_secs(10);
+        while last.is_null() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+            let text = fs::read_to_string(&log).unwrap_or_default();
+            let line = text.lines().rfind(|l| l.starts_with("answer "));
+            last = line.map_or(last, |l| {
+                serde_json::from_str(&l["answer ".len()..]).unwrap_or_default()
+            });
+        }
+        s.ed.message = None;
+        last
+    };
+    let rename = json!({"kind": "rename", "oldUri": "file:///old", "newUri": "file:///new"});
+    s.server_edits(json!({"documentChanges": [s.at_start("main.rs", None, "A"), rename]}));
+    let got = answer(&mut s);
+    assert_eq!(got["applied"], false, "{got}");
+    let why = got["failureReason"].as_str().unwrap_or_default();
+    assert!(why.starts_with("left out 1 file operation:"), "{got}");
+    assert_eq!(s.ed.doc.text.to_string(), "Afn main() {}");
+}

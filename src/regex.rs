@@ -51,6 +51,9 @@ pub struct Regex {
     root: Node,
     groups: usize,
     ignore_case: bool,
+    /// The one-char nodes of which one must match the first char; `None` when a
+    /// match can be empty.
+    first: Option<Vec<Node>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -390,6 +393,23 @@ impl Parser<'_> {
     }
 }
 
+/// Adds every one-char node that a match of `node` can start with to `out`.
+/// Returns whether `node` can match without taking a char.
+fn first_nodes(node: &Node, out: &mut Vec<Node>) -> bool {
+    match node {
+        Node::Char(_) | Node::Any | Node::Class(_) | Node::Set { .. } => {
+            out.push(node.clone());
+            false
+        }
+        Node::Bol | Node::Eol | Node::WordStart | Node::WordEnd | Node::Zs | Node::Ze => true,
+        Node::Group(_, inner) => first_nodes(inner, out),
+        // Up to and including the first that takes a char.
+        Node::Concat(items) => items.iter().all(|n| first_nodes(n, out)),
+        Node::Alt(branches) => branches.iter().fold(false, |empty, b| first_nodes(b, out) || empty),
+        Node::Repeat { node, min, .. } => first_nodes(node, out) || *min == 0,
+    }
+}
+
 struct State {
     caps: Vec<Option<(usize, usize)>>,
     zs: Option<usize>,
@@ -427,10 +447,13 @@ impl Regex {
             upper
         };
         let ignore_case = p.ignore_case.unwrap_or(ignore_case && !(smart_case && has_upper));
+        let mut first = Vec::new();
+        let empty = first_nodes(&root, &mut first);
         Ok(Regex {
             root,
             groups: p.groups,
             ignore_case,
+            first: (!empty).then_some(first),
         })
     }
 
@@ -453,6 +476,13 @@ impl Regex {
 
     /// A match that begins exactly at `start` (before any `\zs`).
     pub fn match_here(&self, text: &[char], start: usize) -> Option<Match> {
+        // Most places fail here, before anything is allocated.
+        if let Some(first) = &self.first {
+            let c = *text.get(start)?;
+            if !first.iter().any(|n| self.single(n, c) == Some(true)) {
+                return None;
+            }
+        }
         let mut st = State {
             caps: vec![None; self.groups + 1],
             zs: None,
@@ -664,5 +694,46 @@ mod tests {
             .unwrap();
         assert_eq!(m.groups[1], Some((0, 3)));
         assert_eq!(m.groups[2], Some((6, 11)));
+    }
+
+    /// Random patterns match the same with the check of the first char as without it.
+    #[test]
+    fn first_char_check_changes_nothing() {
+        const PARTS: &[&str] = &[
+            "a", "b", "B", "é", " ", ".", "\\w", "\\s", "\\u", "[ab]", "[^a]", "[A-C]", "^", "$", "\\n", "\\<", "\\>",
+            "\\zs", "\\ze", "\\(", "\\%(", "\\)", "\\)", "\\|", "*", "\\+", "\\=", "\\{2}", "\\{0}", "\\{-1,}", "\\c",
+        ];
+        const CHARS: &[char] = &['a', 'b', 'A', 'B', 'é', 'É', ' ', '_'];
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 32) as usize % n
+        };
+        let (mut checked, mut found) = (0, 0);
+        for _ in 0..40_000 {
+            let pattern: String = (0..1 + next(6)).map(|_| PARTS[next(PARTS.len())]).collect();
+            let Ok(with) = Regex::new(&pattern, next(2) == 0, true) else {
+                continue;
+            };
+            let without = Regex {
+                first: None,
+                ..with.clone()
+            };
+            let mut text: Vec<char> = (0..next(8)).map(|_| CHARS[next(CHARS.len())]).collect();
+            if next(2) == 0 {
+                text.push('\n');
+            }
+            for at in 0..=text.len() {
+                let want = without.match_here(&text, at);
+                assert_eq!(with.match_here(&text, at), want, "{pattern:?} at {at} of {text:?}");
+                if with.first.is_some() {
+                    checked += 1;
+                    found += usize::from(want.is_some());
+                }
+            }
+        }
+        assert!(checked > 10_000 && found > 1_000, "{checked} checked, {found} found");
     }
 }

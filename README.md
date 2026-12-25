@@ -130,7 +130,7 @@ a language server client, TOML config and themes, and a small dependency tree.
   `bvm <folder>` starts there.
 - **Files:** opening another file keeps the current one in the background, changes
   and undo included (the `hidden` option, on by default). `Ctrl-o` and `Ctrl-i` walk the
-  jump list across files; `:wa` writes every changed file.
+  jump list across files; `:wa` writes every changed file it can, and names those it couldn't.
   `:1,5w part.txt` writes only those lines, as a copy (`!` to replace a file).
 - **Files changed elsewhere:** when another program changes an open file, bvm reads it
   again, as a change `u` takes back. A file with unsaved changes is left alone, with
@@ -562,8 +562,6 @@ GOLDEN=dw cargo test --test golden           # one golden case
 FUZZ_ROUNDS=20000 cargo test --test fuzz     # longer random run
 BVM_TEST_SHELL=/bin/dash cargo test --test shell   # the terminal pane with another shell
 ```
-
-CI runs rustfmt, clippy and the tests on Linux and macOS (`.github/workflows/ci.yml`).
 
 The syntax tests use tree-sitter-rust and tree-sitter-md as dev-dependencies, at the
 revisions the registry pins, so they need no network and no installed grammars.

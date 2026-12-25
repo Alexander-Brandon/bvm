@@ -294,6 +294,28 @@ fn completion_goes_in_everywhere() {
     assert_eq!(text(&ed), "elephant\n1\n2");
 }
 
+/// A word being typed isn't offered to itself, at any cursor; elsewhere in the file it is.
+#[test]
+fn the_word_at_a_cursor_is_not_offered() {
+    let mut ed = editor("keyboard", "one");
+    ed.opts.set("autocomplete").unwrap();
+    ed.type_keys("Ix<CR>y<Esc>");
+    assert_eq!(text(&ed), "x\nyone");
+
+    let mut ed = editor("keyboard", "one\none");
+    ed.opts.set("autocomplete").unwrap();
+    down(&mut ed, 1);
+    ed.type_keys("Ix<CR>y<Esc>");
+    assert_eq!(text(&ed), "x\nyone\nx\nyone");
+
+    let mut ed = editor("keyboard", "one\nxone");
+    ed.opts.set("autocomplete").unwrap();
+    ed.type_keys("Ix");
+    let m = ed.ide.completion.as_ref().expect("a menu");
+    let labels: Vec<&str> = m.shown.iter().map(|i| m.items[*i].label.as_str()).collect();
+    assert_eq!(labels, ["xone"]);
+}
+
 /// The most there can be, in a long file.
 #[test]
 fn many_are_fast_enough() {

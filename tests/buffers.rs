@@ -245,3 +245,39 @@ fn tabs_that_do_not_fit() {
         rows(&mut ed, w, 8);
     }
 }
+
+/// `:wa` writes what it can and names every file it couldn't; `:wqa` then stays open.
+#[test]
+fn writing_all_goes_on_after_a_failure() {
+    let (mut ed, dir) = three_files("write-all");
+    fs::write(dir.join("d.txt"), "d.txt\n").unwrap();
+    ed.run_ex(&format!("e {}", dir.join("d.txt").display()));
+    ed.run_ex("set noautoread");
+    for f in ["a.txt", "b.txt", "c.txt", "d.txt"] {
+        ed.run_ex(&format!("b {f}"));
+        ed.type_keys("Imy <Esc>");
+    }
+    // One in the background and the current one.
+    for f in ["a.txt", "d.txt"] {
+        fs::write(dir.join(f), "changed by another program\n").unwrap();
+    }
+    let read = |f: &str| fs::read_to_string(dir.join(f)).unwrap();
+    for command in ["wa", "wqa"] {
+        ed.message = None;
+        ed.run_ex(command);
+        assert_eq!(read("b.txt"), "my b.txt\n", "{command}");
+        assert_eq!(read("c.txt"), "my c.txt\n", "{command}");
+        assert_eq!(read("a.txt"), "changed by another program\n", "{command}");
+        assert_eq!(read("d.txt"), "changed by another program\n", "{command}");
+        let said = message(&ed);
+        assert!(said.starts_with("2 files not written: "), "{said}");
+        assert!(said.contains("a.txt\"") && said.contains("d.txt\""), "{said}");
+        assert!(ed.message.as_ref().unwrap().error);
+        assert!(!ed.quit, "{command}");
+    }
+    ed.run_ex("wa!");
+    assert_eq!(
+        (read("a.txt"), read("d.txt")),
+        ("my a.txt\n".into(), "my d.txt\n".into())
+    );
+}
