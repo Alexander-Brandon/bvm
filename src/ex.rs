@@ -443,14 +443,12 @@ impl Editor {
                 },
             },
             "bdelete" => self.delete_buffer(c.rest().trim(), bang),
-            // Unlike :q!, a restart never drops changes: write them or undo them first.
+            // Unsaved changes come along, and only `!` goes on without those that can't.
             "restart" => {
-                if self.doc.is_modified() {
-                    self.error("E37: No write since last change (write it before :restart)");
-                } else if let Some(name) = self.modified_parked().first() {
-                    self.error(format!("E162: No write since last change for buffer \"{name}\""));
-                } else {
+                if self.keep_unsaved() || bang {
                     self.quit_or_ask(true);
+                } else {
+                    self.error("E37: No copy could be kept of what isn't saved (:wa saves it, :restart! drops it)");
                 }
             }
             "edit" => {

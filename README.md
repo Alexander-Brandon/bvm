@@ -320,7 +320,7 @@ another program wrote since. Dropping changes on purpose (`:q!`, "Don't save") d
 Texts over 64 MB are not copied. `bvm FILE` leaves the folder's session alone, but its
 unsaved changes are kept too, and come back with the same `bvm FILE`. The last 20 sessions of a
 folder are kept, besides those with a name or unsaved changes. `session = false` under
-`[options]` turns all of this off, though `:restart` always keeps what is open.
+`[options]` turns all of this off, though `:restart` still opens the same files.
 
 Bindings apply at the start of a command in Normal mode. One that is
 also the start of a longer binding waits 'timeoutlen' ms for the next key.
@@ -428,7 +428,9 @@ bvm plugin check    # config problems, as this binary sees them
 ```
 
 Sync builds in `~/.cache/bvm/`, runs the new binary's `plugin check`, and only then
-replaces the running binary. A running bvm then says so; `:restart` loads it.
+replaces the running binary. A running bvm then says so; `:restart` loads it. Unsaved changes
+come along as unsaved changes. When no copy of them can be kept, as with sessions turned off,
+it says so and stays open; `:wa` saves them and `:restart!` goes on without them.
 A plugin that panics is stopped, its half-made edit undone, and the panic logged
 in `~/.local/state/bvm/plugins/<name>.log`. Plugins are trusted code with your
 permissions; there is no sandbox.

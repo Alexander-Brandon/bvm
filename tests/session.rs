@@ -423,6 +423,83 @@ fn a_restart_takes_everything_along() {
     assert!(ed.doc.path.is_none());
 }
 
+fn restarted(mut ed: Editor, work: &Path, state: &Path, how: Start) -> Editor {
+    ed.run_ex("restart");
+    assert!(ed.quit && ed.restart_requested, "{}", message(&ed));
+    ed.save_for_restart();
+    ed.end_session();
+    drop(ed);
+    start(work, state, how)
+}
+
+#[test]
+fn a_restart_keeps_unsaved_changes() {
+    let (work, state) = folders("restart-unsaved");
+    let on_disk = std::fs::read_to_string(work.join("a")).unwrap();
+    let mut ed = busy(&work, &state);
+    // In the current file, and in one behind it.
+    ed.type_keys("dd");
+    let c = text(&ed);
+    open(&mut ed, &work, "a");
+    ed.type_keys("ggccchanged<Esc>");
+    let a = text(&ed);
+    // However bvm was started, and one restart after another.
+    let ed = restarted(ed, &work, &state, Start::New(None));
+    let mut ed = restarted(ed, &work, &state, Start::New(None));
+    assert_eq!((name(&ed), text(&ed)), ("a".into(), a));
+    assert!(ed.doc.is_modified());
+    assert_eq!(std::fs::read_to_string(work.join("a")).unwrap(), on_disk);
+    ed.type_keys("u");
+    assert_eq!(text(&ed) + "\n", on_disk);
+    open(&mut ed, &work, "c");
+    assert_eq!(text(&ed), c);
+    assert_eq!(sessions(&state, &work).len(), 1);
+    // Quitting on purpose still drops them.
+    quit(ed);
+    assert_eq!(kept(&state), ["json", "lock"]);
+}
+
+#[test]
+fn a_restart_keeps_text_without_a_file() {
+    let (work, state) = folders("restart-unnamed");
+    let mut ed = start(&work, &state, Start::Last);
+    ed.type_keys("inotes<Esc>");
+    let ed = restarted(ed, &work, &state, Start::Last);
+    assert!(ed.doc.path.is_none() && ed.doc.is_modified());
+    assert_eq!(text(&ed), "notes");
+}
+
+#[test]
+fn a_restart_of_one_file_keeps_its_changes() {
+    let (work, state) = folders("restart-file");
+    let file = || Start::File(work.join("a"));
+    let mut ed = start(&work, &state, file());
+    open(&mut ed, &work, "a");
+    ed.type_keys("dd");
+    let a = text(&ed);
+    let mut ed = restarted(ed, &work, &state, file());
+    assert_eq!((name(&ed), text(&ed)), ("a".into(), a.clone()));
+    ed.run_ex("w");
+    // With nothing unsaved it has no session, and opens all the same.
+    let ed = restarted(ed, &work, &state, file());
+    assert_eq!((name(&ed), text(&ed), ed.doc.is_modified()), ("a".into(), a, false));
+    assert!(sessions(&state, &work).is_empty());
+}
+
+#[test]
+fn a_restart_stays_when_changes_cant_be_kept() {
+    let (work, state) = folders("restart-off");
+    let mut ed = editor(&state);
+    ed.opts.set("nosession").unwrap();
+    ed.start_session(Start::Last, &work);
+    open(&mut ed, &work, "a");
+    ed.type_keys("dd");
+    ed.run_ex("restart");
+    assert!(!ed.quit && message(&ed).starts_with("E37: No copy could be kept"));
+    ed.run_ex("restart!");
+    assert!(ed.quit && ed.restart_requested);
+}
+
 /// The rows of the sessions page under its title, without the empty ones.
 fn page(ed: &mut Editor) -> Vec<String> {
     let rows = screen(ed);

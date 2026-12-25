@@ -355,13 +355,13 @@ impl Editor {
     }
 
     /// The last save, when bvm ends. Quitting has asked about unsaved changes, so
-    /// those still there are not wanted; when it ends in another way they are.
+    /// those still there are not wanted; when it restarts or ends in another way they are.
     pub fn end_session(&mut self) {
         if let Some(s) = &mut self.session {
             // Written even without a change, as the last used comes first.
             s.saved = None;
         }
-        self.save_session_with(!self.quit);
+        self.save_session_with(!self.quit || self.restart_requested);
         self.session = None;
     }
 
@@ -568,16 +568,25 @@ impl Editor {
         let file = restart_file(&state);
         let session = read(&file);
         let _ = fs::remove_file(&file);
-        let Some(session) = session.filter(|s| self.open_session(s, None).is_some()) else {
-            return false;
-        };
-        if let (Some(folder), true) = (session["folder"].as_str(), self.opts.session) {
-            let folder = Path::new(folder);
-            let info = sessions(&state, folder).into_iter().find(|i| session["id"] == *i.id);
-            let single = session["single"] == true;
-            if single || !info.is_some_and(|i| self.resume(&i)) {
-                self.begin_session(folder, None, single);
+        let Some(session) = session else { return false };
+        let folder = session["folder"].as_str().filter(|_| self.opts.session).map(Path::new);
+        let single = session["single"] == true;
+        if let Some(folder) = folder {
+            // With its copies of what is unsaved. `bvm FILE` has one only for those.
+            let all = match single {
+                true => list(&dir_for_files(&state)),
+                false => sessions(&state, folder),
+            };
+            let same = all.iter().find(|i| session["id"] == *i.id);
+            if same.is_some_and(|i| self.resume(i)) {
+                return true;
             }
+        }
+        if self.open_session(&session, None).is_none() {
+            return false;
+        }
+        if let Some(folder) = folder {
+            self.begin_session(folder, None, single);
         }
         true
     }
@@ -797,10 +806,14 @@ impl Editor {
         }
     }
 
+    /// Saves the session. Returns whether everything unsaved, if anything, is in it.
+    pub(crate) fn keep_unsaved(&mut self) -> bool {
+        self.save_session() || !self.docs().any(|(d, _)| d.is_modified())
+    }
+
     /// Whether what is open can be put away: what is unsaved must be in the session.
     fn put_away(&mut self) -> bool {
-        let saved = self.save_session();
-        if !saved && self.docs().any(|(d, _)| d.is_modified()) {
+        if !self.keep_unsaved() {
             self.error("E37: No write since last change, and no copy could be kept");
             return false;
         }
