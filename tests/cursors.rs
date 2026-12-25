@@ -410,3 +410,115 @@ fn undoing_cursor_changes() {
     act(&mut ed, "cursor.undo");
     assert_eq!((ed.cursor_count(), text(&ed)), (2, "bcd\nfgh\nijkl".to_string()));
 }
+
+/// The bar's row on the screen and what it says.
+fn bar(ed: &mut Editor) -> Option<(u16, String)> {
+    let rows = screen(ed);
+    let y = rows.iter().position(|r| r.contains("< prev"))?;
+    Some((y as u16, rows[y].clone()))
+}
+
+fn click_bar(ed: &mut Editor, what: &str) {
+    let (y, row) = bar(ed).unwrap();
+    let x = row.split(what).next().unwrap().chars().count();
+    assert!(row.contains(what), "{what} in {row:?}");
+    mouse(ed, Kind::Down(MouseButton::Left), x as u16, y, Mods::NONE);
+    mouse(ed, Kind::Up(MouseButton::Left), x as u16, y, Mods::NONE);
+}
+
+#[test]
+fn the_bar() {
+    for style in ["keyboard", "mouse"] {
+        let mut ed = editor(style, "abcd\nefgh\nijkl");
+        ed.opts.set("mouse").unwrap();
+        assert_eq!(bar(&mut ed), None, "one cursor");
+        down(&mut ed, 2);
+        let (_, row) = bar(&mut ed).unwrap();
+        assert!(row.contains("3 cursors") && row.contains("clear") && !row.contains("remove"));
+        let at = row.find("next >");
+        click_bar(&mut ed, "next >");
+        assert_eq!((ed.choosing(), ed.cursor), (true, 0), "{style}");
+        let (_, row) = bar(&mut ed).unwrap();
+        assert!(row.contains("Caret 1 of 3") && row.contains("done"), "{row}");
+        // The status line has only the mode then.
+        let rows = screen(&mut ed);
+        assert!(rows.iter().any(|r| r.starts_with(" CARET  ")), "{rows:#?}");
+        assert_eq!(rows.iter().filter(|r| r.contains("1 of 3")).count(), 1);
+        assert_eq!(row.find("next >"), at, "it stays under the pointer");
+        click_bar(&mut ed, "next >");
+        assert_eq!(ed.cursor, 5);
+        click_bar(&mut ed, "< prev");
+        assert_eq!(ed.cursor, 0);
+        click_bar(&mut ed, "remove");
+        assert_eq!(places(&ed), [5, 10]);
+        click_bar(&mut ed, "undo");
+        assert_eq!(places(&ed), [0, 5, 10]);
+        click_bar(&mut ed, "done");
+        assert_eq!((ed.choosing(), ed.cursor_count()), (false, 3));
+        click_bar(&mut ed, "clear");
+        assert_eq!((ed.cursor_count(), bar(&mut ed)), (1, None));
+        assert_eq!(text(&ed), "abcd\nefgh\nijkl");
+    }
+}
+
+/// Without the mouse there is nothing to click, and the row is the text's.
+#[test]
+fn no_bar_without_the_mouse() {
+    let mut ed = editor("keyboard", "a\nb");
+    ed.opts.set("nomouse").unwrap();
+    down(&mut ed, 1);
+    assert_eq!(bar(&mut ed), None);
+}
+
+/// Clicked while typing, it ends that first.
+#[test]
+fn the_bar_while_typing() {
+    let mut ed = editor("keyboard", "ab\ncd");
+    ed.opts.set("mouse").unwrap();
+    down(&mut ed, 1);
+    ed.type_keys("i-");
+    click_bar(&mut ed, "next >");
+    assert_eq!((ed.choosing(), ed.mode.clone()), (true, Mode::Normal));
+    ed.type_keys("l<Esc>x");
+    assert_eq!(text(&ed), "-b\ncd");
+}
+
+/// The mouse style's undo is for the cursors when they changed last, else the text.
+#[test]
+fn undo_brings_dropped_cursors_back() {
+    let mut ed = editor("mouse", "abcd\nefgh\nijkl");
+    let x = screen(&mut ed)[0].find("abcd").unwrap() as u16;
+    down(&mut ed, 2);
+    ed.type_keys("-");
+    assert_eq!(places(&ed), [1, 7, 13]);
+    // A click, Esc and the bar.
+    for how in 0..3 {
+        match how {
+            0 => {
+                mouse(&mut ed, Kind::Down(MouseButton::Left), x + 3, 1, Mods::NONE);
+                mouse(&mut ed, Kind::Up(MouseButton::Left), x + 3, 1, Mods::NONE);
+            }
+            1 => press(&mut ed, KeyCode::Esc, Mods::NONE),
+            _ => click_bar(&mut ed, "clear"),
+        }
+        assert_eq!(ed.cursor_count(), 1, "{how}");
+        cmd(&mut ed, 'z');
+        assert_eq!(places(&ed), [1, 7, 13], "{how}");
+        assert_eq!(text(&ed), "-abcd\n-efgh\n-ijkl");
+    }
+    // Then what was typed, at all of them.
+    cmd(&mut ed, 'z');
+    assert_eq!((text(&ed), ed.cursor_count()), ("abcd\nefgh\nijkl".to_string(), 3));
+
+    // An edit after dropping them is undone as always.
+    press(&mut ed, KeyCode::Esc, Mods::NONE);
+    ed.type_keys("!");
+    ctrl(&mut ed, 'z');
+    assert_eq!((text(&ed), ed.cursor_count()), ("abcd\nefgh\nijkl".to_string(), 1));
+
+    // So is one before a word was selected.
+    ed.type_keys("!");
+    cmd(&mut ed, 'd');
+    cmd(&mut ed, 'z');
+    assert_eq!(text(&ed), "abcd\nefgh\nijkl");
+}

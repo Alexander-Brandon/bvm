@@ -113,6 +113,8 @@ pub(crate) enum Spot {
     /// The row under it: to the change before or after, and the line with all of them.
     DiffStep(u32, bool),
     DiffMap(u32),
+    /// The bar about several cursors, or an action on it.
+    Cursors(Option<&'static str>),
     /// The line between the agent and the code.
     AgentRule,
     /// The picker's box, and the rows of its list.
@@ -376,6 +378,13 @@ impl Editor {
                 match spot {
                     Spot::DiffStep(_, next) => self.diff_action(if next { "diff.next" } else { "diff.prev" }),
                     _ => self.click_changes(at.x - rect.x, rect.width),
+                }
+            }
+            Spot::Cursors(action) => {
+                self.focus = Focus::Editor;
+                if let Some(name) = action {
+                    self.cancel_keys();
+                    self.run_action(crate::keymap::Action::Named(name));
                 }
             }
             Spot::DiffClose(window) => {
@@ -875,7 +884,9 @@ impl Editor {
             {
                 self.with_window(window, |ed| ed.scroll_lines(down, WHEEL_LINES));
             }
-            Spot::Text { .. } | Spot::Name(_) | Spot::Diff(_) | Spot::DiffBar(_) if self.explore.is_none() => {
+            Spot::Text { .. } | Spot::Name(_) | Spot::Diff(_) | Spot::DiffBar(_) | Spot::Cursors(_)
+                if self.explore.is_none() =>
+            {
                 // These stay beside the cursor, which may be scrolled away.
                 self.ide.completion = None;
                 self.ide.popup = None;

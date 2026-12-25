@@ -143,6 +143,7 @@ pub const ACTIONS: &[(&str, Builtin)] = &[
     ("cursor.prev", Builtin::Cursor),
     ("cursor.remove", Builtin::Cursor),
     ("cursor.undo", Builtin::Cursor),
+    ("cursor.done", Builtin::Cursor),
     ("cursor.clear", Builtin::Cursor),
     ("clipboard.copy", Builtin::Clipboard),
     ("clipboard.cut", Builtin::Clipboard),

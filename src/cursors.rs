@@ -72,8 +72,9 @@ pub struct Cursors {
     joined: Option<String>,
     /// Where they were before the undo step being made.
     step: Option<Vec<usize>>,
-    /// Where they were before and after the steps made with them, by undo node.
-    steps: HashMap<usize, (Vec<usize>, Vec<usize>)>,
+    /// Where they were before and after the steps made with them, by document and undo node.
+    /// Undoing goes back to that also after they were dropped and brought back.
+    steps: HashMap<(u64, usize), (Vec<usize>, Vec<usize>)>,
 }
 
 impl Cursors {
@@ -145,6 +146,7 @@ impl Editor {
         }
         self.cursors = Cursors {
             past: std::mem::take(&mut self.cursors.past),
+            steps: std::mem::take(&mut self.cursors.steps),
             ..Cursors::default()
         };
         self.doc.carets.clear();
@@ -191,6 +193,10 @@ impl Editor {
         if self.cursors.busy {
             return f(self);
         }
+        if self.gui_typing() && self.many_cursors() {
+            // What was typed at all of them is undone at all of them.
+            self.new_step();
+        }
         let before = self.all_cursors();
         let was = self.outline(&before.all);
         f(self);
@@ -210,11 +216,27 @@ impl Editor {
         }
     }
 
+    /// Whether `cursor.undo` has something to undo.
+    pub(crate) fn can_undo_cursor(&self) -> bool {
+        let here = (self.doc.id, self.doc.version, self.windows.focused());
+        let last = self.cursors.past.last();
+        last.is_some_and(|b| (b.doc, b.version, b.window) == here)
+    }
+
+    /// The same, but not for a word that was only selected at a single cursor.
+    fn several_to_undo(&self) -> bool {
+        let several = self.cursors.past.last().is_some_and(|b| b.all.len() > 1);
+        self.can_undo_cursor() && (several || self.many_cursors())
+    }
+
     /// `cursor.undo`: the cursors as they were before one was last added, moved by
     /// itself or taken away.
     fn undo_cursor(&mut self) {
-        let here = (self.doc.id, self.doc.version, self.windows.focused());
-        let past = self.cursors.past.pop().filter(|b| (b.doc, b.version, b.window) == here);
+        let past = if self.can_undo_cursor() {
+            self.cursors.past.pop()
+        } else {
+            None
+        };
         let Some(before) = past else {
             self.cursors.past.clear();
             return self.info("no cursor change to undo since the last edit");
@@ -256,6 +278,9 @@ impl Editor {
     fn choose(&mut self, forward: bool) {
         if !self.many_cursors() {
             return self.info("there is only one cursor");
+        }
+        if typing(&self.mode) && !self.gui() {
+            self.everywhere(|ed| ed.finish_insert());
         }
         let place = |i: &usize| self.doc.carets[*i].at[0];
         let others = 0..self.doc.carets.len();
@@ -632,6 +657,17 @@ impl Editor {
         }
     }
 
+    /// Ends the undo step being made, noting where the cursors are.
+    pub(crate) fn end_step(&mut self) {
+        if !self.fans_out() {
+            return self.doc.commit();
+        }
+        let before = self.cursor_places();
+        let node = self.doc.undo.current;
+        self.doc.commit();
+        self.note_step(node, before);
+    }
+
     /// Remembers where they were for undo and redo, when a step has ended.
     fn note_step(&mut self, node: usize, before: Vec<usize>) {
         let now = self.doc.undo.current;
@@ -646,7 +682,7 @@ impl Editor {
         } else {
             self.cursor_places()
         };
-        self.cursors.steps.insert(now, (start, after));
+        self.cursors.steps.insert((self.doc.id, now), (start, after));
     }
 
     /// All are in the main one's mode. Where a command that starts typing couldn't run,
@@ -761,6 +797,11 @@ impl Editor {
             return false;
         }
         self.check_cursors();
+        // The mouse style has one undo, for whichever came last.
+        if c == ctrl('z') && self.gui_typing() && self.several_to_undo() {
+            self.undo_cursor();
+            return true;
+        }
         if !self.many_cursors() {
             return false;
         }
@@ -941,10 +982,7 @@ impl Editor {
 
     /// Undo and redo, which are the document's, put them all back where they were.
     fn undo_cursors(&mut self, undo: bool, f: impl FnOnce(&mut Editor)) {
-        let before = self.cursor_places();
-        let node = self.doc.undo.current;
-        self.doc.commit();
-        self.note_step(node, before);
+        self.end_step();
         let from = self.doc.undo.current;
         f(self);
         let now = self.doc.undo.current;
@@ -955,9 +993,11 @@ impl Editor {
             // The first of the steps that were undone.
             let parent = |n: usize| self.doc.undo.nodes[n].parent;
             let first = std::iter::successors(Some(from), |n| parent(*n)).find(|n| parent(*n) == Some(now));
-            first.and_then(|n| self.cursors.steps.get(&n)).map(|s| s.0.clone())
+            first
+                .and_then(|n| self.cursors.steps.get(&(self.doc.id, n)))
+                .map(|s| s.0.clone())
         } else {
-            self.cursors.steps.get(&now).map(|s| s.1.clone())
+            self.cursors.steps.get(&(self.doc.id, now)).map(|s| s.1.clone())
         };
         if let Some(places) = place {
             self.place_cursors(&places);
@@ -1015,6 +1055,7 @@ impl Editor {
             "cursor.next" => self.choose(true),
             "cursor.prev" => self.choose(false),
             "cursor.remove" => self.remove_cursor(),
+            "cursor.done" => self.done_choosing(),
             _ => self.clear_cursors(),
         }
         if self.cursors.list.len() >= MOST {

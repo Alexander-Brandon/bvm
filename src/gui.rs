@@ -122,7 +122,7 @@ impl Editor {
 
     /// Ends the undo step being typed, before a command.
     pub(crate) fn pause_typing(&mut self) {
-        self.doc.commit();
+        self.end_step();
         self.insert = None;
         self.insert_pending = None;
         self.auto_indent_line = None;
@@ -130,7 +130,7 @@ impl Editor {
     }
 
     /// Starts a new undo step.
-    fn new_step(&mut self) {
+    pub(crate) fn new_step(&mut self) {
         self.pause_typing();
         self.settle_style();
     }

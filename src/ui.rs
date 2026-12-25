@@ -144,6 +144,7 @@ pub fn draw(frame: &mut Frame, ed: &mut Editor) {
     let focused = ed.windows.focused();
     let mut pane = text_area;
     let mut gutter = 0;
+    let mut cursor_bar = false;
     for (id, rect) in &rects {
         let mut inner = *rect;
         if rects.len() > 1 {
@@ -175,7 +176,12 @@ pub fn draw(frame: &mut Frame, ed: &mut Editor) {
                 list_cursor = Some(Position::new(inner.x, inner.y));
             }
         } else {
+            let bar = split_cursors(ed, &mut inner);
             (gutter, inner) = draw_window(buf, ed, inner);
+            if let Some(bar) = bar {
+                cursor_bar = true;
+                draw_cursors(buf, ed, bar);
+            }
             pane = inner;
             ed.mouse.add_spot(inner, Spot::Text { window: *id, gutter });
         }
@@ -197,7 +203,7 @@ pub fn draw(frame: &mut Frame, ed: &mut Editor) {
         ed.mouse.add_spot(Rect { width: 1, ..text_area }, Spot::AgentRule);
     }
     ed.refresh_plugin_status();
-    draw_status(buf, ed, status_area);
+    draw_status(buf, ed, status_area, cursor_bar);
     let cursor = draw_command_line(buf, ed, cmd_area);
     let room = match ed.focus {
         Focus::Editor => true,
@@ -377,6 +383,70 @@ fn split_versions(buf: &mut Buffer, ed: &mut Editor, area: &mut Rect) -> Option<
     ed.mouse.add_spot(close, Spot::DiffClose(window));
     ed.mouse.add_spot(half, Spot::Diff(window));
     Some((half, changes))
+}
+
+/// Takes the last row of `area` for the bar about the cursors, when there are several
+/// and a mouse to click it with.
+fn split_cursors(ed: &Editor, area: &mut Rect) -> Option<Rect> {
+    if !ed.many_cursors() || !(ed.opts.mouse || ed.gui()) || area.height < 6 {
+        return None;
+    }
+    area.height -= 1;
+    Some(Rect {
+        y: area.bottom(),
+        height: 1,
+        ..*area
+    })
+}
+
+/// Draws that bar: how many there are, or in Caret mode which one is picked, and what
+/// can be done with them.
+fn draw_cursors(buf: &mut Buffer, ed: &mut Editor, bar: Rect) {
+    let t = &ed.theme;
+    let style = t.base.patch(t.ui("statusline")).patch(t.ui("window.name"));
+    fill(buf, bar, style);
+    ed.mouse.add_spot(bar, Spot::Cursors(None));
+    let (n, choosing) = (ed.cursor_count(), ed.choosing());
+    // As wide in both, so that what is clicked next stays where it is.
+    let width = format!("Caret {n} of {n}").len();
+    let label = if choosing {
+        format!("Caret {} of {n}", ed.cursor_number())
+    } else {
+        format!("{n} cursors")
+    };
+    let label = format!(" {label:<width$} ");
+    let mut x = buf.set_stringn(bar.x, bar.y, label, bar.width as usize, style).0;
+    let undo = ed.can_undo_cursor();
+    let last = if choosing {
+        ("done", "cursor.done")
+    } else {
+        ("clear", "cursor.clear")
+    };
+    let items = [
+        ("< prev", "cursor.prev"),
+        ("next >", "cursor.next"),
+        ("remove", "cursor.remove"),
+        ("undo", "cursor.undo"),
+        last,
+    ];
+    for (text, action) in items {
+        if action == "cursor.remove" && !choosing {
+            continue;
+        }
+        let spot = Rect {
+            x,
+            width: text.len() as u16 + 2,
+            ..bar
+        };
+        if spot.right() > bar.right() {
+            break;
+        }
+        let dim = action == "cursor.undo" && !undo;
+        let style = if dim { style.add_modifier(Modifier::DIM) } else { style };
+        buf.set_string(x, bar.y, format!(" {text} "), style);
+        ed.mouse.add_spot(spot, Spot::Cursors(Some(action)));
+        x = spot.right() + 1;
+    }
 }
 
 /// Draws the row under two versions: the way to the change before and after, which
@@ -2159,7 +2229,8 @@ fn draw_wild(buf: &mut Buffer, ed: &Editor, wild: &crate::cmdline::Wild, area: R
     }
 }
 
-fn draw_status(buf: &mut Buffer, ed: &Editor, area: Rect) {
+/// With `cursor_bar`, the cursors are counted there and only the mode is here.
+fn draw_status(buf: &mut Buffer, ed: &Editor, area: Rect, cursor_bar: bool) {
     if let Some(wild) = ed.wild.as_ref().filter(|w| w.items.len() > 1) {
         return draw_wild(buf, ed, wild, area);
     }
@@ -2183,6 +2254,8 @@ fn draw_status(buf: &mut Buffer, ed: &Editor, area: Rect) {
     };
     let mode = match ed.cursor_count() {
         1 => format!(" {label} "),
+        _ if cursor_bar && ed.choosing() => " CARET ".to_string(),
+        _ if cursor_bar => format!(" {label} "),
         n if ed.choosing() => format!(" CARET {} of {n} ", ed.cursor_number()),
         n => format!(" {label}  {n} cursors "),
     };

@@ -207,15 +207,19 @@ a language server client, TOML config and themes, and a small dependency tree.
     the next or previous one picked. Movement keys, or a click, then move only that one; `.` and `,` pick another, `x`
     removes it, and `Esc` is done. Any other command ends it too, and happens at all.
     `<leader>cx`, or `Ctrl-Alt`-click on one, removes it right away. Meanwhile the status
-    line has `CARET 2 of 5` in another colour, and the other cursors are fainter.
+    line has `CARET` in another colour, and the other cursors are fainter.
   - *Undoing that:* `<leader>cz`, or `u` in Caret mode, takes back the last cursor
     added, moved by itself or removed, and also an `Esc` that dropped them all. The text
-    stays as it is; an edit starts this afresh.
+    stays as it is; an edit starts this afresh. In the mouse style `Ctrl-Z` or `Cmd-Z` does
+    it too, when the cursors changed after the last edit.
+  - *The bar:* with the mouse on, and always in the mouse style, a row under the text has
+    how many there are and `< prev`, `next >`, `undo` and `clear` to click. `< prev` and
+    `next >` start Caret mode, where it also has `remove` and `done`.
   - `Esc` goes back to one cursor; in Insert or Visual mode it first leaves that at all.
   - A change at all of them is one undo step, and undo puts the cursors back. Each pastes
     what it copied itself.
-  - `:` commands run once, and cursors that meet become one. The status line has their
-    number.
+  - `:` commands run once, and cursors that meet become one. The bar has their
+    number, or without it the status line.
 
   The mouse style has `Cmd-D`, `Shift-Cmd-D` and `Cmd-L` for the matches and lines, and
   `Cmd-.` and `Cmd-,` for Caret mode. The `<leader>` keys come from the default config; a config
