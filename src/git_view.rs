@@ -2,6 +2,7 @@
 //! What it knows also marks changed files in the file tree (see [`crate::ui`]).
 //!
 //! git runs on a thread, and only while the page or a listing of files is on screen.
+//! It changes something only for a key or click on the page, or `:Commit`.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -10,7 +11,8 @@ use std::time::{Duration, Instant};
 use crate::diff::{New, Versions};
 use crate::editor::Editor;
 use crate::explorer::Focus;
-use crate::git::{Change, Problem, Status};
+use crate::git::{Change, Do, Problem, State, Status};
+use crate::ide::{Menu, MenuAction};
 use crate::keys::{self, ctrl};
 
 /// How often to look again, for changes made outside bvm.
@@ -28,6 +30,8 @@ pub enum Answer {
     /// The files of a commit, by its id.
     Files(String, Result<Vec<Change>, Problem>),
     Versions(Result<Versions, Problem>),
+    /// A change was made, or not.
+    Did(Do, Result<(), Problem>),
 }
 
 type Notify = Arc<dyn Fn(Answer) + Send + Sync>;
@@ -38,6 +42,8 @@ pub enum Row {
     Title(&'static str),
     Note(String),
     File(Change),
+    /// Commits this many staged files.
+    Write(usize),
     Commit {
         id: String,
         title: String,
@@ -66,6 +72,12 @@ pub struct GitView {
     pub(crate) stale: bool,
     /// Repositories whose filters may run, until bvm closes.
     allowed: Vec<PathBuf>,
+    /// What git would have changed, had there been somewhere to send its answer.
+    pub wanted: Option<Do>,
+    /// git is changing something.
+    working: bool,
+    /// Where the marks that stage and unstage are, as last drawn.
+    pub(crate) mark_x: u16,
     /// The commit whose files are listed.
     unfolded: Option<(String, Vec<Change>)>,
     /// The document, its version and the cursor when a comparison was asked for.
@@ -106,7 +118,11 @@ impl GitView {
                     let mut files = s.changes.iter().filter(|c| c.staged == staged).peekable();
                     if files.peek().is_some() {
                         self.rows.push(Row::Title(title));
+                        let first = self.rows.len();
                         self.rows.extend(files.cloned().map(Row::File));
+                        if staged {
+                            self.rows.push(Row::Write(self.rows.len() - first));
+                        }
                     }
                 }
                 if s.changes.is_empty() {
@@ -224,6 +240,23 @@ impl Editor {
                 self.git_view.lay_out();
             }
             Answer::Versions(Ok(v)) => self.show_diff(v),
+            Answer::Did(what, Ok(())) => self.git_did(what),
+            Answer::Did(what, Err(p)) => {
+                self.git_view.working = false;
+                self.git_view.stale = true;
+                let why = match p {
+                    Problem::NotInstalled => "git isn't installed".to_string(),
+                    Problem::NotARepository => "not a git repository".to_string(),
+                    Problem::Failed(why) => why,
+                    Problem::Filters(_) => "not allowed".to_string(),
+                };
+                self.error(match what {
+                    Do::Stage(_) => format!("not staged: {why}"),
+                    Do::Unstage(_) => format!("not unstaged: {why}"),
+                    Do::Discard(_) => format!("not discarded: {why}"),
+                    Do::Commit(_) => format!("not committed: {why}"),
+                });
+            }
             Answer::Files(_, Err(p)) | Answer::Versions(Err(p)) => {
                 self.diff_failed();
                 self.error(match p {
@@ -290,6 +323,9 @@ impl Editor {
                 v.stale = true;
                 return;
             }
+            's' => return self.stage_row(),
+            'd' => return self.ask_discard(),
+            'c' => return self.type_commit(),
             '\n' | keys::ENTER => return self.open_git_row(),
             ':' => return self.command_key(c),
             'q' | keys::ESC => return self.show_git(false),
@@ -337,6 +373,7 @@ impl Editor {
                     }))
                 });
             }
+            Row::Write(_) => return self.type_commit(),
             Row::Title(_) | Row::Note(_) => return,
         };
         let path = root.join(&c.path);
@@ -364,14 +401,178 @@ impl Editor {
         }
     }
 
+    /// Has git change something in the repository shown.
+    fn do_git(&mut self, what: Do) {
+        let Some(root) = self.git_view.status().map(|s| s.root.clone()) else {
+            return;
+        };
+        if self.git_view.working {
+            return self.info("git is still busy with the last change");
+        }
+        if self.git_view.notify.is_none() {
+            self.git_view.wanted = Some(what);
+            return;
+        }
+        self.git_view.working = true;
+        self.ask_git(move || {
+            let done = crate::git::carry_out(&root, &what);
+            Answer::Did(what, done)
+        });
+    }
+
+    fn git_did(&mut self, what: Do) {
+        self.git_view.working = false;
+        self.git_view.stale = true;
+        match what {
+            Do::Commit(message) => self.info(format!("committed: {message}")),
+            Do::Discard(c) => self.info(format!("discarded the changes in {}", c.path)),
+            Do::Stage(files) => {
+                let unsaved = files.iter().find(|c| self.has_unsaved(c));
+                if let Some(c) = unsaved {
+                    let text = format!("staged {} as saved: it has unsaved changes", c.path);
+                    self.info(text);
+                }
+            }
+            Do::Unstage(_) => {}
+        }
+    }
+
+    /// Whether the file is open here with changes that aren't on disk.
+    fn has_unsaved(&self, c: &Change) -> bool {
+        let Some(path) = self.git_view.status().map(|s| s.root.join(&c.path)) else {
+            return false;
+        };
+        let docs = std::iter::once(&self.doc).chain(self.parked.iter().map(|p| &p.doc));
+        docs.filter(|d| d.is_modified())
+            .filter_map(|d| d.path.as_deref())
+            .any(|p| crate::buffers::same_file(p, &path))
+    }
+
+    /// What `s` on the selected row does.
+    fn row_change(&self) -> Result<Do, &'static str> {
+        let v = &self.git_view;
+        let status = v.status().ok_or("nothing to stage")?;
+        // A folder that git doesn't look into has a repository of its own.
+        let nested = |c: &Change| c.state == State::Untracked && status.root.join(&c.path).is_dir();
+        match v.rows.get(v.selected) {
+            Some(Row::File(c)) if c.staged => Ok(Do::Unstage(vec![c.clone()])),
+            Some(Row::File(c)) if nested(c) => Err("that is a repository of its own"),
+            Some(Row::File(c)) => Ok(Do::Stage(vec![c.clone()])),
+            Some(Row::Title(title @ ("Staged" | "Changes"))) => {
+                let staged = *title == "Staged";
+                let all = status.changes.iter().filter(|c| c.staged == staged);
+                // Staging a file in conflict says that it is solved: only one by one.
+                let all = all
+                    .filter(|c| c.state != State::Conflict && !nested(c))
+                    .cloned()
+                    .collect();
+                Ok(if staged { Do::Unstage(all) } else { Do::Stage(all) })
+            }
+            _ => Err("s stages or unstages a file"),
+        }
+    }
+
+    fn stage_row(&mut self) {
+        match self.row_change() {
+            Ok(what) => self.do_git(what),
+            Err(why) => self.info(why),
+        }
+    }
+
+    fn ask_discard(&mut self) {
+        let v = &self.git_view;
+        let (Some(s), Some(Row::File(c))) = (v.status(), v.rows.get(v.selected)) else {
+            return self.info("d discards the changes in a file");
+        };
+        let (c, path) = (c.clone(), s.root.join(&c.path));
+        let why_not = if c.staged {
+            Some("staged: s unstages it first")
+        } else if c.state == State::Conflict {
+            Some("in conflict: solve that in the file")
+        } else if c.state == State::Added {
+            Some("only its name is staged, so there is nothing to go back to")
+        } else if path.is_dir() {
+            Some("that is a repository of its own")
+        } else if self.has_unsaved(&c) {
+            Some("it has unsaved changes here: save or undo them first")
+        } else {
+            None
+        };
+        if let Some(why) = why_not {
+            return self.info(why);
+        }
+        let (title, yes) = match c.state {
+            State::Untracked => (format!("Delete {}? git has no copy of it", c.path), "Delete the file"),
+            State::Deleted => (format!("Bring back {}?", c.path), "Bring it back"),
+            _ => (format!("Discard the changes in {}?", c.path), "Discard them for good"),
+        };
+        // First what loses nothing, as Enter takes it.
+        let no = if c.state == State::Deleted {
+            "Leave it"
+        } else {
+            "Keep it"
+        };
+        let items = [no, yes].map(|i| (i.to_string(), String::new())).to_vec();
+        self.open_menu(Menu::new(title, items, MenuAction::Discard { change: c }));
+    }
+
+    /// The answer to [`Editor::ask_discard`] was yes.
+    pub(crate) fn discard(&mut self, change: Change) {
+        // Not something else that has happened to it since.
+        let same = self.git_view.status().is_some_and(|s| s.changes.contains(&change));
+        if !same {
+            return self.info("not discarded: the file changed since");
+        }
+        self.do_git(Do::Discard(change));
+    }
+
+    fn type_commit(&mut self) {
+        if self
+            .git_view
+            .status()
+            .is_some_and(|s| s.changes.iter().any(|c| c.staged))
+        {
+            self.open_cmdline(':', "Commit ".into(), None, None);
+        } else {
+            self.info("nothing is staged (s stages a file)");
+        }
+    }
+
+    /// `:Commit message`: only with the page there, which says to which repository.
+    pub(crate) fn commit(&mut self, message: &str) {
+        if !self.git_shown() || self.git_view.status().is_none() {
+            return self.error("open the Git page first, to see what is committed (:Git)");
+        }
+        if message.is_empty() {
+            return self.error(":Commit needs a message");
+        }
+        if !self
+            .git_view
+            .status()
+            .is_some_and(|s| s.changes.iter().any(|c| c.staged))
+        {
+            return self.info("nothing is staged (s stages a file)");
+        }
+        if !self.git_view.working {
+            self.info("committing…");
+        }
+        self.do_git(Do::Commit(message.to_string()));
+    }
+
     /// A click `row` rows below the page's top selects; a double click opens.
-    pub(crate) fn click_git(&mut self, row: u16, clicks: u8) {
+    pub(crate) fn click_git(&mut self, row: u16, x: u16, clicks: u8) {
         self.focus = Focus::Git;
         let Some(row) = row.checked_sub(1) else { return };
         let at = self.git_view.top + row as usize;
         if at < self.git_view.rows.len() {
             self.git_view.selected = at;
-            if clicks == 2 {
+            let marked = matches!(self.git_view.rows[at], Row::File(_) | Row::Title("Staged" | "Changes"));
+            if marked && x.abs_diff(self.git_view.mark_x) <= 1 {
+                // The second click of two would be on what moved up there.
+                if clicks == 1 {
+                    self.stage_row();
+                }
+            } else if clicks == 2 {
                 self.open_git_row();
             }
         }

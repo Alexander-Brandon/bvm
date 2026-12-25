@@ -1095,6 +1095,7 @@ fn draw_git(buf: &mut Buffer, ed: &mut Editor, rect: Rect, side: Rule) -> Option
     }
     buf.set_stringn(x + 1, rect.y, cut(&head, width), width, title);
     let v = &mut ed.git_view;
+    v.mark_x = x + width as u16;
     v.height = rows;
     v.top = v.top.max((v.selected + 1).saturating_sub(rows)).min(v.selected);
     v.top = v.top.min(v.rows.len().saturating_sub(rows));
@@ -1106,6 +1107,10 @@ fn draw_git(buf: &mut Buffer, ed: &mut Editor, rect: Rect, side: Rule) -> Option
         let (first, style, then) = match row {
             Row::Title(text) => (text.to_string(), title, ""),
             Row::Note(text) => (text.clone(), dim, ""),
+            Row::Write(n) => {
+                let files = if *n == 1 { "file" } else { "files" };
+                (format!("✓ Commit {n} {files}…"), base, "")
+            }
             Row::File(c) => {
                 let (folder, name) = c.path.rsplit_once('/').unwrap_or(("", &c.path));
                 let style = base.patch(t.ui(c.state.theme_key()));
@@ -1118,6 +1123,15 @@ fn draw_git(buf: &mut Buffer, ed: &mut Editor, rect: Rect, side: Rule) -> Option
                 (format!("  {} {name}", c.state.letter()), style, folder)
             }
         };
+        // What a click there does to it.
+        let mark = match row {
+            Row::File(c) if c.staged => "-",
+            Row::Title("Staged") => "-",
+            Row::File(_) | Row::Title("Changes") => "+",
+            _ => "",
+        };
+        let width = if mark.is_empty() { width } else { width - 2 };
+        buf.set_string(v.mark_x, y, mark, base);
         let end = buf.set_stringn(x + 1, y, cut(&first, width), width, style).0;
         let room = width.saturating_sub((end - x) as usize);
         if room > 1 && !then.is_empty() {

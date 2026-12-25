@@ -93,8 +93,12 @@ a language server client, TOML config and themes, and a small dependency tree.
   click opens a file beside its last commit or lists a commit's files, `R` looks again, and Esc or `q` hides it. The file tree and `:Explore`
   colour changed files and put a letter beside them: `M` modified, `A` added, `D` deleted,
   `R` renamed, `U` in conflict, `?` not in git yet. A folder with changes inside has a `•`.
-  This needs `git`. bvm runs it only while the page, a listing or a comparison is open, only to read,
-  and asks first when a repository's own settings would run other programs.
+  On the page, `s` or a click on `+` or `-` stages or unstages a file, or all of them on a
+  section's title. `d` discards the changes in a file that aren't staged, and `c` opens
+  `:Commit ` for a message. What is staged is the file as saved, without unsaved changes.
+  `d` asks first, as there is no undo for it. A commit runs the repository's hooks as usual.
+  This needs `git`. bvm runs it only while the page, a listing or a comparison is open, changes
+  nothing but for these keys, and asks first when a repository's own settings would run other programs.
 - **Side by side:** `:Diff` or `diff.toggle` (`<leader>D`) shows the file as it was in the last
   commit on the left of the file as it is now, as Enter on the Git page does. The two line
   up and scroll together, with `╱` where one side has no line. The right side is the file

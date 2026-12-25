@@ -9,7 +9,7 @@ use bvm::diff::{New, Versions};
 use bvm::document::Document;
 use bvm::editor::Editor;
 use bvm::explorer::{Explorer, Focus};
-use bvm::git::{Problem, Status};
+use bvm::git::{Change, Do, Problem, State, Status};
 use bvm::git_view::{Answer, Looked};
 use bvm::keymap::Action;
 use ratatui::buffer::Buffer;
@@ -61,15 +61,9 @@ fn draw(ed: &mut Editor) -> Buffer {
 /// The panel's rows, which have the last 29 columns.
 fn panel(ed: &mut Editor) -> Vec<String> {
     let buf = draw(ed);
-    (0..18)
-        .map(|y| {
-            (51..80)
-                .map(|x| buf[(x, y)].symbol())
-                .collect::<String>()
-                .trim()
-                .to_string()
-        })
-        .collect()
+    let row = |y: u16| (51..80).map(|x| buf[(x, y)].symbol()).collect::<String>();
+    let words = |s: String| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    (0..18).map(|y| words(row(y))).collect()
 }
 
 fn click(ed: &mut Editor, x: u16, y: u16) {
@@ -92,21 +86,22 @@ fn the_page_lists_changes_and_commits() {
     looked(&mut ed, &dir.0, STATUS);
     let rows = panel(&mut ed);
     let want = [
-        "Git  main ↑1",
-        "Staged",
-        "M one.txt src",
-        "Changes",
-        "D gone.txt",
-        "? new.txt",
+        "Git main ↑1",
+        "Staged -",
+        "M one.txt src -",
+        "✓ Commit 1 file…",
+        "Changes +",
+        "D gone.txt +",
+        "? new.txt +",
         "Last commits",
         "abc1234 First",
     ];
-    assert_eq!(rows[..8], want);
+    assert_eq!(rows[..9], want);
     // The selection stays on its file when the list changes.
     ed.type_keys("G");
     ed.type_keys("kk");
     looked(&mut ed, &dir.0, "# branch.head main\0? new.txt\0");
-    assert_eq!(panel(&mut ed)[..3], ["Git  main", "Changes", "? new.txt"]);
+    assert_eq!(panel(&mut ed)[..3], ["Git main", "Changes +", "? new.txt +"]);
     ed.type_keys("<CR>");
     assert_eq!(ed.doc.path.as_deref().unwrap().file_name().unwrap(), "new.txt");
     assert_eq!(ed.focus, Focus::Editor);
@@ -118,7 +113,7 @@ fn a_deleted_file_shows_what_it_had() {
     let (mut ed, dir) = start("deleted");
     ed.run_ex("Git");
     looked(&mut ed, &dir.0, STATUS);
-    ed.type_keys("gjjj<CR>");
+    ed.type_keys("gjjjj<CR>");
     ed.git_answered(Answer::Versions(Ok(Versions {
         path: dir.0.join("gone.txt"),
         titles: ["last commit".into(), "gone.txt is deleted".into()],
@@ -146,8 +141,8 @@ fn by_mouse() {
     assert!(ed.git_shown());
     looked(&mut ed, &dir.0, STATUS);
     draw(&mut ed);
-    click(&mut ed, 60, 5);
-    click(&mut ed, 60, 5);
+    click(&mut ed, 60, 6);
+    click(&mut ed, 60, 6);
     assert_eq!(ed.doc.path.as_deref().unwrap().file_name().unwrap(), "new.txt");
     // Another page takes its place.
     ed.run_action(Action::Named("plugins.toggle"));
@@ -211,4 +206,141 @@ fn a_flat_dock_drops_its_names_when_they_do_not_fit() {
         let row: String = (0..width).map(|x| buf[(x, 0)].symbol()).collect();
         assert!(row.starts_with(want) && row.contains(" A "), "{row}");
     }
+}
+
+fn file(path: &str, state: State, staged: bool) -> Change {
+    Change {
+        path: path.into(),
+        from: None,
+        state,
+        staged,
+    }
+}
+
+fn message(ed: &Editor) -> String {
+    ed.message.as_ref().map(|m| m.text.clone()).unwrap_or_default()
+}
+
+/// The page with one staged file, one deleted and one new.
+fn page(name: &str) -> (Editor, Folder) {
+    let (mut ed, dir) = start(name);
+    ed.run_ex("Git");
+    looked(&mut ed, &dir.0, STATUS);
+    draw(&mut ed);
+    (ed, dir)
+}
+
+#[test]
+fn staging_by_key_and_by_mouse() {
+    let one = file("src/one.txt", State::Modified, true);
+    let gone = file("gone.txt", State::Deleted, false);
+    let new = file("new.txt", State::Untracked, false);
+    let (mut ed, _dir) = page("stage");
+    // Rows: Staged, one, Commit, Changes, gone, new, Last commits.
+    for (row, want) in [
+        (0, Some(Do::Unstage(vec![one.clone()]))),
+        (1, Some(Do::Unstage(vec![one]))),
+        (2, None),
+        (3, Some(Do::Stage(vec![gone.clone(), new.clone()]))),
+        (4, Some(Do::Stage(vec![gone]))),
+        (5, Some(Do::Stage(vec![new]))),
+        (6, None),
+    ] {
+        ed.type_keys("g");
+        ed.type_keys(&"j".repeat(row));
+        ed.type_keys("s");
+        assert_eq!(ed.git_view.wanted.take(), want, "row {row}");
+        // The mark is in the last column but one; the row's name only selects.
+        click(&mut ed, 60, row as u16 + 1);
+        assert_eq!(ed.git_view.wanted.take(), None);
+        click(&mut ed, 78, row as u16 + 1);
+        assert_eq!(ed.git_view.wanted.take(), want, "click on row {row}");
+        ed.type_keys(":Git<CR>");
+        if !ed.git_shown() {
+            ed.type_keys(":Git<CR>");
+        }
+        draw(&mut ed);
+    }
+}
+
+#[test]
+fn a_conflict_is_only_staged_by_itself() {
+    let (mut ed, dir) = page("conflict");
+    let status = "# branch.head main\0u UU N... 1 1 1 1 a b c both.txt\0? new.txt\0";
+    looked(&mut ed, &dir.0, status);
+    ed.type_keys("gs");
+    let new = file("new.txt", State::Untracked, false);
+    assert_eq!(ed.git_view.wanted.take(), Some(Do::Stage(vec![new])));
+    ed.type_keys("jd");
+    assert!(message(&ed).starts_with("in conflict") && ed.git_view.wanted.is_none());
+}
+
+#[test]
+fn discarding_asks_first() {
+    let (mut ed, dir) = page("discard");
+    ed.type_keys("gjd");
+    assert_eq!(message(&ed), "staged: s unstages it first");
+    ed.type_keys("G");
+    ed.type_keys("kk");
+    ed.type_keys("d");
+    let text: String = draw(&mut ed).content.iter().map(|c| c.symbol()).collect();
+    assert!(text.contains("Delete new.txt? git has no copy of it"));
+    // Enter takes the first, which keeps it; so does Esc.
+    ed.type_keys("<CR>");
+    assert!(ed.git_view.wanted.is_none());
+    ed.type_keys("d<Esc>");
+    assert!(ed.git_view.wanted.is_none());
+    ed.type_keys("d<Down><CR>");
+    let new = file("new.txt", State::Untracked, false);
+    assert_eq!(ed.git_view.wanted.take(), Some(Do::Discard(new)));
+    // Staged by something else while the question was up.
+    ed.type_keys("d<Down>");
+    looked(&mut ed, &dir.0, "# branch.head main\x001 A. N... 1 1 1 a b new.txt\0");
+    ed.type_keys("<CR>");
+    assert!(ed.git_view.wanted.is_none());
+    assert_eq!(message(&ed), "not discarded: the file changed since");
+}
+
+#[test]
+fn unsaved_changes_stop_a_discard() {
+    let (mut ed, dir) = page("unsaved");
+    ed.run_ex(&format!("e {}", dir.0.join("same.txt").display()));
+    ed.focus = Focus::Editor;
+    ed.type_keys("ox<Esc>");
+    looked(&mut ed, &dir.0, "# branch.head main\x001 .M N... 1 1 1 a b same.txt\0");
+    if ed.focus != Focus::Git {
+        ed.run_ex("Git");
+    }
+    ed.type_keys("gjd");
+    assert!(
+        message(&ed).starts_with("it has unsaved changes here"),
+        "{}",
+        message(&ed)
+    );
+    let same = file("same.txt", State::Modified, false);
+    ed.git_answered(Answer::Did(Do::Stage(vec![same]), Ok(())));
+    assert_eq!(message(&ed), "staged same.txt as saved: it has unsaved changes");
+}
+
+#[test]
+fn committing() {
+    let (mut ed, dir) = page("commit");
+    ed.type_keys("cFix a | b<CR>");
+    assert_eq!(ed.git_view.wanted.take(), Some(Do::Commit("Fix a | b".into())));
+    ed.type_keys("gjj<CR>Again<CR>");
+    assert_eq!(ed.git_view.wanted.take(), Some(Do::Commit("Again".into())));
+    ed.git_answered(Answer::Did(Do::Commit("Again".into()), Ok(())));
+    assert_eq!(message(&ed), "committed: Again");
+    let why = Err(Problem::Failed("a test failed".into()));
+    ed.git_answered(Answer::Did(Do::Commit("Again".into()), why));
+    assert_eq!(message(&ed), "not committed: a test failed");
+    ed.run_ex("Commit");
+    assert_eq!(message(&ed), ":Commit needs a message");
+    looked(&mut ed, &dir.0, "# branch.head main\0? new.txt\0");
+    ed.run_ex("Commit x");
+    assert_eq!(message(&ed), "nothing is staged (s stages a file)");
+    // Without the page it isn't clear to which repository.
+    ed.run_action(Action::Named("plugins.toggle"));
+    ed.run_ex("Commit x");
+    assert!(message(&ed).starts_with("open the Git page first") && ed.git_view.wanted.is_none());
 }

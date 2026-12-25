@@ -1,6 +1,7 @@
 //! Asking git what changed: runs the installed `git` and reads what it prints.
 //!
-//! Everything here only reads. A folder's own git settings can name programs to
+//! Everything here only reads, but for [`carry_out`], which does what the user asked
+//! for with a key on the Git page. A folder's own git settings can name programs to
 //! run, so those that can be turned off are, and a folder whose settings have
 //! filters is not looked at until the user allows it.
 
@@ -13,6 +14,8 @@ use std::time::{Duration, Instant};
 
 /// How long one git command may take, and how much of its output is read.
 const LIMIT: Duration = Duration::from_secs(10);
+/// The same for one that changes something: a commit may run tests first.
+const LONG: Duration = Duration::from_secs(1800);
 const MAX_OUTPUT: u64 = 16 << 20;
 /// Commits listed.
 const COMMITS: &str = "-n30";
@@ -273,14 +276,18 @@ fn command(folder: &Path, args: &[&str]) -> Command {
 }
 
 fn run(folder: &Path, args: &[&str]) -> Result<Ran, Problem> {
-    let mut child = command(folder, args).spawn().map_err(|e| match e.kind() {
+    finish(command(folder, args), folder, LIMIT)
+}
+
+fn finish(mut command: Command, folder: &Path, limit: Duration) -> Result<Ran, Problem> {
+    let mut child = command.spawn().map_err(|e| match e.kind() {
         // Also what a folder that is gone gives.
         ErrorKind::NotFound if folder.is_dir() => Problem::NotInstalled,
         _ => Problem::Failed(e.to_string()),
     })?;
     let out = read(child.stdout.take());
     let err = read(child.stderr.take());
-    let until = Instant::now() + LIMIT;
+    let until = Instant::now() + limit;
     let left = || until.saturating_duration_since(Instant::now());
     let (Ok(out), Ok(err)) = (out.recv_timeout(left()), err.recv_timeout(left())) else {
         let _ = child.kill();
@@ -511,6 +518,84 @@ pub fn parse_files(out: &[u8]) -> Vec<Change> {
     files
 }
 
+/// Something to change in the repository.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Do {
+    Stage(Vec<Change>),
+    Unstage(Vec<Change>),
+    /// Makes a file that isn't staged, or its part that isn't, as it was.
+    Discard(Change),
+    /// Commits what is staged, with this message.
+    Commit(String),
+}
+
+/// Files named in one command: there is a limit to how long that can be.
+const AT_ONCE: usize = 500;
+
+impl Do {
+    /// The git commands for it. A new file has none to discard it.
+    pub fn commands(&self) -> Vec<Vec<String>> {
+        let with = |args: &[&str], paths: &[&String]| -> Vec<String> {
+            let args = args.iter().map(|a| a.to_string());
+            args.chain(paths.iter().map(|p| p.to_string())).collect()
+        };
+        match self {
+            Do::Stage(files) => {
+                let paths: Vec<&String> = files.iter().map(|c| &c.path).collect();
+                // Without `--literal-pathspecs`, `*` in a name would match others.
+                let add = ["--literal-pathspecs", "add", "-A", "--"];
+                paths.chunks(AT_ONCE).map(|p| with(&add, p)).collect()
+            }
+            Do::Unstage(files) => {
+                // A rename is one file gone and one new.
+                let paths: Vec<&String> = files.iter().flat_map(|c| c.from.iter().chain([&c.path])).collect();
+                let reset = ["--literal-pathspecs", "reset", "--quiet", "--"];
+                paths.chunks(AT_ONCE).map(|p| with(&reset, p)).collect()
+            }
+            Do::Discard(c) if c.state == State::Untracked => Vec::new(),
+            // What is staged, or else committed. Runs no hooks, unlike `checkout`.
+            Do::Discard(c) => vec![with(&["checkout-index", "--force", "--"], &[&c.path])],
+            Do::Commit(message) => vec![with(&["commit", "--quiet", "-m"], &[message])],
+        }
+    }
+}
+
+/// Changes the repository at `root`.
+pub fn carry_out(root: &Path, what: &Do) -> Result<(), Problem> {
+    if let Do::Discard(c) = what {
+        if c.state == State::Untracked {
+            return std::fs::remove_file(root.join(&c.path)).map_err(|e| Problem::Failed(e.to_string()));
+        }
+    }
+    for args in what.commands() {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let mut c = command(root, &args);
+        // Hooks and filters run in the user's language, and may fetch.
+        for name in ["LC_ALL", "GIT_NO_LAZY_FETCH"] {
+            match std::env::var_os(name) {
+                Some(v) => c.env(name, v),
+                None => c.env_remove(name),
+            };
+        }
+        let ran = finish(c, root, LONG)?;
+        if ran.code != Some(0) {
+            return Err(refused(&ran));
+        }
+    }
+    Ok(())
+}
+
+/// Why a change wasn't made. Some reasons, such as nothing to commit, aren't
+/// printed as errors.
+fn refused(ran: &Ran) -> Problem {
+    let from = if ran.err.iter().all(u8::is_ascii_whitespace) {
+        &ran.out
+    } else {
+        &ran.err
+    };
+    problem(&String::from_utf8_lossy(from))
+}
+
 /// A file before and after a commit.
 pub type Versions = (Option<Vec<u8>>, Option<Vec<u8>>);
 
@@ -590,6 +675,46 @@ mod tests {
             ]
         );
         assert!(parse_files(b"").is_empty());
+    }
+
+    #[test]
+    fn the_commands_that_change_something() {
+        let change = |path: &str, from: Option<&str>, state| Change {
+            path: path.into(),
+            from: from.map(str::to_string),
+            state,
+            staged: false,
+        };
+        let one = |what: Do| what.commands().iter().map(|c| c.join(" ")).collect::<Vec<_>>();
+        let a = change("a b.rs", None, State::Modified);
+        let moved = change("new.rs", Some("old.rs"), State::Renamed);
+        assert_eq!(
+            one(Do::Stage(vec![a.clone()])),
+            ["--literal-pathspecs add -A -- a b.rs"]
+        );
+        assert_eq!(
+            one(Do::Unstage(vec![a.clone(), moved])),
+            ["--literal-pathspecs reset --quiet -- a b.rs old.rs new.rs"]
+        );
+        assert_eq!(one(Do::Discard(a.clone())), ["checkout-index --force -- a b.rs"]);
+        assert!(one(Do::Discard(change("n", None, State::Untracked))).is_empty());
+        // The message is one argument, whatever is in it.
+        let commit = Do::Commit("Fix -a \"b\" | c".into()).commands();
+        assert_eq!(commit, [["commit", "--quiet", "-m", "Fix -a \"b\" | c"]]);
+        assert_eq!(Do::Stage(vec![a; 1200]).commands().len(), 3);
+        assert!(Do::Stage(Vec::new()).commands().is_empty());
+    }
+
+    #[test]
+    fn why_a_commit_was_refused() {
+        let ran = |out: &str, err: &str| Ran {
+            code: Some(1),
+            out: out.into(),
+            err: err.into(),
+        };
+        let said = |s: &str| Problem::Failed(s.into());
+        assert_eq!(refused(&ran("nothing to commit\n", "")), said("nothing to commit"));
+        assert_eq!(refused(&ran("noise\n", "a test failed\n")), said("a test failed"));
     }
 
     #[test]

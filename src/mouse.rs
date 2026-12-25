@@ -413,7 +413,7 @@ impl Editor {
                 }
                 self.leave_mode();
                 self.explore = None;
-                self.click_git(at.y - rect.y, clicks);
+                self.click_git(at.y - rect.y, at.x, clicks);
                 if self.focus == Focus::Editor {
                     self.mouse.opened();
                 }

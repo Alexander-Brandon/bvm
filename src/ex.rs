@@ -43,6 +43,7 @@ const COMMANDS: &[(&str, usize)] = &[
     ("Theme", 5),
     ("Git", 3),
     ("Diff", 4),
+    ("Commit", 6),
     ("Session", 7),
     ("Session_Delete", 14),
     ("terminal", 3),
@@ -418,6 +419,7 @@ impl Editor {
             "Theme" => self.toggle_theme(),
             "Git" => self.toggle_git(),
             "Diff" => self.diff_action("diff.toggle"),
+            "Commit" => self.commit(c.rest().trim()),
             "Session" => self.go_to_session(c.rest().trim()),
             "Session_Delete" => self.delete_named_session(c.rest().trim(), bang),
             "terminal" => match c.rest().trim() {

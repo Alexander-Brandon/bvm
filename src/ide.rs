@@ -62,19 +62,36 @@ pub enum MenuAction {
         actions: Vec<(char, String)>,
     },
     /// `diagnostic.list`: the server that reported each, and where it is.
-    Problems { places: Vec<(usize, Location)> },
+    Problems {
+        places: Vec<(usize, Location)>,
+    },
     /// The buffer list: the file each item opens.
-    Buffers { paths: Vec<std::path::PathBuf> },
+    Buffers {
+        paths: Vec<std::path::PathBuf>,
+    },
     /// Quitting would end what runs in a pane.
-    Running { restart: bool },
+    Running {
+        restart: bool,
+    },
     /// `:session`: the session each item opens.
-    Sessions { list: Vec<crate::session::Info> },
+    Sessions {
+        list: Vec<crate::session::Info>,
+    },
     /// Keep the session or delete it.
-    DeleteSession { info: crate::session::Info },
+    DeleteSession {
+        info: crate::session::Info,
+    },
+    Discard {
+        change: crate::git::Change,
+    },
     /// Save, don't save or cancel, before closing this file or quitting.
-    Unsaved { quit: bool },
+    Unsaved {
+        quit: bool,
+    },
     /// `find.files`: the file each item opens; several when marked.
-    Files { paths: Vec<std::path::PathBuf> },
+    Files {
+        paths: Vec<std::path::PathBuf>,
+    },
     /// `find.grep`: each hit's file, line and column, 0-based.
     Grep {
         root: std::path::PathBuf,
@@ -88,7 +105,10 @@ impl MenuAction {
     pub(crate) fn is_question(&self) -> bool {
         matches!(
             self,
-            MenuAction::Unsaved { .. } | MenuAction::Running { .. } | MenuAction::DeleteSession { .. }
+            MenuAction::Unsaved { .. }
+                | MenuAction::Running { .. }
+                | MenuAction::DeleteSession { .. }
+                | MenuAction::Discard { .. }
         )
     }
 }
@@ -1868,6 +1888,8 @@ impl Editor {
             MenuAction::Sessions { list } => self.switch_session(&list[i]),
             MenuAction::DeleteSession { info } if i == 1 => self.delete_session(&info, true),
             MenuAction::DeleteSession { .. } => {}
+            MenuAction::Discard { change } if i == 1 => self.discard(change),
+            MenuAction::Discard { .. } => {}
             MenuAction::Buffers { paths } => {
                 self.switch_file(&paths[i].to_string_lossy(), false);
             }
