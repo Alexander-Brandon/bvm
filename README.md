@@ -106,12 +106,15 @@ a language server client, TOML config and themes, and a small dependency tree.
 - **Side by side:** `:Diff` or `diff.toggle` (`<leader>D`) shows the file as it was in the last
   commit on the left of the file as it is now, as Enter on the Git page does. The two line
   up and scroll together, with `╱` where one side has no line. The right side is the file
-  itself: edit it as always, and it is compared again as you type. `diff.next` and
-  `diff.prev` (`]c` and `[c`) go between changes, and `diff.put_back` (`<leader>cu`) makes
+  itself: edit it as always, and it is compared again as you type. `>` and `<`
+  (`diff.next` and `diff.prev`) go to the next and previous change. While a comparison is
+  open they do that in place of indenting, which `>` and `<` still do in Visual mode. The bar
+  under both sides has the same two to click, and a line with a mark for each change: click a
+  mark to go to it, or anywhere else on the line to go to that place. Also, `diff.put_back` (`<leader>cu`) makes
   the one at the cursor read as it did, which `u` undoes. A new commit updates the left side.
   Text that isn't UTF-8, or that git keeps in another form, can't be compared. `:Diff` again or a click on the `×`
   closes it. A deleted file, or a file of a commit, shows two old versions: `j`, `k` and the
-  wheel scroll, `n` and `N` go between changes, and Esc or `q` goes back to the page. The
+  wheel scroll, `>` and `<` go between changes, from the page's list too, as do `n` and `N`, and Esc or `q` goes back to the page. The
   page makes way when both don't fit. The colours are `diff.added`, `diff.changed`,
   `diff.removed` and `diff.filler`.
 - **Copy and paste:** pasting from the terminal works in every mode: at the cursor in

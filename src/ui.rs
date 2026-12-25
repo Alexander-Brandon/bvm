@@ -306,27 +306,29 @@ fn draw_pointer(buf: &mut Buffer, ed: &mut Editor, area: Rect, cursor: Position)
 /// theme when that is for this file. Returns the width of the signs and line
 /// numbers.
 fn draw_window(buf: &mut Buffer, ed: &mut Editor, mut area: Rect) -> (u16, Rect) {
-    let old_area = split_versions(buf, ed, &mut area);
+    let split = split_versions(buf, ed, &mut area);
     let swapped = ed.theme_for_drawing();
     if swapped.is_some() {
         fill(buf, area, ed.theme.base);
     }
     let gutter = draw_window_text(buf, ed, area);
     ed.theme_drawn(swapped);
-    if let Some(old_area) = old_area {
+    if let Some((old_area, bar)) = split {
         if let Some(mut d) = ed.diff.take() {
             d.old.view.left = ed.view.left;
             let rows = d.rows.side(true, d.first, old_area.height as usize);
             draw_side(buf, ed, &mut d.old, old_area, &rows);
             ed.diff = Some(d);
         }
+        draw_changes(buf, ed, bar);
     }
     (gutter, area)
 }
 
 /// Makes room in `area` for the older version of its file, when it has one open:
-/// draws the titles and the line between, and returns where the older one goes.
-fn split_versions(buf: &mut Buffer, ed: &mut Editor, area: &mut Rect) -> Option<Rect> {
+/// draws the titles and the line between, and returns where the older one goes, and
+/// the row under both, empty when there is no room for it.
+fn split_versions(buf: &mut Buffer, ed: &mut Editor, area: &mut Rect) -> Option<(Rect, Rect)> {
     ed.diff_here()?;
     let window = ed.windows.current();
     let d = ed.diff.as_mut()?;
@@ -335,9 +337,14 @@ fn split_versions(buf: &mut Buffer, ed: &mut Editor, area: &mut Rect) -> Option<
         return None;
     }
     let bar = Rect { height: 1, ..*area };
+    let changes = Rect {
+        y: area.bottom() - 1,
+        height: u16::from(area.height > 5),
+        ..*area
+    };
     let half = Rect {
         y: area.y + 1,
-        height: area.height - 1,
+        height: area.height - 1 - changes.height,
         width: (area.width - 1) / 2,
         ..*area
     };
@@ -369,12 +376,74 @@ fn split_versions(buf: &mut Buffer, ed: &mut Editor, area: &mut Rect) -> Option<
     ed.mouse.add_spot(bar, Spot::DiffBar(window));
     ed.mouse.add_spot(close, Spot::DiffClose(window));
     ed.mouse.add_spot(half, Spot::Diff(window));
-    Some(half)
+    Some((half, changes))
+}
+
+/// Draws the row under two versions: the way to the change before and after, which
+/// one this is, and a line with a mark where each is.
+fn draw_changes(buf: &mut Buffer, ed: &mut Editor, bar: Rect) {
+    let line = ed.line();
+    let Some(d) = ed.diff.as_ref().filter(|_| bar.height > 0) else {
+        return;
+    };
+    let window = ed.windows.current();
+    let t = &ed.theme;
+    let style = t.base.patch(t.ui("statusline")).patch(t.ui("window.name"));
+    fill(buf, bar, style);
+    let (count, here) = (d.changes(), d.change_here(line));
+    let place = match here {
+        _ if count == 0 => "no changes".to_string(),
+        Some(n) => format!("{} of {count}", n + 1),
+        None => crate::session::plural(count, "change"),
+    };
+    let mut x = bar.x;
+    for (text, next) in [
+        (" < prev ", Some(false)),
+        (&*format!(" {place} "), None),
+        (" next > ", Some(true)),
+    ] {
+        let room = bar.right() - x;
+        let end = buf.set_stringn(x, bar.y, text, room as usize, style).0;
+        if let Some(next) = next {
+            let spot = Rect {
+                x,
+                width: end - x,
+                ..bar
+            };
+            ed.mouse.add_spot(spot, Spot::DiffStep(window, next));
+        }
+        x = end;
+    }
+    let map = Rect {
+        x: x + 1,
+        width: bar.right().saturating_sub(x + 2),
+        ..bar
+    };
+    if map.width < 8 {
+        return;
+    }
+    buf.set_string(map.x, map.y, "─".repeat(map.width as usize), style);
+    // This one last, over others in the same place.
+    for n in (0..count).filter(|n| Some(*n) != here).chain(here) {
+        let sign = match d.kind_of(n) {
+            Kind::Added => "sign.added",
+            Kind::Removed => "sign.removed",
+            _ => "sign.changed",
+        };
+        let style = t.ui(sign).fg.map_or(style, |c| style.fg(c));
+        let (mark, style) = if Some(n) == here {
+            ("◆", style.add_modifier(Modifier::BOLD))
+        } else {
+            ("■", style)
+        };
+        buf.set_string(map.x + d.column_of(n, map.width), map.y, mark, style);
+    }
+    ed.mouse.add_spot(map, Spot::DiffMap(window));
 }
 
 /// Draws two versions from git in `area`.
 fn draw_versions(buf: &mut Buffer, ed: &mut Editor, mut area: Rect) {
-    let Some(old_area) = split_versions(buf, ed, &mut area) else {
+    let Some((old_area, bar)) = split_versions(buf, ed, &mut area) else {
         buf.set_string(
             area.x,
             area.y,
@@ -391,7 +460,7 @@ fn draw_versions(buf: &mut Buffer, ed: &mut Editor, mut area: Rect) {
     if let Some(all) = &mut d.all {
         draw_commit(buf, ed, all, (d.first, left), old_area, area);
         ed.diff = Some(d);
-        return;
+        return draw_changes(buf, ed, bar);
     }
     let (old, new) = [true, false].map(|old| d.rows.side(old, d.first, d.height)).into();
     draw_side(buf, ed, &mut d.old, old_area, &old);
@@ -400,6 +469,7 @@ fn draw_versions(buf: &mut Buffer, ed: &mut Editor, mut area: Rect) {
         draw_side(buf, ed, side, area, &new);
     }
     ed.diff = Some(d);
+    draw_changes(buf, ed, bar);
 }
 
 /// Draws the files of a commit under each other, from row `first`, on two sides.

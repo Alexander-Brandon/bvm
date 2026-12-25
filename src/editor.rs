@@ -1116,6 +1116,11 @@ impl Editor {
         if gui {
             return self.gui_key(c);
         }
+        // In a comparison these are for its changes. A macro or `:norm` still indents.
+        if ready && matches!(c, '>' | '<') && self.replaying == 0 && self.steps_changes() {
+            self.message = None;
+            return self.step_change(c);
+        }
         match self.mode {
             Mode::Normal | Mode::Visual(_) => self.command_key(c),
             Mode::Insert | Mode::Replace => self.insert_key(c),

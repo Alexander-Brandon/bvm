@@ -53,7 +53,7 @@ fn looked(ed: &mut Editor, dir: &Path, status: &str) {
 }
 
 fn draw(ed: &mut Editor) -> Buffer {
-    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 20)).unwrap();
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 21)).unwrap();
     term.draw(|f| bvm::ui::draw(f, ed)).unwrap();
     term.backend().buffer().clone()
 }
@@ -480,4 +480,34 @@ fn a_commit_doesnt_cover_what_is_being_done() {
     let part = Part::new(c, Ok((None, Some(b"hello\n".to_vec()))));
     ed.git_answered(Answer::Commit("abc1234".into(), vec![part]));
     assert!(!main_area(&mut ed, 19).join("\n").contains("hello"));
+}
+
+#[test]
+fn the_same_keys_go_between_changes_in_a_commit() {
+    let (mut ed, _dir) = commit("jump");
+    // The two in the first file are a quarter of the page down. At the new file's the
+    // end is in view, so it is further down.
+    let places = ["10 │ ten", "25 │", "26 │ 26"];
+    let at = |ed: &mut Editor| under_titles(ed, 5)[4].clone();
+    // From the list, and in the main area.
+    for keys in ["", "lg"] {
+        ed.type_keys(keys);
+        let focus = ed.focus;
+        for want in places.iter().chain(&places[..1]) {
+            ed.type_keys(">");
+            assert_eq!(at(&mut ed), *want);
+        }
+        for want in [places[2], places[1]] {
+            ed.type_keys("<");
+            assert_eq!(at(&mut ed), want);
+        }
+        assert_eq!(ed.focus, focus);
+        ed.run_action(Action::Named("diff.put_back"));
+        assert_eq!(message(&ed), "only a change in the file itself can be put back");
+    }
+    // A file without lines to show has none.
+    ed.type_keys("<Esc>");
+    draw(&mut ed);
+    ed.type_keys("jjj>");
+    assert_eq!(message(&ed), "no changed lines here");
 }

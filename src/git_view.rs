@@ -349,6 +349,7 @@ impl Editor {
                 v.stale = true;
                 return;
             }
+            '>' | '<' => return self.step_change(c),
             's' => return self.stage_row(),
             'd' => return self.ask_discard(),
             'c' => return self.type_commit(),

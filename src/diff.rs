@@ -863,6 +863,14 @@ impl Editor {
                 None => self.compare_with_commit(),
             };
         }
+        if self.diff_here() == Some(true) {
+            let d = self.diff.as_mut().filter(|d| d.changes() > 0);
+            return match (d, name) {
+                (_, "diff.put_back") => self.info("only a change in the file itself can be put back"),
+                (Some(d), _) => d.jump(name == "diff.next"),
+                (None, _) => self.info("no changed lines here"),
+            };
+        }
         if self.live_diff().is_none() {
             return self.info("no comparison here (:Diff opens one)");
         }
@@ -879,6 +887,47 @@ impl Editor {
         match to {
             Some(h) => self.go_to_hunk(*h),
             None => self.info("no changes since the last commit"),
+        }
+    }
+
+    /// Whether `>` and `<` go between changes: this window has a comparison.
+    pub(crate) fn steps_changes(&self) -> bool {
+        self.live_diff().is_some() || self.diff_here() == Some(true)
+    }
+
+    /// `>` or `<` there.
+    pub(crate) fn step_change(&mut self, c: char) {
+        self.diff_action(if c == '>' { "diff.next" } else { "diff.prev" });
+    }
+
+    /// A click on the line of changes, `width` columns long: to the change there, or
+    /// else to that place.
+    pub(crate) fn click_changes(&mut self, x: u16, width: u16) {
+        let live = self.live_diff().is_some();
+        if live {
+            self.refresh_diff();
+        }
+        let last = self.last_line();
+        let Some(d) = self.diff.as_mut() else { return };
+        let away = |n: &usize| d.column_of(*n, width).abs_diff(x);
+        let near = (0..d.changes()).min_by_key(away).filter(|n| away(n) <= 1);
+        let row = x as usize * d.count() / width.max(1) as usize;
+        match near {
+            Some(n) if live => {
+                let hunk = d.rows.hunks[n];
+                self.go_to_hunk(hunk);
+            }
+            Some(n) => d.visit(n),
+            None if live => {
+                let (line, down) = (d.rows.line_from(row).min(last), d.lead());
+                self.push_jump();
+                self.goto_line(line);
+                self.place_in_diff(line, down);
+            }
+            None => {
+                d.at = None;
+                d.first = row.saturating_sub(d.lead());
+            }
         }
     }
 
@@ -940,18 +989,9 @@ impl Editor {
             'G' | keys::END => d.scroll(isize::MAX),
             'l' | keys::RIGHT => d.old.view.left += 4,
             'h' | keys::LEFT => d.old.view.left = d.old.view.left.saturating_sub(4),
-            'n' => {
-                let below = d.first + d.lead();
-                let next = match at {
-                    Some(i) => i + 1,
-                    None => d.changes_before(below + 1),
-                };
-                d.visit(if next < d.changes() { next } else { 0 });
-            }
-            'N' => {
-                let below = d.first + d.lead();
-                let at = at.unwrap_or_else(|| d.changes_before(below));
-                d.visit(at.checked_sub(1).unwrap_or(d.changes().saturating_sub(1)));
+            'n' | 'N' | '>' | '<' => {
+                d.at = at;
+                d.jump(matches!(c, 'n' | '>'));
             }
             ':' => {
                 d.at = at;
@@ -992,8 +1032,7 @@ impl Editor {
 impl Diff {
     pub(crate) fn scroll(&mut self, by: isize) {
         // Until the last row is at the bottom.
-        let count = self.all.as_ref().map_or(self.rows.rows.len(), |a| a.rows.len());
-        let most = count.saturating_sub(self.height.max(1));
+        let most = self.count().saturating_sub(self.height.max(1));
         self.first = self.first.saturating_add_signed(by).min(most);
     }
 
@@ -1002,7 +1041,7 @@ impl Diff {
         self.height / 4
     }
 
-    fn changes(&self) -> usize {
+    pub(crate) fn changes(&self) -> usize {
         self.all.as_ref().map_or(self.rows.hunks.len(), |a| a.starts.len())
     }
 
@@ -1018,6 +1057,61 @@ impl Diff {
     fn changes_before(&self, row: usize) -> usize {
         let above = |n: &usize| self.start_of(*n).is_some_and(|r| r < row);
         (0..self.changes()).take_while(above).count()
+    }
+
+    fn count(&self) -> usize {
+        self.all.as_ref().map_or(self.rows.rows.len(), |a| a.rows.len())
+    }
+
+    /// The change that is current: at or above the cursor's line, or while neither side
+    /// can be edited the one jumped to or in view.
+    pub(crate) fn change_here(&self, line: usize) -> Option<usize> {
+        if self.new.is_none() {
+            let last = self.rows.of_new.len().saturating_sub(1);
+            return self
+                .rows
+                .hunks
+                .partition_point(|h| h.2.min(last) <= line)
+                .checked_sub(1);
+        }
+        let above = || self.changes_before(self.first + self.lead() + 1).checked_sub(1);
+        self.at.or_else(above)
+    }
+
+    /// How the first line of a change differs.
+    pub(crate) fn kind_of(&self, n: usize) -> Kind {
+        let Some(row) = self.start_of(n) else { return Kind::Same };
+        let side = match self.all.as_ref().map(|a| (a, a.rows.get(row))) {
+            Some((a, Some(AllRow::Line(part, r)))) => a.parts[*part].side(false, *r, 1),
+            Some(_) => return Kind::Same,
+            None => self.rows.side(false, row, 1),
+        };
+        match side[0].1 {
+            Kind::Filler => Kind::Removed,
+            kind => kind,
+        }
+    }
+
+    /// Where a change is on a line of `width` columns that stands for all rows.
+    pub(crate) fn column_of(&self, n: usize, width: u16) -> u16 {
+        let row = self.start_of(n).unwrap_or(0);
+        let column = row * width as usize / self.count().max(1);
+        (column as u16).min(width.saturating_sub(1))
+    }
+
+    /// Goes to the change after or before the one jumped to last, or else the one in
+    /// view, and round at the ends.
+    fn jump(&mut self, next: bool) {
+        let here = self.first + self.lead();
+        let last = self.changes().saturating_sub(1);
+        let to = if next {
+            let to = self.at.map_or_else(|| self.changes_before(here + 1), |i| i + 1);
+            if to > last { 0 } else { to }
+        } else {
+            let at = self.at.unwrap_or_else(|| self.changes_before(here));
+            at.checked_sub(1).unwrap_or(last)
+        };
+        self.visit(to);
     }
 
     /// Goes to a change by its number, while neither side can be edited.

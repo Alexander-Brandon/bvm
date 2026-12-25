@@ -135,11 +135,9 @@ grt = "lsp.type_definition"
 "[d" = "diagnostic.prev"
 "]d" = "diagnostic.next"
 
-# The file beside its last commit: open or close that, go between the changes, and put
-# the one at the cursor back as it was.
+# The file beside its last commit: open or close that, and put the change at the cursor
+# back as it was. > and < go to the next and previous change there.
 "<leader>D" = { do = "diff.toggle", name = "Compare with last commit" }
-"]c" = "diff.next"
-"[c" = "diff.prev"
 "<leader>cu" = { do = "diff.put_back", name = "Put change back" }
 
 # The control panel's pages, and the dock.

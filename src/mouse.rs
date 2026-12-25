@@ -110,6 +110,9 @@ pub(crate) enum Spot {
     Diff(u32),
     DiffBar(u32),
     DiffClose(u32),
+    /// The row under it: to the change before or after, and the line with all of them.
+    DiffStep(u32, bool),
+    DiffMap(u32),
     /// The line between the agent and the code.
     AgentRule,
     /// The picker's box, and the rows of its list.
@@ -359,6 +362,21 @@ impl Editor {
             }
             Spot::Diff(window) | Spot::DiffBar(window) => {
                 self.click_window(window);
+            }
+            Spot::DiffStep(window, _) | Spot::DiffMap(window) => {
+                let focus = self.focus;
+                let here = window == self.windows.focused();
+                if !self.click_window(window) || self.explore.is_some() {
+                    return;
+                }
+                if here && focus == Focus::Git {
+                    // The list keeps the keys, as for its own.
+                    self.focus = focus;
+                }
+                match spot {
+                    Spot::DiffStep(_, next) => self.diff_action(if next { "diff.next" } else { "diff.prev" }),
+                    _ => self.click_changes(at.x - rect.x, rect.width),
+                }
             }
             Spot::DiffClose(window) => {
                 if self.click_window(window) {
@@ -831,7 +849,9 @@ impl Editor {
             return;
         }
         match spot {
-            Spot::Diff(w) | Spot::DiffBar(w) | Spot::Name(w) if self.shows_versions(w) => {
+            Spot::Diff(w) | Spot::DiffBar(w) | Spot::DiffStep(w, _) | Spot::DiffMap(w) | Spot::Name(w)
+                if self.shows_versions(w) =>
+            {
                 if let Some(d) = self.diff.as_mut() {
                     let by = WHEEL_LINES as isize;
                     d.wheel(if down { by } else { -by });

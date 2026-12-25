@@ -56,7 +56,7 @@ fn live(path: &Path, old: Option<&str>) -> Versions {
 }
 
 fn draw(ed: &mut Editor) -> Buffer {
-    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(W, 12)).unwrap();
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(W, 13)).unwrap();
     term.draw(|f| bvm::ui::draw(f, ed)).unwrap();
     term.backend().buffer().clone()
 }
@@ -135,7 +135,7 @@ fn clicks_and_the_cursor_land_on_the_right_line() {
     click(&mut ed, 41, 4);
     click(&mut ed, 0, 1);
     assert_eq!(ed.line(), 1);
-    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(W, 12)).unwrap();
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(W, 13)).unwrap();
     term.draw(|f| bvm::ui::draw(f, &mut ed)).unwrap();
     term.backend_mut().assert_cursor_position((41, 4));
     // The mark in the title row closes it.
@@ -247,7 +247,7 @@ fn commit_file(ed: &mut Editor, f: &File) {
 fn has(ed: &mut Editor, what: &str) -> bool {
     let buf = draw(ed);
     let row = |y: u16| (0..W).map(|x| buf[(x, y)].symbol()).collect::<String>();
-    (0..12).any(|y| row(y).contains(what))
+    (0..13).any(|y| row(y).contains(what))
 }
 
 #[test]
@@ -531,4 +531,77 @@ fn random_keys_never_panic() {
             draw(&mut ed);
         }
     }
+}
+
+/// The bar under both sides.
+fn bar(ed: &mut Editor) -> String {
+    let buf = draw(ed);
+    (0..W).map(|x| buf[(x, 10)].symbol()).collect()
+}
+
+#[test]
+fn next_and_previous_by_key_and_by_mouse() {
+    let old: String = (1..=100).map(|i| format!("{i}\n")).collect();
+    let now = old.replace("\n20\n", "\ntwenty\n").replace("\n80\n", "\n");
+    let (mut ed, _f) = start("bar", Some(&old), &now);
+    let lines = [19, 79];
+    ed.type_keys("gg");
+    assert!(bar(&mut ed).starts_with(" < prev  2 changes  next > "));
+    for (key, line) in [(">", 19), (">", 79), (">", 19), ("<", 79), ("<", 19)] {
+        ed.type_keys(key);
+        draw(&mut ed);
+        assert_eq!(ed.line(), line, "{key}");
+    }
+    assert!(bar(&mut ed).starts_with(" < prev  1 of 2  next > "));
+    click(&mut ed, 18, 10);
+    assert_eq!(ed.line(), 79);
+    click(&mut ed, 3, 10);
+    assert_eq!(ed.line(), 19);
+    // Each has its mark, and this one another.
+    let row: Vec<char> = bar(&mut ed).chars().collect();
+    let marks: Vec<usize> = (0..row.len()).filter(|i| "◆■".contains(row[*i])).collect();
+    assert_eq!((marks.len(), row[marks[0]], row[marks[1]]), (2, '◆', '■'));
+    for i in [1, 0] {
+        click(&mut ed, marks[i] as u16, 10);
+        assert_eq!(ed.line(), lines[i]);
+    }
+    // Between them: that part of the file.
+    click(&mut ed, (marks[0] + marks[1]) as u16 / 2, 10);
+    assert!((45..=54).contains(&ed.line()), "{}", ed.line());
+    // Nothing was indented, but that still works on a selection, and when it is closed.
+    assert_eq!(ed.doc.full_text(), now);
+    ed.type_keys("ggV>");
+    assert!(ed.doc.full_text().starts_with(' ') || ed.doc.full_text().starts_with('\t'));
+    ed.type_keys("u");
+    ed.run_ex("Diff");
+    ed.type_keys("gg>>");
+    assert_ne!(ed.doc.full_text(), now);
+}
+
+#[test]
+fn the_bar_in_a_commit() {
+    let (mut ed, f) = start("commit-bar", Some("x\n"), "x\n");
+    ed.run_ex("Diff");
+    commit_file(&mut ed, &f);
+    assert!(bar(&mut ed).contains("1 of 2") && has(&mut ed, "five"));
+    for (key, want) in [(">", "final"), (">", "five"), ("<", "final")] {
+        ed.type_keys(key);
+        assert!(has(&mut ed, want), "{key}");
+    }
+    let row: Vec<char> = bar(&mut ed).chars().collect();
+    let mark = row.iter().position(|c| *c == '■').unwrap();
+    click(&mut ed, mark as u16, 10);
+    assert!(has(&mut ed, "five") && bar(&mut ed).contains("1 of 2"));
+    click(&mut ed, 18, 10);
+    assert!(has(&mut ed, "final"));
+    // The end of the line is the end of the file.
+    ed.type_keys("g");
+    let end = bar(&mut ed)
+        .chars()
+        .collect::<Vec<_>>()
+        .iter()
+        .rposition(|c| *c == '─')
+        .unwrap();
+    click(&mut ed, end as u16, 10);
+    assert!(has(&mut ed, "40"));
 }
