@@ -98,11 +98,18 @@ pub(crate) enum Spot {
     Theme,
     /// The control panel's sessions page.
     Sessions,
+    /// The control panel's Git page.
+    Git,
     /// A plugin's page in the control panel.
     Page,
     /// What a program in a pane shows, and the title row over it.
     Pane(Pane),
     PaneBar(Pane),
+    /// The part of a window with an older version, and the side-by-side view's title
+    /// row and the mark there that closes it.
+    Diff(u32),
+    DiffBar(u32),
+    DiffClose(u32),
     /// The line between the agent and the code.
     AgentRule,
     /// The picker's box, and the rows of its list.
@@ -341,12 +348,21 @@ impl Editor {
         match spot {
             Spot::Text { window, gutter } => {
                 if self.click_window(window) && self.explore.is_none() {
-                    let line = self.view.top + (at.y - rect.y) as usize;
-                    let beside = at.x < rect.x + gutter && held.is_empty() && line <= self.last_line();
-                    if beside && self.plugin_gutter_click(line) {
-                        return;
+                    let line = self.line_at_row((at.y - rect.y) as usize);
+                    if let Some(line) = line.filter(|_| at.x < rect.x + gutter && held.is_empty()) {
+                        if self.plugin_gutter_click(line) {
+                            return;
+                        }
                     }
                     self.click_text(window, rect, gutter, at, clicks, held);
+                }
+            }
+            Spot::Diff(window) | Spot::DiffBar(window) => {
+                self.click_window(window);
+            }
+            Spot::DiffClose(window) => {
+                if self.click_window(window) {
+                    self.close_diff();
                 }
             }
             Spot::Name(window) => {
@@ -387,6 +403,17 @@ impl Editor {
                 self.leave_mode();
                 self.explore = None;
                 self.click_sessions(at.y - rect.y, clicks);
+                if self.focus == Focus::Editor {
+                    self.mouse.opened();
+                }
+            }
+            Spot::Git => {
+                if self.press_panel(rect, at) {
+                    return;
+                }
+                self.leave_mode();
+                self.explore = None;
+                self.click_git(at.y - rect.y, clicks);
                 if self.focus == Focus::Editor {
                     self.mouse.opened();
                 }
@@ -452,7 +479,7 @@ impl Editor {
     /// Outside of it, the place there would be if the text went on.
     fn text_at(&self, area: Rect, gutter: u16, at: Position) -> usize {
         let row = i32::from(at.y) - i32::from(area.y);
-        let line = self.view.top.saturating_add_signed(row as isize).min(self.last_line());
+        let line = self.line_near_row(row as isize);
         // One column at a time past the sides: the next window may be there.
         let x = i32::from(at.x.min(area.right())) - i32::from(area.x + gutter);
         let x = if at.x < area.x { -1 } else { x.max(0) };
@@ -616,6 +643,7 @@ impl Editor {
                             | Spot::Plugins
                             | Spot::Theme
                             | Spot::Sessions
+                            | Spot::Git
                             | Spot::Page
                     )
                 }) else {
@@ -704,6 +732,7 @@ impl Editor {
         self.focus = Focus::Editor;
         let current = self.tabs().get(i).is_some_and(|t| t.current);
         if current {
+            self.leave_versions();
             self.explore = None;
         } else {
             self.goto_tab(i + 1);
@@ -802,15 +831,27 @@ impl Editor {
             return;
         }
         match spot {
-            Spot::Text { window, .. } | Spot::Name(window) if window != self.windows.focused() => {
+            Spot::Diff(w) | Spot::DiffBar(w) | Spot::Name(w) if self.shows_versions(w) => {
+                if let Some(d) = self.diff.as_mut() {
+                    let by = WHEEL_LINES as isize;
+                    d.wheel(if down { by } else { -by });
+                }
+            }
+            Spot::Text { window, .. } | Spot::Name(window) | Spot::Diff(window) | Spot::DiffBar(window)
+                if window != self.windows.focused() =>
+            {
                 self.with_window(window, |ed| ed.scroll_lines(down, WHEEL_LINES));
             }
-            Spot::Text { .. } | Spot::Name(_) if self.explore.is_none() => {
+            Spot::Text { .. } | Spot::Name(_) | Spot::Diff(_) | Spot::DiffBar(_) if self.explore.is_none() => {
                 // These stay beside the cursor, which may be scrolled away.
                 self.ide.completion = None;
                 self.ide.popup = None;
                 if self.gui() {
                     // The cursor and the selection stay where they are.
+                    let by = WHEEL_LINES as isize;
+                    if self.wheel_diff(if down { by } else { -by }) {
+                        return self.stay_put();
+                    }
                     self.view.top = if down {
                         (self.view.top + WHEEL_LINES).min(self.last_line())
                     } else {
@@ -835,6 +876,11 @@ impl Editor {
             Spot::Plugins => self.scroll_plugins(down),
             Spot::Pane(pane) => self.pane_wheel(pane, down),
             Spot::Theme => self.scroll_theme(down),
+            Spot::Git => {
+                let rows = (rect.height as usize).saturating_sub(1);
+                let v = &mut self.git_view;
+                scroll_list(&mut v.top, &mut v.selected, v.rows.len(), rows, down);
+            }
             Spot::Page => {
                 let len = self.page_rows().len();
                 let rows = (rect.height as usize).saturating_sub(1);

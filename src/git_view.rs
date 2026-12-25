@@ -1,0 +1,379 @@
+//! The control panel's Git page: the branch, the changed files and the last commits.
+//! What it knows also marks changed files in the file tree (see [`crate::ui`]).
+//!
+//! git runs on a thread, and only while the page or a listing of files is on screen.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use crate::diff::{New, Versions};
+use crate::editor::Editor;
+use crate::explorer::Focus;
+use crate::git::{Change, Problem, Status};
+use crate::keys::{self, ctrl};
+
+/// How often to look again, for changes made outside bvm.
+const EVERY: Duration = Duration::from_secs(5);
+
+/// What a look at a folder came back with.
+pub struct Looked {
+    pub folder: PathBuf,
+    pub result: Result<Status, Problem>,
+}
+
+/// What git answered.
+pub enum Answer {
+    Looked(Looked),
+    /// The files of a commit, by its id.
+    Files(String, Result<Vec<Change>, Problem>),
+    Versions(Result<Versions, Problem>),
+}
+
+type Notify = Arc<dyn Fn(Answer) + Send + Sync>;
+
+/// A row of the page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Row {
+    Title(&'static str),
+    Note(String),
+    File(Change),
+    Commit {
+        id: String,
+        title: String,
+    },
+    /// A file of the commit above it.
+    CommitFile(Change),
+}
+
+#[derive(Default)]
+pub struct GitView {
+    /// The panel shows this page.
+    pub open: bool,
+    /// What the last look found; `None` before the first.
+    pub(crate) found: Option<Result<Status, Problem>>,
+    pub(crate) rows: Vec<Row>,
+    pub(crate) selected: usize,
+    pub(crate) top: usize,
+    /// Rows the list had when last drawn.
+    pub(crate) height: usize,
+    /// The folder looked at last, when, and how long it took.
+    folder: PathBuf,
+    asked: Option<Instant>,
+    took: Duration,
+    busy: bool,
+    /// Something changed, so look now.
+    pub(crate) stale: bool,
+    /// Repositories whose filters may run, until bvm closes.
+    allowed: Vec<PathBuf>,
+    /// The commit whose files are listed.
+    unfolded: Option<(String, Vec<Change>)>,
+    /// The document, its version and the cursor when a comparison was asked for.
+    pub(crate) asked_at: Option<(u64, u64, usize)>,
+    notify: Option<Notify>,
+}
+
+impl GitView {
+    /// Where answers go. Without it (in tests) git is never run.
+    pub fn set_notify(&mut self, notify: Notify) {
+        self.notify = Some(notify);
+    }
+
+    pub fn status(&self) -> Option<&Status> {
+        self.found.as_ref()?.as_ref().ok()
+    }
+
+    fn lay_out(&mut self) {
+        let before = self.rows.get(self.selected).cloned();
+        self.rows.clear();
+        let note = |text: &str| Row::Note(text.to_string());
+        match &self.found {
+            None => self.rows.push(note("Looking…")),
+            Some(Err(Problem::NotInstalled)) => {
+                self.rows = vec![note("Git isn't installed"), note("R looks again")];
+            }
+            Some(Err(Problem::NotARepository)) => self.rows.push(note("Not a git repository")),
+            Some(Err(Problem::Failed(why))) => self.rows.push(note(why)),
+            Some(Err(Problem::Filters(_))) => {
+                self.rows = vec![
+                    note("This repository's settings"),
+                    note("run programs of its own."),
+                    note("Enter allows it for now"),
+                ];
+            }
+            Some(Ok(s)) => {
+                for (title, staged) in [("Staged", true), ("Changes", false)] {
+                    let mut files = s.changes.iter().filter(|c| c.staged == staged).peekable();
+                    if files.peek().is_some() {
+                        self.rows.push(Row::Title(title));
+                        self.rows.extend(files.cloned().map(Row::File));
+                    }
+                }
+                if s.changes.is_empty() {
+                    self.rows.push(note("No changes"));
+                }
+                if !s.commits.is_empty() {
+                    self.rows.push(Row::Title("Last commits"));
+                }
+                for c in &s.commits {
+                    self.rows.push(Row::Commit {
+                        id: c.id.clone(),
+                        title: c.title.clone(),
+                    });
+                    if let Some((_, files)) = self.unfolded.as_ref().filter(|(id, _)| *id == c.id) {
+                        self.rows.extend(files.iter().cloned().map(Row::CommitFile));
+                    }
+                }
+            }
+        }
+        // On the same file or commit, wherever it is now.
+        self.selected = before
+            .and_then(|b| self.rows.iter().position(|r| *r == b))
+            .unwrap_or(self.selected)
+            .min(self.rows.len() - 1);
+    }
+}
+
+impl Editor {
+    pub fn git_shown(&self) -> bool {
+        self.git_view.open && !self.opts.filetree
+    }
+
+    /// Shows the page in the panel, in place of what is there, or hides it.
+    pub(crate) fn show_git(&mut self, show: bool) {
+        if show {
+            self.hide_tree();
+            self.show_search(false);
+            self.show_plugins(false);
+            self.show_theme(false);
+            self.show_sessions(false);
+            self.hide_page();
+            self.git_view.stale = true;
+            self.git_view.lay_out();
+            self.focus = Focus::Git;
+        } else if self.focus == Focus::Git {
+            self.focus = Focus::Editor;
+        }
+        self.git_view.open = show;
+    }
+
+    /// `git.toggle` and `:Git`.
+    pub(crate) fn toggle_git(&mut self) {
+        let show = !(self.git_shown() && self.focus == Focus::Git);
+        if show {
+            self.leave_mode();
+            self.explore = None;
+        }
+        self.show_git(show);
+    }
+
+    /// The folder to look at: the one listed, or for the page the current file's.
+    fn git_folder(&self) -> Option<PathBuf> {
+        if let Some(ex) = &self.explore {
+            return Some(ex.dir.clone());
+        }
+        if self.tree_shown() {
+            return self.tree.as_ref().map(|t| t.dir.clone());
+        }
+        if !self.git_shown() {
+            // A comparison needs to know of new commits.
+            return self.diff_path()?.parent().map(Path::to_path_buf);
+        }
+        let file = self.doc.path.as_deref().and_then(|p| p.canonicalize().ok());
+        let folder = file.and_then(|p| p.parent().map(Path::to_path_buf));
+        folder.or_else(|| std::env::current_dir().ok())
+    }
+
+    /// Looks again when it is time to. The main loop calls this after each batch.
+    pub fn git_tick(&mut self) {
+        let Some(folder) = self.git_folder() else { return };
+        let v = &mut self.git_view;
+        let Some(notify) = v.notify.clone().filter(|_| !v.busy) else {
+            return;
+        };
+        // A large repository is asked less often. Without git, only when told to.
+        let missing = matches!(v.found, Some(Err(Problem::NotInstalled)));
+        let wait = EVERY.max(v.took * 10);
+        let due = !missing && (folder != v.folder || v.asked.is_none_or(|t| t.elapsed() >= wait));
+        if !v.stale && !due {
+            return;
+        }
+        v.stale = false;
+        v.busy = true;
+        v.asked = Some(Instant::now());
+        v.folder = folder.clone();
+        let allowed = v.allowed.clone();
+        std::thread::spawn(move || {
+            let result = crate::git::look(&folder, &allowed);
+            notify(Answer::Looked(Looked { folder, result }));
+        });
+    }
+
+    /// Runs `f`, which asks git something, on a thread.
+    fn ask_git(&mut self, f: impl FnOnce() -> Answer + Send + 'static) {
+        if let Some(notify) = self.git_view.notify.clone() {
+            std::thread::spawn(move || notify(f()));
+        }
+    }
+
+    pub fn git_answered(&mut self, answer: Answer) {
+        match answer {
+            Answer::Looked(l) => self.git_looked(l),
+            Answer::Files(id, Ok(files)) => {
+                self.git_view.unfolded = Some((id, files));
+                self.git_view.lay_out();
+            }
+            Answer::Versions(Ok(v)) => self.show_diff(v),
+            Answer::Files(_, Err(p)) | Answer::Versions(Err(p)) => {
+                self.diff_failed();
+                self.error(match p {
+                    Problem::NotInstalled => "git isn't installed".to_string(),
+                    Problem::NotARepository => "not a git repository".to_string(),
+                    Problem::Failed(why) => why,
+                    Problem::Filters(_) => return,
+                })
+            }
+        }
+    }
+
+    /// Compares the current file with the last commit.
+    pub(crate) fn compare_with_commit(&mut self) {
+        let Some(path) = self.doc.path.clone() else {
+            return self.info("this file has no name yet");
+        };
+        self.git_view.asked_at = Some((self.doc.id, self.doc.version, self.cursor));
+        self.ask_committed(path.canonicalize().unwrap_or(path));
+    }
+
+    /// Asks for the last commit's version of a file that is open.
+    pub(crate) fn ask_committed(&mut self, path: PathBuf) {
+        self.ask_git(move || {
+            let old = crate::git::committed(&path);
+            Answer::Versions(old.map(|old| Versions {
+                path,
+                titles: ["last commit".into(), "now".into()],
+                commit: old.commit,
+                old: old.text,
+                new: New::Open,
+            }))
+        });
+    }
+
+    /// Takes in what a look found.
+    fn git_looked(&mut self, looked: Looked) {
+        let v = &mut self.git_view;
+        v.busy = false;
+        v.took = v.asked.map_or(Duration::ZERO, |t| t.elapsed());
+        v.folder = looked.folder;
+        v.found = Some(looked.result);
+        v.lay_out();
+        let newer = v.status().map(|s| (s.root.clone(), s.commit.clone()));
+        if let Some((root, commit)) = newer {
+            if let Some(path) = self.diff_is_behind(&root, commit) {
+                self.ask_committed(path);
+            }
+        }
+    }
+
+    pub(crate) fn git_key(&mut self, c: char) {
+        let v = &mut self.git_view;
+        let last = v.rows.len().saturating_sub(1);
+        let half = (v.height / 2).max(1);
+        v.selected = match c {
+            'j' | keys::DOWN => v.selected + 1,
+            'k' | keys::UP => v.selected.saturating_sub(1),
+            'g' | keys::HOME => 0,
+            'G' | keys::END => last,
+            c if c == ctrl('d') || c == keys::PAGE_DOWN => v.selected + half,
+            c if c == ctrl('u') || c == keys::PAGE_UP => v.selected.saturating_sub(half),
+            'R' => {
+                v.stale = true;
+                return;
+            }
+            '\n' | keys::ENTER => return self.open_git_row(),
+            ':' => return self.command_key(c),
+            'q' | keys::ESC => return self.show_git(false),
+            _ => return,
+        }
+        .min(last);
+    }
+
+    fn open_git_row(&mut self) {
+        let v = &mut self.git_view;
+        if let Some(Err(Problem::Filters(root))) = &v.found {
+            v.allowed.push(root.clone());
+            v.stale = true;
+            return;
+        }
+        let (Some(Ok(s)), Some(row)) = (&v.found, v.rows.get(v.selected)) else {
+            return;
+        };
+        let root = s.root.clone();
+        let c = match row {
+            Row::File(c) => c.clone(),
+            Row::Commit { id, .. } => {
+                let id = id.clone();
+                if v.unfolded.as_ref().is_some_and(|(open, _)| *open == id) {
+                    v.unfolded = None;
+                    return v.lay_out();
+                }
+                return self.ask_git(move || {
+                    let files = crate::git::commit_files(&root, &id);
+                    Answer::Files(id, files)
+                });
+            }
+            Row::CommitFile(c) => {
+                let (Some((id, _)), c) = (v.unfolded.clone(), c.clone()) else {
+                    return;
+                };
+                return self.ask_git(move || {
+                    let versions = crate::git::commit_versions(&root, &id, &c);
+                    Answer::Versions(versions.map(|(old, new)| Versions {
+                        path: root.join(&c.path),
+                        titles: [format!("before {id}"), format!("{} at {id}", c.path)],
+                        commit: None,
+                        old,
+                        new: New::Text(new),
+                    }))
+                });
+            }
+            Row::Title(_) | Row::Note(_) => return,
+        };
+        let path = root.join(&c.path);
+        if path.is_dir() {
+            // Another repository inside this one is listed as a folder.
+            self.explore(&path.to_string_lossy());
+        } else if path.exists() {
+            self.open_from_listing(&path);
+            let here = self.doc.path.as_deref();
+            if here.is_some_and(|p| crate::buffers::same_file(p, &path)) {
+                self.compare_with_commit();
+            }
+        } else {
+            // Gone from disk, whatever was staged before that.
+            self.ask_git(move || {
+                let old = crate::git::committed(&path);
+                Answer::Versions(old.map(|old| Versions {
+                    path,
+                    titles: ["last commit".into(), format!("{} is deleted", c.path)],
+                    commit: old.commit,
+                    old: old.text,
+                    new: New::Text(None),
+                }))
+            });
+        }
+    }
+
+    /// A click `row` rows below the page's top selects; a double click opens.
+    pub(crate) fn click_git(&mut self, row: u16, clicks: u8) {
+        self.focus = Focus::Git;
+        let Some(row) = row.checked_sub(1) else { return };
+        let at = self.git_view.top + row as usize;
+        if at < self.git_view.rows.len() {
+            self.git_view.selected = at;
+            if clicks == 2 {
+                self.open_git_row();
+            }
+        }
+    }
+}

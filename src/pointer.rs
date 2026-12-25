@@ -60,10 +60,9 @@ impl Editor {
             return Vec::new();
         }
         let find = |ed: &mut Editor| {
-            let line = ed.view.top + (at.y - rect.y) as usize;
-            if line > ed.last_line() {
+            let Some(line) = ed.line_at_row((at.y - rect.y) as usize) else {
                 return Vec::new();
-            }
+            };
             let (start, end) = (ed.doc.line_start(line), ed.line_end(line));
             let x = at.x - rect.x;
             let on_sign = x < gutter.min(2) && ed.opts.signcolumn != "no";
@@ -105,10 +104,7 @@ impl Editor {
             return None;
         }
         let find = |ed: &mut Editor| {
-            let line = ed.view.top + (at.y - rect.y) as usize;
-            if line > ed.last_line() {
-                return None;
-            }
+            let line = ed.line_at_row((at.y - rect.y) as usize)?;
             let start = ed.doc.line_start(line);
             let len = ed.line_end(line) - start;
             let col = ed.view.left + (at.x - rect.x - gutter) as usize;

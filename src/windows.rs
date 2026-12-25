@@ -290,6 +290,8 @@ pub struct Windows {
     /// Where the windows were last drawn, and the cursor.
     area: Rect,
     cursor: Position,
+    /// The window that is current only for [`Editor::with_window`].
+    visiting: Option<u32>,
 }
 
 impl Default for Windows {
@@ -303,6 +305,7 @@ impl Default for Windows {
             attached: HashMap::new(),
             area: Rect::default(),
             cursor: Position::default(),
+            visiting: None,
         }
     }
 }
@@ -314,6 +317,19 @@ impl Windows {
 
     pub fn focused(&self) -> u32 {
         self.focused
+    }
+
+    /// The window whose document is the current one, if only for a moment.
+    pub(crate) fn current(&self) -> u32 {
+        self.visiting.unwrap_or(self.focused)
+    }
+
+    /// The columns of the window with the cursor, when last drawn.
+    pub(crate) fn focused_width(&self) -> u16 {
+        let all = self.placed(self.area);
+        all.iter()
+            .find(|(id, _)| *id == self.focused)
+            .map_or(0, |(_, r)| r.width)
     }
 
     /// The other windows, and the document each shows.
@@ -903,7 +919,9 @@ impl Editor {
         let found = self.inc_match.take();
         let spans = parked.map(|_| std::mem::take(&mut self.sub_spans));
 
+        let visiting = self.windows.visiting.replace(id);
         let out = f(self);
+        self.windows.visiting = visiting;
 
         if let Some(s) = spans {
             self.sub_spans = s;

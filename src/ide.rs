@@ -1610,6 +1610,7 @@ impl Editor {
         let Some(path) = lsp::uri_to_path(&loc.uri) else {
             return self.error(format!("can't open {}", loc.uri));
         };
+        self.leave_versions();
         self.push_jump();
         let here = self.doc.path.as_deref().map(lsp::path_to_uri);
         if here.as_deref() != Some(loc.uri.as_str()) && !self.switch_file(&path.display().to_string(), false) {

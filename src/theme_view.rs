@@ -416,6 +416,7 @@ impl Editor {
             self.show_search(false);
             self.show_plugins(false);
             self.show_sessions(false);
+            self.show_git(false);
             self.hide_page();
             self.theme_view.follow = true;
             self.focus = Focus::Theme;

@@ -141,6 +141,7 @@ impl Editor {
     /// A parked copy of `path` comes back as it was left.
     pub(crate) fn switch_file(&mut self, path: &str, force: bool) -> bool {
         if self.doc.path.as_deref().is_some_and(|p| same_file(p, Path::new(path))) {
+            self.leave_versions();
             return true;
         }
         let modified = self.doc.is_modified();
@@ -462,7 +463,7 @@ impl Editor {
     /// `buffer.1` to `buffer.9`: the file on the `n`th tab.
     pub(crate) fn goto_tab(&mut self, n: usize) {
         match self.buffers().get(n - 1) {
-            Some(b) if b.current => {}
+            Some(b) if b.current => self.leave_versions(),
             Some(b) => {
                 self.switch_file(&b.path.to_string_lossy(), false);
             }

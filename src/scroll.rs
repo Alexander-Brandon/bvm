@@ -22,6 +22,14 @@ impl Editor {
         }
         let h = self.view.height.max(1);
         let off = self.scroll_margin();
+        let down = match to {
+            ScrollTo::Top => off,
+            ScrollTo::Middle => (h - 1) / 2,
+            ScrollTo::Bottom => h.saturating_sub(off + 1),
+        };
+        if self.place_in_diff(line, down) {
+            return;
+        }
         self.view.top = match to {
             ScrollTo::Top => line.saturating_sub(off),
             ScrollTo::Middle => line.saturating_sub((h - 1) / 2),
@@ -32,6 +40,10 @@ impl Editor {
     /// `Ctrl-e` (down) and `Ctrl-y`: the view moves `count` lines; the cursor
     /// moves only as far as it must to stay in view.
     pub(crate) fn scroll_lines(&mut self, down: bool, count: usize) {
+        let by = isize::try_from(count).unwrap_or(isize::MAX);
+        if self.scroll_diff_lines(if down { by } else { -by }) {
+            return;
+        }
         let last = self.last_line();
         let h = self.view.height.max(1);
         let off = self.scroll_margin();

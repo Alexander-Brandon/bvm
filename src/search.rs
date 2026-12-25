@@ -358,6 +358,7 @@ impl Editor {
             self.show_theme(false);
             self.hide_page();
             self.show_sessions(false);
+            self.show_git(false);
             self.focus = Focus::Search;
         } else if self.focus == Focus::Search {
             self.focus = Focus::Editor;

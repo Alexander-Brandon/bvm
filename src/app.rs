@@ -35,6 +35,8 @@ enum Msg {
     Lsp(crate::lsp::Incoming),
     /// What the control panel's search or `find.grep` found.
     Search(crate::search::Found),
+    /// What git said about the files.
+    Git(crate::git_view::Answer),
     /// The program in the terminal or the agent's pane printed something, or ended.
     Shell,
     /// A value a plugin sent from another thread, for that plugin.
@@ -167,6 +169,10 @@ pub fn run(plugins: &[&'static PluginSpec]) {
     editor
         .finds
         .set_notify(std::sync::Arc::new(move |f| drop(search_tx.send(Msg::Search(f)))));
+    let git_tx = tx.clone();
+    editor
+        .git_view
+        .set_notify(std::sync::Arc::new(move |a| drop(git_tx.send(Msg::Git(a)))));
     let shell_tx = tx.clone();
     let notify = std::sync::Arc::new(move || drop(shell_tx.send(Msg::Shell)));
     editor.shell.set_notify(notify.clone());
@@ -499,6 +505,7 @@ fn main_loop(
                 Msg::Term(_) => {} // resize: the next draw picks up the new size
                 Msg::Lsp(m) => ed.handle_lsp(m),
                 Msg::Search(found) => ed.search_found(found),
+                Msg::Git(answer) => ed.git_answered(answer),
                 Msg::Plugin(i, v) => ed.plugin_message(i, v),
                 Msg::Rebuilt => {
                     ed.message = Some(crate::editor::Message {
@@ -525,6 +532,7 @@ fn main_loop(
         ed.lsp_sync();
         ed.plugin_tick();
         ed.sync_filetree();
+        ed.git_tick();
         if config_changed || ed.reload_requested {
             ed.reload_requested = false;
             cfg = reload(ed, cfg, plugins);

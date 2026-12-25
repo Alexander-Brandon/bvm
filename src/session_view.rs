@@ -35,6 +35,7 @@ impl Editor {
             self.show_search(false);
             self.show_plugins(false);
             self.show_theme(false);
+            self.show_git(false);
             self.hide_page();
             self.session_view.stale = true;
             self.session_view.selected = self.session_id();

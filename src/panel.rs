@@ -25,6 +25,7 @@ const DOCK_WIDTH: u16 = 4;
 pub(crate) enum View {
     Files,
     Search,
+    Git,
     Plugins,
     Theme,
     Sessions,
@@ -35,13 +36,21 @@ pub(crate) enum View {
 
 impl View {
     /// bvm's own pages.
-    const OWN: &[View] = &[View::Files, View::Search, View::Plugins, View::Theme, View::Sessions];
+    const OWN: &[View] = &[
+        View::Files,
+        View::Search,
+        View::Git,
+        View::Plugins,
+        View::Theme,
+        View::Sessions,
+    ];
 
     /// Its icon, one column wide in any font, and its name.
     pub(crate) fn label(self) -> (&'static str, &'static str) {
         match self {
             View::Files => ("≡", "Files"),
             View::Search => ("/", "Search"),
+            View::Git => ("G", "Git"),
             View::Plugins => ("+", "Plugins"),
             View::Theme => ("#", "Theme"),
             View::Sessions => ("S", "Sessions"),
@@ -130,6 +139,7 @@ impl Editor {
         match view {
             View::Files => self.tree_shown(),
             View::Search => self.search_shown(),
+            View::Git => self.git_shown(),
             View::Plugins => self.plugins_shown(),
             View::Theme => self.theme_shown(),
             View::Sessions => self.sessions_shown(),
@@ -148,6 +158,7 @@ impl Editor {
         self.focus = match self.panel_view() {
             Some(View::Files) => Focus::Tree,
             Some(View::Search) => Focus::Search,
+            Some(View::Git) => Focus::Git,
             Some(View::Plugins) => Focus::Plugins,
             Some(View::Theme) => Focus::Theme,
             Some(View::Sessions) => Focus::Sessions,
@@ -162,6 +173,7 @@ impl Editor {
         match view {
             View::Files => self.filetree_action("filetree.toggle"),
             View::Search => self.show_search(!self.search_shown()),
+            View::Git => self.show_git(!self.git_shown()),
             View::Plugins => self.show_plugins(!self.plugins_shown()),
             View::Theme => self.show_theme(!self.theme_shown()),
             View::Sessions => self.show_sessions(!self.sessions_shown()),

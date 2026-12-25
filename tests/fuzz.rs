@@ -215,6 +215,8 @@ fn mouse_rounds(rounds: usize, style: &str) {
         ":Plugins<CR>",
         ":Theme<CR>",
         ":Session<CR>",
+        ":Git<CR>",
+        ":Diff<CR>",
         ":Theme<CR><CR>12ab<CR>",
         ":set nu!<CR>",
         ":e b<CR>",

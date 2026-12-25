@@ -514,7 +514,9 @@ fn both_panes_and_the_dock() {
     ed.opts.set("dock").unwrap();
     ed.opts.set("dockside=bottom").unwrap();
     let rows = screen(&mut ed);
-    let at = rows[21].find(" A Agent").expect("an icon") as u16;
+    let at = rows[21]
+        .find(" A")
+        .expect("an icon, without its name as the names don't fit") as u16;
     let at = rows[21][..at as usize].chars().count() as u16 + 1;
     let click = |ed: &mut Editor| {
         mouse(ed, MouseEventKind::Down(MouseButton::Left), at, 21);

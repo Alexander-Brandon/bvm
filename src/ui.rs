@@ -11,6 +11,7 @@ use ratatui::style::{Color, Modifier, Style};
 use unicode_width::UnicodeWidthStr;
 
 use crate::buffers::Tab;
+use crate::diff::{self, Kind, RowLine};
 use crate::editor::{Editor, Mode, char_width};
 use crate::explorer::{Explorer, Focus};
 use crate::grammar::VisualKind;
@@ -28,6 +29,7 @@ use bvm_api::Filter;
 
 pub fn draw(frame: &mut Frame, ed: &mut Editor) {
     let area = frame.area();
+    ed.check_diff();
     ed.mouse.clear_spots();
     if area.height < 3 || area.width < 8 {
         return;
@@ -115,13 +117,18 @@ pub fn draw(frame: &mut Frame, ed: &mut Editor) {
         list_cursor = draw_sessions(buf, ed, rect, rule);
         ed.mouse.add_spot(rect, Spot::Sessions);
     }
+    if let Some(rect) = panel_area.filter(|_| view == Some(View::Git)) {
+        list_cursor = draw_git(buf, ed, rect, rule);
+        ed.mouse.add_spot(rect, Spot::Git);
+    }
     if let (Some(rect), Some(View::Page(_, page))) = (panel_area, view) {
         list_cursor = draw_page(buf, ed, page.name, rect, rule);
         ed.mouse.add_spot(rect, Spot::Page);
     }
     if let (Some(rect), Some(tree)) = (tree_area, ed.tree.as_mut()) {
+        let git = ed.git_view.status();
         let focused = ed.focus == Focus::Tree && ed.explore.is_none();
-        let pos = draw_listing(buf, &ed.theme, tree, rect, focused, current.as_deref(), rule);
+        let pos = draw_listing(buf, &ed.theme, tree, rect, focused, (current.as_deref(), git), rule);
         if focused {
             list_cursor = pos;
         }
@@ -144,21 +151,32 @@ pub fn draw(frame: &mut Frame, ed: &mut Editor) {
             ed.mouse.add_spot(*rect, Spot::Name(*id));
         }
         if *id != focused {
-            let gutter = ed.with_window(*id, |ed| {
+            let drawn = ed.with_window(*id, |ed| {
                 draw_window_name(buf, ed, *rect, false);
-                draw_window(buf, ed, inner)
+                if ed.diff_here() == Some(true) {
+                    draw_versions(buf, ed, inner);
+                    return None;
+                }
+                Some(draw_window(buf, ed, inner))
             });
-            if let Some(gutter) = gutter {
+            if let Some((gutter, inner)) = drawn.flatten() {
                 ed.mouse.add_spot(inner, Spot::Text { window: *id, gutter });
             }
             continue;
         }
         pane = inner;
         if let Some(ex) = ed.explore.as_mut() {
-            list_cursor = draw_listing(buf, &ed.theme, ex, inner, true, current.as_deref(), Rule::None);
+            let git = ed.git_view.status();
+            list_cursor = draw_listing(buf, &ed.theme, ex, inner, true, (current.as_deref(), git), Rule::None);
             ed.mouse.add_spot(inner, Spot::Listing { tree: false });
+        } else if ed.diff_viewer() {
+            draw_versions(buf, ed, inner);
+            if ed.focus == Focus::Editor {
+                list_cursor = Some(Position::new(inner.x, inner.y));
+            }
         } else {
-            gutter = draw_window(buf, ed, inner);
+            (gutter, inner) = draw_window(buf, ed, inner);
+            pane = inner;
             ed.mouse.add_spot(inner, Spot::Text { window: *id, gutter });
         }
         if rects.len() > 1 {
@@ -231,9 +249,11 @@ pub fn draw(frame: &mut Frame, ed: &mut Editor) {
     let (text_pos, in_view) = {
         let line = ed.line();
         let col = ed.cursor_display_col().saturating_sub(ed.view.left);
-        let row = line.saturating_sub(ed.view.top);
+        let at = ed.row_of_line(line);
+        let row = at.unwrap_or(0);
         let (rows, cols) = (pane.height as usize, pane.width.saturating_sub(gutter) as usize);
-        let hidden = ed.is_adrift() && (line < ed.view.top || row >= rows || col >= cols);
+        let away = at.is_none() || row >= rows;
+        let hidden = ed.is_adrift() && (away || col >= cols) || ed.diff_open() && away;
         let pos = Position {
             x: pane.x + gutter + if hidden { 0 } else { col as u16 },
             y: pane.y + if hidden { 0 } else { row as u16 },
@@ -285,14 +305,119 @@ fn draw_pointer(buf: &mut Buffer, ed: &mut Editor, area: Rect, cursor: Position)
 /// Draws the current document's text in `area`, with the theme page's temporary
 /// theme when that is for this file. Returns the width of the signs and line
 /// numbers.
-fn draw_window(buf: &mut Buffer, ed: &mut Editor, area: Rect) -> u16 {
+fn draw_window(buf: &mut Buffer, ed: &mut Editor, mut area: Rect) -> (u16, Rect) {
+    let old_area = split_versions(buf, ed, &mut area);
     let swapped = ed.theme_for_drawing();
     if swapped.is_some() {
         fill(buf, area, ed.theme.base);
     }
     let gutter = draw_window_text(buf, ed, area);
     ed.theme_drawn(swapped);
-    gutter
+    if let Some(old_area) = old_area {
+        if let Some(mut d) = ed.diff.take() {
+            d.old.view.left = ed.view.left;
+            let rows = d.rows.side(true, d.first, old_area.height as usize);
+            draw_side(buf, ed, &mut d.old, old_area, &rows);
+            ed.diff = Some(d);
+        }
+    }
+    (gutter, area)
+}
+
+/// Makes room in `area` for the older version of its file, when it has one open:
+/// draws the titles and the line between, and returns where the older one goes.
+fn split_versions(buf: &mut Buffer, ed: &mut Editor, area: &mut Rect) -> Option<Rect> {
+    ed.diff_here()?;
+    let window = ed.windows.current();
+    let d = ed.diff.as_mut()?;
+    d.shown = area.width >= diff::MIN_WIDTH && area.height > 1;
+    if !d.shown {
+        return None;
+    }
+    let bar = Rect { height: 1, ..*area };
+    let half = Rect {
+        y: area.y + 1,
+        height: area.height - 1,
+        width: (area.width - 1) / 2,
+        ..*area
+    };
+    *area = Rect {
+        x: half.right() + 1,
+        width: area.width - half.width - 1,
+        ..half
+    };
+    let t = &ed.theme;
+    let style = t.base.patch(t.ui("statusline")).patch(t.ui("window.name"));
+    fill(buf, bar, style);
+    let room = area.width as usize - 4;
+    buf.set_string(
+        half.x,
+        bar.y,
+        cut(&format!(" {}", d.titles[0]), half.width as usize),
+        style,
+    );
+    buf.set_string(area.x, bar.y, cut(&format!(" {}", d.titles[1]), room), style);
+    buf.set_string(area.right() - 2, bar.y, "×", style);
+    for y in half.top()..half.bottom() {
+        buf.set_string(half.right(), y, "│", t.base.patch(t.ui("window.border")));
+    }
+    let close = Rect {
+        x: area.right() - 3,
+        width: 3,
+        ..bar
+    };
+    ed.mouse.add_spot(bar, Spot::DiffBar(window));
+    ed.mouse.add_spot(close, Spot::DiffClose(window));
+    ed.mouse.add_spot(half, Spot::Diff(window));
+    Some(half)
+}
+
+/// Draws two versions from git in `area`.
+fn draw_versions(buf: &mut Buffer, ed: &mut Editor, mut area: Rect) {
+    let Some(old_area) = split_versions(buf, ed, &mut area) else {
+        buf.set_string(
+            area.x,
+            area.y,
+            cut("Not enough room", area.width as usize),
+            ed.theme.base,
+        );
+        return;
+    };
+    ed.mouse.add_spot(area, Spot::Diff(ed.windows.current()));
+    let Some(mut d) = ed.diff.take() else { return };
+    d.height = area.height as usize;
+    d.scroll(0);
+    let left = d.old.view.left;
+    let (old, new) = [true, false].map(|old| d.rows.side(old, d.first, d.height)).into();
+    draw_side(buf, ed, &mut d.old, old_area, &old);
+    if let Some(side) = &mut d.new {
+        side.view.left = left;
+        draw_side(buf, ed, side, area, &new);
+    }
+    ed.diff = Some(d);
+}
+
+/// Draws one version that can't be edited, `rows` saying which line goes where.
+fn draw_side(buf: &mut Buffer, ed: &mut Editor, side: &mut diff::Side, area: Rect, rows: &[RowLine]) {
+    ed.with_side(side, |ed| {
+        let gutter = if ed.opts.number {
+            ed.doc.len_lines().to_string().len().max(3) as u16 + 1
+        } else {
+            0
+        };
+        ed.view.top = rows.iter().find_map(|r| r.0).unwrap_or(0);
+        let highlights = ed.highlights(ed.view.top, area.height as usize);
+        let shown = Shown { rows, cursor: false };
+        draw_text(
+            buf,
+            ed,
+            area,
+            (gutter, 0),
+            &LineSigns::new(),
+            highlights.as_deref(),
+            &shown,
+        );
+    });
 }
 
 /// Draws the current document's text in `area`, scrolled to show the cursor.
@@ -314,7 +439,20 @@ fn draw_window_text(buf: &mut Buffer, ed: &mut Editor, area: Rect) -> u16 {
     let body_width = area.width.saturating_sub(gutter);
     ed.scroll_to_cursor(area.height as usize, body_width as usize);
     let highlights = ed.highlights(ed.view.top, area.height as usize);
-    draw_text(buf, ed, area, gutter, signs, &plugin_signs, highlights.as_deref());
+    let rows = ed.rows_shown(area.height as usize);
+    let shown = Shown {
+        rows: &rows,
+        cursor: true,
+    };
+    draw_text(
+        buf,
+        ed,
+        area,
+        (gutter, signs),
+        &plugin_signs,
+        highlights.as_deref(),
+        &shown,
+    );
     gutter
 }
 
@@ -514,12 +652,16 @@ fn draw_dock(buf: &mut Buffer, ed: &mut Editor, strip: Rect) {
     }
     let mut spots = vec![(strip, Spot::Dock(None))];
     let mut at = Position::new(icons.x, icons.y);
-    for view in ed.dock_views() {
+    let views = ed.dock_views();
+    // Names beside the icons, when there is room for them all.
+    let all: usize = views.iter().map(|v| v.label().1.len() + 4).sum();
+    let named = flat && all <= icons.width as usize;
+    for view in views {
         if !icons.contains(at) {
             break;
         }
         let (icon, name) = view.label();
-        let text = if flat {
+        let text = if named {
             format!(" {icon} {name} ")
         } else {
             format!(" {icon} ")
@@ -921,6 +1063,77 @@ fn draw_sessions(buf: &mut Buffer, ed: &mut Editor, rect: Rect, side: Rule) -> O
     })
 }
 
+/// Draws the Git page: the branch, then the changed files and the last commits.
+/// Returns where the cursor goes when it has focus.
+fn draw_git(buf: &mut Buffer, ed: &mut Editor, rect: Rect, side: Rule) -> Option<Position> {
+    use crate::git_view::Row;
+    let t = &ed.theme;
+    let base = t.base.patch(t.ui("filetree"));
+    let dim = base.add_modifier(Modifier::DIM);
+    let title = base.patch(t.ui("filetree.title"));
+    fill(buf, rect, base);
+    let left = side == Rule::Left;
+    let rule_x = if left { rect.x } else { rect.right() - 1 };
+    for y in rect.top()..rect.bottom() {
+        buf.set_string(rule_x, y, "│", base.patch(t.ui("filetree.border")));
+    }
+    let x = rect.x + u16::from(left);
+    let width = rect.width.saturating_sub(3) as usize;
+    let rows = rect.height.saturating_sub(1) as usize;
+    if width < 4 || rows == 0 {
+        return None;
+    }
+    let mut head = "Git".to_string();
+    if let Some(s) = ed.git_view.status() {
+        head += &format!("  {}", s.branch);
+        if s.ahead > 0 {
+            head += &format!(" ↑{}", s.ahead);
+        }
+        if s.behind > 0 {
+            head += &format!(" ↓{}", s.behind);
+        }
+    }
+    buf.set_stringn(x + 1, rect.y, cut(&head, width), width, title);
+    let v = &mut ed.git_view;
+    v.height = rows;
+    v.top = v.top.max((v.selected + 1).saturating_sub(rows)).min(v.selected);
+    v.top = v.top.min(v.rows.len().saturating_sub(rows));
+    let (top, selected) = (v.top, v.selected);
+    let focused = ed.focus == Focus::Git && ed.explore.is_none();
+    for (i, row) in v.rows.iter().enumerate().skip(top).take(rows) {
+        let y = rect.y + 1 + (i - top) as u16;
+        // What comes first, and what follows it dimmed while there is room.
+        let (first, style, then) = match row {
+            Row::Title(text) => (text.to_string(), title, ""),
+            Row::Note(text) => (text.clone(), dim, ""),
+            Row::File(c) => {
+                let (folder, name) = c.path.rsplit_once('/').unwrap_or(("", &c.path));
+                let style = base.patch(t.ui(c.state.theme_key()));
+                (format!("{} {name}", c.state.letter()), style, folder)
+            }
+            Row::Commit { id, title } => (id.clone(), dim, title.as_str()),
+            Row::CommitFile(c) => {
+                let (folder, name) = c.path.rsplit_once('/').unwrap_or(("", &c.path));
+                let style = base.patch(t.ui(c.state.theme_key()));
+                (format!("  {} {name}", c.state.letter()), style, folder)
+            }
+        };
+        let end = buf.set_stringn(x + 1, y, cut(&first, width), width, style).0;
+        let room = width.saturating_sub((end - x) as usize);
+        if room > 1 && !then.is_empty() {
+            let style = if matches!(row, Row::Commit { .. }) { base } else { dim };
+            buf.set_stringn(end + 1, y, cut(then, room), room, style);
+        }
+        if i == selected && focused {
+            buf.set_style(Rect::new(x, y, rect.width - 1, 1), t.ui("filetree.selected"));
+        }
+    }
+    focused.then_some(Position {
+        x: x + 1,
+        y: rect.y + 1 + (selected - top) as u16,
+    })
+}
+
 /// Draws a plugin's page: its name, then the rows the plugin gave. Returns where the
 /// cursor goes when it has focus.
 fn draw_page(buf: &mut Buffer, ed: &mut Editor, name: &str, rect: Rect, side: Rule) -> Option<Position> {
@@ -979,7 +1192,7 @@ fn draw_listing(
     ex: &mut Explorer,
     rect: Rect,
     focused: bool,
-    current: Option<&std::path::Path>,
+    (current, git): (Option<&std::path::Path>, Option<&crate::git::Status>),
     side: Rule,
 ) -> Option<Position> {
     let base = if side != Rule::None {
@@ -1034,6 +1247,13 @@ fn draw_listing(
         } else {
             base
         };
+        // Changed since the last commit: its colour, and a letter at the right edge.
+        let state = git
+            .filter(|_| e.name != "..")
+            .and_then(|g| g.state_of(&ex.dir.join(&e.name)));
+        if let Some(s) = state {
+            style = style.patch(t.ui(s.theme_key()));
+        }
         if i == ex.selected && focused {
             let sel = t.ui("filetree.selected");
             buf.set_style(Rect::new(inner.x, y, inner.width, 1), sel);
@@ -1041,7 +1261,13 @@ fn draw_listing(
             cursor = Some(Position { x: inner.x + 1, y });
         }
         let name = if e.dir { format!("{}/", e.name) } else { e.name.clone() };
-        buf.set_stringn(inner.x + 1, y, cut(&name, width), width, style);
+        let mut room = width;
+        if let Some(s) = state.filter(|_| width > 6) {
+            room -= 3;
+            let mark = if e.dir { "•" } else { s.letter() };
+            buf.set_string(inner.x + 1 + room as u16 + 1, y, mark, style);
+        }
+        buf.set_stringn(inner.x + 1, y, cut(&name, room), room, style);
     }
     cursor
 }
@@ -1411,6 +1637,18 @@ fn draw_completion(buf: &mut Buffer, ed: &mut Editor, area: Rect, gutter: u16, c
     draw_panel(buf, docs_rect, &docs, base);
 }
 
+/// The colour of a line that differs. A theme without one of its own has the text in
+/// the colour of the signs for changes.
+fn diff_style(t: &Theme, kind: Kind) -> Option<Style> {
+    let (key, sign) = match kind {
+        Kind::Added => ("diff.added", "sign.added"),
+        Kind::Changed => ("diff.changed", "sign.changed"),
+        Kind::Removed => ("diff.removed", "sign.removed"),
+        _ => return None,
+    };
+    Some(Some(t.ui(key)).filter(|s| *s != Style::default()).unwrap_or(t.ui(sign)))
+}
+
 /// Plugins' signs by line: text and style, in plugin order.
 type LineSigns = BTreeMap<usize, Vec<(String, Style)>>;
 
@@ -1468,18 +1706,24 @@ fn plugin_spans(ed: &Editor, rows: usize) -> (Vec<(usize, usize, Style)>, LineSi
     (spans, virt)
 }
 
+/// Which line goes on each row, and whether one of them has the cursor.
+struct Shown<'a> {
+    rows: &'a [RowLine],
+    cursor: bool,
+}
+
 fn draw_text(
     buf: &mut Buffer,
     ed: &Editor,
     area: Rect,
-    gutter: u16,
-    signs: u16,
+    (gutter, signs): (u16, u16),
     plugin_signs: &LineSigns,
     hl: Option<&Highlights>,
+    shown: &Shown,
 ) {
     let (spans, virtual_text) = plugin_spans(ed, area.height as usize);
     let t = &ed.theme;
-    let current = ed.line();
+    let current = if shown.cursor { ed.line() } else { usize::MAX };
     let number = t.ui("linenr");
     let current_number = t.ui("linenr.current");
     let filler = t.ui("nontext");
@@ -1502,14 +1746,21 @@ fn draw_text(
         _ => None,
     };
 
-    for row in 0..area.height {
-        let y = area.y + row;
-        let line = ed.view.top + row as usize;
-        if line >= ed.doc.len_lines() {
-            buf.set_string(area.x, y, "~", t.base.patch(filler));
+    for (y, (line, kind)) in (area.top()..area.bottom()).zip(shown.rows) {
+        let Some(line) = *line else {
+            if *kind == Kind::Filler {
+                let none = "╱".repeat(area.width as usize);
+                buf.set_string(area.x, y, none, t.base.patch(t.ui("diff.filler")));
+            } else {
+                buf.set_string(area.x, y, "~", t.base.patch(filler));
+            }
             continue;
+        };
+        let differs = diff_style(t, *kind);
+        if let Some(s) = differs {
+            buf.set_style(Rect::new(area.x + gutter, y, width as u16, 1), s);
         }
-        let on_cursor_line = line == current && ed.opts.cursorline;
+        let on_cursor_line = line == current && ed.opts.cursorline && differs.is_none();
         if on_cursor_line {
             buf.set_style(Rect::new(area.x + gutter, y, width as u16, 1), cursorline);
         }
@@ -1599,7 +1850,7 @@ fn draw_text(
         let line_base = if on_cursor_line {
             t.base.patch(cursorline)
         } else {
-            t.base
+            t.base.patch(differs.unwrap_or_default())
         };
         let (left, right) = (ed.view.left, ed.view.left + width);
         let mut col = 0;

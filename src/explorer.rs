@@ -183,6 +183,8 @@ pub enum Focus {
     Theme,
     /// The control panel's sessions page.
     Sessions,
+    /// The control panel's Git page.
+    Git,
     /// A plugin's page in the control panel.
     Page,
     /// The terminal and the agent (see [`crate::shell`]).
@@ -195,10 +197,12 @@ impl Editor {
     /// else the page of the control panel that has focus.
     pub(crate) fn listing_active(&self) -> bool {
         self.explore.is_some()
+            || (self.focus == Focus::Editor && self.diff_viewer())
             || (self.focus == Focus::Tree && self.tree_shown())
             || (self.focus == Focus::Plugins && self.plugins_shown())
             || (self.focus == Focus::Theme && self.theme_shown())
             || (self.focus == Focus::Sessions && self.sessions_shown())
+            || (self.focus == Focus::Git && self.git_shown())
             || (self.focus == Focus::Page && self.page_shown().is_some())
     }
 
@@ -223,6 +227,7 @@ impl Editor {
             self.show_theme(false);
             self.hide_page();
             self.show_sessions(false);
+            self.show_git(false);
         }
     }
 
@@ -297,6 +302,9 @@ impl Editor {
     /// hide the tree.
     pub(crate) fn listing_key(&mut self, c: char) {
         let in_main = self.explore.is_some();
+        if self.focus == Focus::Editor && self.diff_viewer() {
+            return self.diff_key(c);
+        }
         if !in_main && self.focus == Focus::Plugins {
             return self.plugins_key(c);
         }
@@ -305,6 +313,9 @@ impl Editor {
         }
         if !in_main && self.focus == Focus::Sessions {
             return self.sessions_key(c);
+        }
+        if !in_main && self.focus == Focus::Git {
+            return self.git_key(c);
         }
         if !in_main && self.focus == Focus::Page {
             return self.page_key(c);
@@ -337,7 +348,7 @@ impl Editor {
         }
     }
 
-    fn open_from_listing(&mut self, path: &Path) {
+    pub(crate) fn open_from_listing(&mut self, path: &Path) {
         let shown = std::env::current_dir()
             .ok()
             .and_then(|cwd| path.strip_prefix(&cwd).ok().map(Path::to_path_buf))
@@ -349,6 +360,9 @@ impl Editor {
             .as_deref()
             .is_some_and(|p| crate::buffers::same_file(p, path));
         if same || self.switch_file(&shown, false) {
+            if self.diff_here().is_some() {
+                self.close_diff();
+            }
             self.explore = None;
             self.focus = Focus::Editor;
         }

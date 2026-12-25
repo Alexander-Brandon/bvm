@@ -494,6 +494,7 @@ impl Editor {
             keys::DOWN if line == self.last_line() => self.set_cursor(len),
             keys::UP => self.goto_line(line - 1),
             keys::DOWN => self.goto_line(line + 1),
+            keys::PAGE_UP | keys::PAGE_DOWN if self.page_diff(key == keys::PAGE_DOWN, page) => {}
             keys::PAGE_UP => self.goto_line(line.saturating_sub(page)),
             keys::PAGE_DOWN => self.goto_line(line + page),
             keys::HOME => {

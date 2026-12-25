@@ -202,6 +202,9 @@ pub struct Editor {
     /// The control panel's plugins page.
     pub plugin_view: crate::plugin_view::PluginView,
     pub session_view: crate::session_view::SessionView,
+    pub git_view: crate::git_view::GitView,
+    /// Two versions of a file side by side (see [`crate::diff`]).
+    pub(crate) diff: Option<crate::diff::Diff>,
     pub page_view: crate::page_view::PageView,
     /// The control panel's theme page.
     pub theme_view: crate::theme_view::ThemeView,
@@ -334,6 +337,8 @@ impl Editor {
             finds_opened: false,
             plugin_view: Default::default(),
             session_view: Default::default(),
+            git_view: Default::default(),
+            diff: None,
             page_view: Default::default(),
             theme_view: Default::default(),
             quit: false,
@@ -1060,6 +1065,8 @@ impl Editor {
                 Some(Builtin::Plugins) => self.toggle_plugins(),
                 Some(Builtin::Theme) => self.toggle_theme(),
                 Some(Builtin::Sessions) => self.toggle_sessions(),
+                Some(Builtin::Git) => self.toggle_git(),
+                Some(Builtin::Diff) => self.diff_action(name),
                 Some(Builtin::Pane) => self.pane_action(name),
                 Some(Builtin::Find) => self.find_action(name),
                 Some(Builtin::Tab(n)) => self.goto_tab(n),
@@ -2028,16 +2035,21 @@ impl Editor {
             self.opts.scrolloff.min(height.saturating_sub(1) / 2)
         };
         let last = self.last_line();
+        let diff = self.scroll_diff(height, off);
         if self.is_adrift() {
             self.view.top = self.view.top.min(last);
             return;
         }
-        if line < self.view.top + off {
+        if diff {
+            // Filler counts too, so that has seen to it.
+        } else if line < self.view.top + off {
             self.view.top = line.saturating_sub(off);
         } else if line + off >= self.view.top + height {
             self.view.top = (line + off + 1).saturating_sub(height).min(last);
         }
-        self.view.top = self.view.top.min(line);
+        if !diff {
+            self.view.top = self.view.top.min(line);
+        }
 
         let col = self.cursor_display_col();
         if col < self.view.left {

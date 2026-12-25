@@ -79,6 +79,7 @@ impl Editor {
             self.show_theme(false);
             self.hide_page();
             self.show_sessions(false);
+            self.show_git(false);
             self.plugins.inspect();
             self.plugin_view.follow = true;
             self.focus = Focus::Plugins;

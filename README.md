@@ -32,7 +32,7 @@ a language server client, TOML config and themes, and a small dependency tree.
   Enter on `../` goes up a level, `R` reads the folder again, and Esc or `q` hides
   it.
 - **Control panel and dock:** the panel is a column that shows one view at a time: the
-  file tree, the search, the plugins page, the theme page, the sessions or a page of a plugin. `panelside` puts it on the `right` (the default) or
+  file tree, the search, the Git page, the plugins page, the theme page, the sessions or a page of a plugin. `panelside` puts it on the `right` (the default) or
   `left`, and `filetreewidth` sets its width. The dock is a strip with an icon for each view, off
   until `:set dock` or `dock.toggle`; `dockside` puts it on the `left`, `right`, `top`
   or `bottom`. With the mouse, click an icon to show or hide its view, drag the dock to
@@ -88,6 +88,24 @@ a language server client, TOML config and themes, and a small dependency tree.
   folder's sessions, `+` marking those with unsaved changes. `j` and `k` move, Enter or a
   double click goes to one and leaves the page up, `n` makes one, `d` deletes one after
   asking, `R` reads the list again, and Esc or `q` hides it. See Sessions under Configuration.
+- **Git page:** `:Git`, `git.toggle` (`<leader>G`) or the dock's `G` shows the branch, the
+  changed files, staged ones first, and the last commits. `j` and `k` move, Enter or a double
+  click opens a file beside its last commit or lists a commit's files, `R` looks again, and Esc or `q` hides it. The file tree and `:Explore`
+  colour changed files and put a letter beside them: `M` modified, `A` added, `D` deleted,
+  `R` renamed, `U` in conflict, `?` not in git yet. A folder with changes inside has a `•`.
+  This needs `git`. bvm runs it only while the page, a listing or a comparison is open, only to read,
+  and asks first when a repository's own settings would run other programs.
+- **Side by side:** `:Diff` or `diff.toggle` (`<leader>D`) shows the file as it was in the last
+  commit on the left of the file as it is now, as Enter on the Git page does. The two line
+  up and scroll together, with `╱` where one side has no line. The right side is the file
+  itself: edit it as always, and it is compared again as you type. `diff.next` and
+  `diff.prev` (`]c` and `[c`) go between changes, and `diff.put_back` (`<leader>cu`) makes
+  the one at the cursor read as it did, which `u` undoes. A new commit updates the left side.
+  Text that isn't UTF-8, or that git keeps in another form, can't be compared. `:Diff` again or a click on the `×`
+  closes it. A deleted file, or a file of a commit, shows two old versions: `j`, `k` and the
+  wheel scroll, `n` and `N` go between changes, and Esc or `q` goes back to the page. The
+  page makes way when both don't fit. The colours are `diff.added`, `diff.changed`,
+  `diff.removed` and `diff.filler`.
 - **Copy and paste:** pasting from the terminal works in every mode: at the cursor in
   Normal mode, in place of the selection in Visual mode, into the query of a picker.
   `Ctrl-c` in Visual mode copies to the system clipboard whatever `clipboard` says.
@@ -552,6 +570,9 @@ Undo history and global marks live in `$XDG_STATE_HOME/bvm` (default `~/.local/s
 | `src/pty.rs` | Starting a program in a terminal of its own, and ending it |
 | `src/session.rs` | Sessions: saving, opening, deleting them |
 | `src/session_view.rs` | The control panel's sessions page |
+| `src/git.rs` | Running git and reading what it prints |
+| `src/diff.rs` | Two versions of a file side by side |
+| `src/git_view.rs` | The control panel's Git page |
 | `src/page_view.rs` | The control panel's pages that belong to plugins |
 | `src/panel.rs` | The control panel and the dock: where they go, positions kept from dragging |
 | `src/gui.rs` | The mouse editing style: its keys, selection and clipboard |

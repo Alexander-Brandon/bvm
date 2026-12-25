@@ -30,6 +30,11 @@ mode = { bold = true }
 "sign.added" = "green"
 "sign.changed" = "yellow"
 "sign.removed" = "red"
+# Two versions side by side: lines that differ, and where one side has none.
+"diff.added" = { bg = "#1f4a33" }
+"diff.changed" = { bg = "#4d4320" }
+"diff.removed" = { bg = "#5a2a30" }
+"diff.filler" = "dark_gray"
 popup = { bg = "dark_gray", fg = "white" }
 "menu.selected" = { bg = "blue", fg = "black" }
 "menu.kind" = "light_magenta"

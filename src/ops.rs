@@ -332,8 +332,7 @@ impl Editor {
             }
             Motion::ScreenTop | Motion::ScreenMiddle | Motion::ScreenBottom => {
                 let height = self.view.height.max(1);
-                let top = self.view.top.min(last);
-                let bottom = (top + height - 1).min(last);
+                let (top, bottom) = self.lines_in_view();
                 let off = self.opts.scrolloff.min(height.saturating_sub(1) / 2);
                 let target = match m {
                     Motion::ScreenTop => {
@@ -789,7 +788,10 @@ impl Editor {
             Act::Page { down } => {
                 let h = self.view.height.max(3) - 2;
                 let last = self.last_line();
-                if *down {
+                let rows = isize::try_from(h.saturating_mul(count)).unwrap_or(isize::MAX);
+                if self.scroll_diff_lines(if *down { rows } else { -rows }) {
+                    // In rows, as filler takes some of them.
+                } else if *down {
                     self.view.top = (self.view.top + h * count).min(last);
                     self.goto_line(
                         self.line()
@@ -808,6 +810,10 @@ impl Editor {
 
     fn scroll_half(&mut self, down: bool, count: Option<usize>) {
         let half = count.unwrap_or((self.view.height / 2).max(1));
+        let rows = isize::try_from(half).unwrap_or(isize::MAX);
+        if self.half_diff(if down { rows } else { -rows }) {
+            return;
+        }
         let line = self.line();
         let last = self.last_line();
         if (down && line == last) || (!down && line == 0) {

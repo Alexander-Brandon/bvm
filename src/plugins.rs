@@ -1108,6 +1108,7 @@ impl Editor {
         } else {
             EventKind::Write
         };
+        self.git_view.stale |= !before;
         if !self.plugins.listens(kind) {
             return;
         }

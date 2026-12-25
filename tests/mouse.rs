@@ -408,8 +408,8 @@ fn dock() {
         assert_eq!(ed.opts.dockside, side);
         let s = screen(&mut ed);
         let shown = match side {
-            "top" => s[0].starts_with(" ≡ Files ") && s[1].starts_with("a1"),
-            "bottom" => s[17].starts_with(" ≡ Files ") && s[0].starts_with("a1"),
+            "top" => s[0].starts_with(" ≡  /  G ") && s[1].starts_with("a1"),
+            "bottom" => s[17].starts_with(" ≡  /  G ") && s[0].starts_with("a1"),
             _ => s[0].starts_with(" ≡ │a1"),
         };
         assert!(shown && !ed.tree_shown(), "{side}: {s:?}");

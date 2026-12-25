@@ -135,8 +135,16 @@ grt = "lsp.type_definition"
 "[d" = "diagnostic.prev"
 "]d" = "diagnostic.next"
 
+# The file beside its last commit: open or close that, go between the changes, and put
+# the one at the cursor back as it was.
+"<leader>D" = { do = "diff.toggle", name = "Compare with last commit" }
+"]c" = "diff.next"
+"[c" = "diff.prev"
+"<leader>cu" = { do = "diff.put_back", name = "Put change back" }
+
 # The control panel's pages, and the dock.
 "<leader>t" = { do = "filetree.toggle", name = "File tree" }
+"<leader>G" = { do = "git.toggle", name = "Git" }
 "<leader>P" = { do = "plugins.toggle", name = "Plugins" }
 "<leader>T" = { do = "theme.toggle", name = "Theme" }
 "<leader>S" = { do = "sessions.toggle", name = "Sessions" }

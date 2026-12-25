@@ -32,6 +32,7 @@ impl Editor {
         self.show_plugins(false);
         self.show_theme(false);
         self.show_sessions(false);
+        self.show_git(false);
         if self.page_view.open != Some((plugin, page)) {
             self.page_view = PageView::default();
         }

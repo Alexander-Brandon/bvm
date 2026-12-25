@@ -28,6 +28,9 @@ orchid = "#de9ee0"
 # Mixes for highlighted backgrounds.
 search_bg = "#3f5468"
 match_bg = "#87c7e6"
+added_bg = "#2b4440"
+changed_bg = "#45422f"
+removed_bg = "#4b2f40"
 
 [ui]
 background = "dusk"
@@ -66,6 +69,11 @@ mode = { fg = "frost", bold = true }
 "sign.added" = "leaf"
 "sign.changed" = "amber"
 "sign.removed" = "error"
+# Two versions side by side: lines that differ, and where one side has none.
+"diff.added" = { bg = "added_bg" }
+"diff.changed" = { bg = "changed_bg" }
+"diff.removed" = { bg = "removed_bg" }
+"diff.filler" = "haze"
 # The debugger: breakpoints, and the line the program stopped at.
 "debug.breakpoint" = "error"
 "debug.line" = { bg = "search_bg" }

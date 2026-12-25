@@ -60,6 +60,10 @@ pub enum Builtin {
     Theme,
     /// Its sessions page (see [`crate::session_view`]).
     Sessions,
+    /// Its Git page (see [`crate::git_view`]).
+    Git,
+    /// The file beside its last commit (see [`crate::diff`]).
+    Diff,
     /// The terminal and the agent (see [`crate::shell`]).
     Pane,
     /// Pickers for files, open files and text (see [`crate::finder`]).
@@ -76,6 +80,11 @@ pub const ACTIONS: &[(&str, Builtin)] = &[
     ("plugins.toggle", Builtin::Plugins),
     ("theme.toggle", Builtin::Theme),
     ("sessions.toggle", Builtin::Sessions),
+    ("git.toggle", Builtin::Git),
+    ("diff.toggle", Builtin::Diff),
+    ("diff.next", Builtin::Diff),
+    ("diff.prev", Builtin::Diff),
+    ("diff.put_back", Builtin::Diff),
     ("terminal.toggle", Builtin::Pane),
     ("terminal.taller", Builtin::Pane),
     ("terminal.shorter", Builtin::Pane),
