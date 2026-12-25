@@ -1,17 +1,20 @@
 //! Two versions of a file side by side: the last commit's beside the file being
-//! edited, or both from a commit.
+//! edited, or both from a commit. A whole commit is its files one after another, each
+//! with only the lines around its changes.
 //!
 //! The older side isn't a window: it is drawn beside the file and scrolls with it.
 //! Lines are matched up in rows, and a side without a line there shows filler. A
 //! file being edited is compared again after every change.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use ropey::Rope;
 
 use crate::document::Document;
 use crate::editor::{Editor, Mode, View};
 use crate::explorer::Focus;
+use crate::git::{Change, Problem};
 use crate::keys::{self, ctrl};
 use crate::windows::Attached;
 
@@ -20,6 +23,8 @@ const MAX_COMPARE: usize = 500;
 /// The narrowest place that fits both sides, and where the panel makes room.
 pub(crate) const MIN_WIDTH: u16 = 41;
 const ROOMY: u16 = 90;
+/// Lines shown around a change when a whole commit is.
+const AROUND: usize = 3;
 
 /// How a row differs, on one side.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,6 +128,137 @@ impl Rows {
     }
 }
 
+/// A file of a commit, before and after it.
+pub struct Part {
+    pub change: Change,
+    pub old: Option<Vec<u8>>,
+    pub new: Option<Vec<u8>>,
+    /// Why there are no lines to show.
+    pub(crate) note: Option<String>,
+    rows: Rows,
+}
+
+impl Part {
+    pub fn new(change: Change, versions: Result<crate::git::Versions, Problem>) -> Part {
+        let (old, new, mut note) = match versions {
+            Ok((old, new)) => (old, new, None),
+            Err(Problem::Failed(why)) => (None, None, Some(why)),
+            Err(_) => (None, None, Some("git can't show it".into())),
+        };
+        let mut rows = Rows::default();
+        if [&old, &new].into_iter().flatten().any(|t| not_text(t)) {
+            note = Some("not UTF-8 text".into());
+        } else if note.is_none() {
+            let [a, b] = [&old, &new].map(|t| t.as_ref().map(|t| clean(t.clone())));
+            let split = |t: &'_ Option<String>| -> Vec<String> {
+                t.iter().flat_map(|t| t.split('\n')).map(str::to_string).collect()
+            };
+            let (a, b) = (split(&a), split(&b));
+            let a: Vec<&str> = a.iter().map(String::as_str).collect();
+            let b: Vec<&str> = b.iter().map(String::as_str).collect();
+            rows = Rows::new(&a, &b);
+            if rows.hunks.is_empty() {
+                let moved = change.from.is_some();
+                note = Some(
+                    if moved {
+                        "only its name changed"
+                    } else {
+                        "no lines changed"
+                    }
+                    .into(),
+                );
+            }
+        }
+        Part {
+            change,
+            old,
+            new,
+            note,
+            rows,
+        }
+    }
+
+    /// Its path, and the one it had before.
+    pub(crate) fn title(&self) -> String {
+        let c = &self.change;
+        match &c.from {
+            Some(from) => format!("{} {from} → {}", c.state.letter(), c.path),
+            None => format!("{} {}", c.state.letter(), c.path),
+        }
+    }
+
+    pub(crate) fn side(&self, old: bool, first: usize, count: usize) -> Vec<RowLine> {
+        self.rows.side(old, first, count)
+    }
+}
+
+/// What a row of a whole commit shows. Numbers are of its files, and rows in them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AllRow {
+    Title(usize),
+    Note(usize),
+    Line(usize, usize),
+    /// Lines left out.
+    Gap,
+    Blank,
+    /// Files left out.
+    More(usize),
+}
+
+/// The files of a commit under each other.
+pub(crate) struct All {
+    pub(crate) parts: Arc<Vec<Part>>,
+    /// Made when first drawn, as each has its syntax to work out.
+    pub(crate) sides: Vec<Option<(Side, Side)>>,
+    pub(crate) rows: Vec<AllRow>,
+    /// The first row of each change.
+    starts: Vec<usize>,
+}
+
+impl All {
+    /// `more` files aren't among `parts`.
+    fn new(parts: Arc<Vec<Part>>, more: usize) -> All {
+        let (mut rows, mut starts) = (Vec::new(), Vec::new());
+        for (n, part) in parts.iter().enumerate() {
+            if n > 0 {
+                rows.push(AllRow::Blank);
+            }
+            rows.push(AllRow::Title(n));
+            if part.note.is_some() {
+                rows.push(AllRow::Note(n));
+                continue;
+            }
+            // The next row of the file that isn't shown yet.
+            let mut next = 0;
+            for h in &part.rows.hunks {
+                let (start, end) = part.rows.span(*h);
+                let from = start.saturating_sub(AROUND).max(next);
+                if from > next {
+                    rows.push(AllRow::Gap);
+                }
+                let to = (end + AROUND).min(part.rows.rows.len());
+                // Lines after the last change may have reached into this one.
+                let first = (rows.len() + start).saturating_sub(from);
+                rows.extend((from..to).map(|r| AllRow::Line(n, r)));
+                starts.push(first);
+                next = next.max(to);
+            }
+            if next < part.rows.rows.len() {
+                rows.push(AllRow::Gap);
+            }
+        }
+        if more > 0 {
+            rows.extend([AllRow::Blank, AllRow::More(more)]);
+        }
+        All {
+            sides: parts.iter().map(|_| None).collect(),
+            parts,
+            rows,
+            starts,
+        }
+    }
+}
+
 /// A version of the file that can only be looked at.
 pub(crate) struct Side {
     pub(crate) doc: Document,
@@ -141,6 +277,10 @@ pub struct Diff {
     pub(crate) new: Option<Side>,
     pub(crate) titles: [String; 2],
     pub(crate) rows: Rows,
+    /// A whole commit, in place of `old`, `new` and `rows`.
+    pub(crate) all: Option<All>,
+    /// The commit shown, and which of its files unless it is all of them.
+    of: Option<(String, Option<String>)>,
     /// The version of the document that `rows` is for.
     version: u64,
     /// The first row shown, and the view's first line it was worked out with.
@@ -181,6 +321,23 @@ pub enum New {
     Open,
     /// A version from git, or none.
     Text(Option<Vec<u8>>),
+}
+
+/// Lines of a file can be put back, so no char may be lost.
+fn not_text(t: &[u8]) -> bool {
+    t.contains(&0) || std::str::from_utf8(t).is_err()
+}
+
+/// A version's text as a document has it. It was checked with [`not_text`].
+fn clean(text: Vec<u8>) -> String {
+    let mut text = String::from_utf8(text).unwrap_or_default();
+    if crate::document::is_crlf(&text) {
+        text = text.replace("\r\n", "\n");
+    }
+    if text.ends_with('\n') {
+        text.pop();
+    }
+    text
 }
 
 fn lines(doc: &Document, missing: bool) -> Vec<String> {
@@ -418,16 +575,9 @@ impl Editor {
         }
     }
 
-    fn make_side(&mut self, path: &Path, text: Option<Vec<u8>>) -> Side {
+    pub(crate) fn make_side(&mut self, path: &Path, text: Option<Vec<u8>>) -> Side {
         let missing = text.is_none();
-        // Checked by `show_diff`.
-        let mut text = String::from_utf8(text.unwrap_or_default()).unwrap_or_default();
-        if crate::document::is_crlf(&text) {
-            text = text.replace("\r\n", "\n");
-        }
-        if text.ends_with('\n') {
-            text.pop();
-        }
+        let text = clean(text.unwrap_or_default());
         let mut doc = Document::empty();
         doc.text = Rope::from_str(&text);
         doc.path = Some(path.to_path_buf());
@@ -449,6 +599,83 @@ impl Editor {
     /// Shows two versions in this window. With the open file as the newer one, that
     /// has to be the file here.
     pub fn show_diff(&mut self, versions: Versions) {
+        if self.open_diff(versions) {
+            self.enter_versions();
+        }
+    }
+
+    /// Shows what a commit changed, or one file of it, while the Git page keeps the keys.
+    pub(crate) fn show_commit(
+        &mut self,
+        root: &Path,
+        id: &str,
+        title: &str,
+        parts: &Arc<Vec<Part>>,
+        file: Option<usize>,
+        more: usize,
+    ) {
+        let part = file.map(|n| &parts[n]);
+        let of = Some((id.to_string(), part.map(|p| p.change.path.clone())));
+        if self.diff_here() == Some(true) && self.diff.as_ref().is_some_and(|d| d.of == of) {
+            return;
+        }
+        let whole = part.is_none_or(|p| p.note.is_some());
+        let after = match part {
+            Some(p) => format!("{} at {id}", p.change.path),
+            None => format!("{id} {title}"),
+        };
+        let text = |t: fn(&Part) -> &Option<Vec<u8>>| part.filter(|_| !whole).and_then(|p| t(p).clone());
+        let opened = self.open_diff(Versions {
+            path: part.map_or(root.to_path_buf(), |p| root.join(&p.change.path)),
+            titles: [format!("before {id}"), after],
+            commit: None,
+            old: text(|p| &p.old),
+            new: New::Text(text(|p| &p.new)),
+        });
+        let Some(d) = self.diff.as_mut().filter(|_| opened) else {
+            return;
+        };
+        d.of = of;
+        if whole {
+            let mut all = All::new(parts.clone(), more);
+            if let Some(n) = file {
+                // One without lines to show: only why.
+                all.rows = vec![AllRow::Title(n), AllRow::Note(n)];
+                all.starts.clear();
+            }
+            d.all = Some(all);
+            d.at = None;
+        }
+        self.focus = Focus::Git;
+    }
+
+    /// Whether all of a commit, or one file of it, is what this window shows.
+    pub(crate) fn shows_commit(&self, id: &str) -> Option<bool> {
+        let (of, file) = self
+            .diff
+            .as_ref()
+            .filter(|_| self.diff_here() == Some(true))?
+            .of
+            .as_ref()?;
+        (of == id).then_some(file.is_none())
+    }
+
+    /// Gives two versions the keys, and the Git page's room when there is little.
+    pub(crate) fn enter_versions(&mut self) {
+        if self.diff_here().is_none() {
+            return;
+        }
+        if self.git_shown() && self.windows.focused_width() < ROOMY {
+            self.show_git(false);
+            if let Some(d) = self.diff.as_mut() {
+                d.hid_page = true;
+            }
+        }
+        self.focus = Focus::Editor;
+    }
+
+    /// Returns whether it was opened, and not only renewed or refused.
+    fn open_diff(&mut self, versions: Versions) -> bool {
         let Versions {
             path,
             titles,
@@ -458,19 +685,19 @@ impl Editor {
         } = versions;
         let asked = self.git_view.asked_at.take();
         let text = [Some(&old), if let New::Text(t) = &new { Some(t) } else { None }];
-        // Lines of it can be put back, so no char may be lost.
-        let odd = |t: &Vec<u8>| t.contains(&0) || std::str::from_utf8(t).is_err();
-        if text.into_iter().flatten().flatten().any(odd) {
+        if text.into_iter().flatten().flatten().any(|t| not_text(t)) {
             self.diff_failed();
-            return self.error("not UTF-8 text, so it can't be compared");
+            self.error("not UTF-8 text, so it can't be compared");
+            return false;
         }
         let live = matches!(new, New::Open);
         if live && self.diff_path().is_some_and(|p| crate::buffers::same_file(p, &path)) {
-            return self.renew_diff(&path, commit, old);
+            self.renew_diff(&path, commit, old);
+            return false;
         }
         if !live && self.focus != Focus::Git {
             // Gone from the page since: this would cover what is being done now.
-            return;
+            return false;
         }
         if live
             && !self
@@ -480,7 +707,7 @@ impl Editor {
                 .is_some_and(|p| crate::buffers::same_file(p, &path))
         {
             // Another file was opened while git was looking.
-            return;
+            return false;
         }
         let hid_page = self.diff.take().is_some_and(|d| d.hid_page);
         let old = self.make_side(&path, old);
@@ -503,6 +730,8 @@ impl Editor {
             new,
             titles,
             rows,
+            all: None,
+            of: None,
             version: self.doc.version,
             first: 0,
             top: self.view.top,
@@ -515,13 +744,6 @@ impl Editor {
             at: None,
             putting: None,
         });
-        if self.git_shown() && self.windows.focused_width() < ROOMY {
-            self.show_git(false);
-            if let Some(d) = self.diff.as_mut() {
-                d.hid_page = true;
-            }
-        }
-        self.focus = Focus::Editor;
         if live {
             self.view.top = self.view.top.min(self.last_line());
             if let Some(d) = self.diff.as_mut() {
@@ -538,6 +760,7 @@ impl Editor {
         } else if let Some(d) = self.diff.as_mut() {
             d.visit(0);
         }
+        true
     }
 
     /// The older side of the open comparison again, as git has it now.
@@ -721,14 +944,14 @@ impl Editor {
                 let below = d.first + d.lead();
                 let next = match at {
                     Some(i) => i + 1,
-                    None => d.rows.hunks.partition_point(|h| d.rows.span(*h).0 <= below),
+                    None => d.changes_before(below + 1),
                 };
-                d.visit(if next < d.rows.hunks.len() { next } else { 0 });
+                d.visit(if next < d.changes() { next } else { 0 });
             }
             'N' => {
                 let below = d.first + d.lead();
-                let at = at.unwrap_or_else(|| d.rows.hunks.partition_point(|h| d.rows.span(*h).0 < below));
-                d.visit(at.checked_sub(1).unwrap_or(d.rows.hunks.len().saturating_sub(1)));
+                let at = at.unwrap_or_else(|| d.changes_before(below));
+                d.visit(at.checked_sub(1).unwrap_or(d.changes().saturating_sub(1)));
             }
             ':' => {
                 d.at = at;
@@ -769,7 +992,8 @@ impl Editor {
 impl Diff {
     pub(crate) fn scroll(&mut self, by: isize) {
         // Until the last row is at the bottom.
-        let most = self.rows.rows.len().saturating_sub(self.height.max(1));
+        let count = self.all.as_ref().map_or(self.rows.rows.len(), |a| a.rows.len());
+        let most = count.saturating_sub(self.height.max(1));
         self.first = self.first.saturating_add_signed(by).min(most);
     }
 
@@ -778,10 +1002,30 @@ impl Diff {
         self.height / 4
     }
 
-    /// Goes to a change by its number.
+    fn changes(&self) -> usize {
+        self.all.as_ref().map_or(self.rows.hunks.len(), |a| a.starts.len())
+    }
+
+    /// The first row of a change.
+    fn start_of(&self, n: usize) -> Option<usize> {
+        match &self.all {
+            Some(a) => a.starts.get(n).copied(),
+            None => self.rows.hunks.get(n).map(|h| self.rows.span(*h).0),
+        }
+    }
+
+    /// How many changes start above a row.
+    fn changes_before(&self, row: usize) -> usize {
+        let above = |n: &usize| self.start_of(*n).is_some_and(|r| r < row);
+        (0..self.changes()).take_while(above).count()
+    }
+
+    /// Goes to a change by its number, while neither side can be edited.
     fn visit(&mut self, n: usize) {
         self.at = Some(n);
-        self.go_to(self.rows.hunks.get(n).copied());
+        if let Some(start) = self.start_of(n) {
+            self.first = start.saturating_sub(self.lead());
+        }
     }
 
     /// Scrolls by hand, which decides where the next jump starts.
@@ -794,7 +1038,7 @@ impl Diff {
     fn go_to(&mut self, hunk: Option<Hunk>) {
         let Some(h) = hunk else { return };
         let (start, end) = self.rows.span(h);
-        if self.new.is_some() || start < self.first || end > self.first + self.height {
+        if start < self.first || end > self.first + self.height {
             self.first = start.saturating_sub(self.lead());
         }
     }

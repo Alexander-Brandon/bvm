@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use bvm::config::Config;
-use bvm::diff::{New, Versions};
+use bvm::diff::{New, Part, Versions};
 use bvm::document::Document;
 use bvm::editor::Editor;
 use bvm::explorer::{Explorer, Focus};
@@ -94,7 +94,7 @@ fn the_page_lists_changes_and_commits() {
         "D gone.txt +",
         "? new.txt +",
         "Last commits",
-        "abc1234 First",
+        "▸ abc1234 First",
     ];
     assert_eq!(rows[..9], want);
     // The selection stays on its file when the list changes.
@@ -343,4 +343,141 @@ fn committing() {
     ed.run_action(Action::Named("plugins.toggle"));
     ed.run_ex("Commit x");
     assert!(message(&ed).starts_with("open the Git page first") && ed.git_view.wanted.is_none());
+}
+
+/// The first `n` rows of the main area, without what is only there to line up.
+fn main_area(ed: &mut Editor, n: u16) -> Vec<String> {
+    let buf = draw(ed);
+    let row = |y: u16| (0..50).map(|x| buf[(x, y)].symbol()).collect::<String>();
+    let words = |s: String| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    (0..n)
+        .map(|y| words(row(y).replace('╱', " ").replace('│', " │ ")))
+        .collect()
+}
+
+/// The page with a commit folded out: one file changed in two places, one new, one that
+/// isn't text and one only renamed.
+fn commit(name: &str) -> (Editor, Folder) {
+    let (mut ed, dir) = page(name);
+    ed.run_ex("set nonu nornu nodock");
+    let mut moved = file("to.txt", State::Renamed, false);
+    moved.from = Some("from.txt".into());
+    let files = vec![
+        file("long.txt", State::Modified, false),
+        file("made.txt", State::Added, false),
+        file("photo", State::Modified, false),
+        moved,
+    ];
+    ed.type_keys("G");
+    ed.git_answered(Answer::Files("abc1234".into(), Ok(files.clone())));
+    let old: String = (1..=30).map(|i| format!("{i}\n")).collect();
+    let new = old.replace("10\n", "ten\n").replace("25\n", "");
+    let bytes = |t: &str| Some(t.as_bytes().to_vec());
+    let texts = [
+        (bytes(&old), bytes(&new)),
+        (None, bytes("hello\n")),
+        (bytes("a\0b"), bytes("a\0c")),
+        (bytes("same\n"), bytes("same\n")),
+    ];
+    let parts = files.into_iter().zip(texts).map(|(c, t)| Part::new(c, Ok(t))).collect();
+    ed.git_answered(Answer::Commit("abc1234".into(), parts));
+    (ed, dir)
+}
+
+const WHOLE: [&str; 17] = [
+    "M long.txt",
+    "⋯",
+    "7 │ 7",
+    "8 │ 8",
+    "9 │ 9",
+    "10 │ ten",
+    "11 │ 11",
+    "12 │ 12",
+    "13 │ 13",
+    "⋯",
+    "22 │ 22",
+    "23 │ 23",
+    "24 │ 24",
+    "25 │",
+    "26 │ 26",
+    "27 │ 27",
+    "28 │ 28",
+];
+
+/// The main area's rows under the titles.
+fn under_titles(ed: &mut Editor, n: usize) -> Vec<String> {
+    let rows = main_area(ed, 19);
+    let at = rows
+        .iter()
+        .position(|r| r.contains("before abc1234"))
+        .expect("two versions");
+    rows[at + 1..].iter().take(n).cloned().collect()
+}
+
+#[test]
+fn a_commit_shows_all_its_files() {
+    let (mut ed, _dir) = commit("whole");
+    let rows = under_titles(&mut ed, 17);
+    assert_eq!(rows, WHOLE);
+    let list = panel(&mut ed);
+    let at = list.iter().position(|r| r == "▾ abc1234 First").unwrap();
+    assert_eq!(
+        list[at + 1..at + 5],
+        ["M long.txt", "A made.txt", "M photo", "R to.txt"]
+    );
+    // The page keeps the keys, until l goes over to scroll.
+    assert_eq!(ed.focus, Focus::Git);
+    ed.type_keys("l");
+    assert_eq!(ed.focus, Focus::Editor);
+    ed.type_keys("G");
+    let rows = under_titles(&mut ed, 17).join("\n");
+    let end = "⋯\n\nA made.txt\n│ hello\n\nM photo\nnot UTF-8 text\n\nR from.txt → to.txt\nonly its name changed";
+    assert!(rows.contains(end), "{rows}");
+    // Between the changes, round to the first.
+    ed.type_keys("gnnn");
+    assert!(under_titles(&mut ed, 17).contains(&"│ hello".to_string()));
+    ed.type_keys("n");
+    // With a quarter of the page above it.
+    assert_eq!(under_titles(&mut ed, 6), WHOLE[1..7]);
+}
+
+#[test]
+fn the_main_area_follows_the_selection() {
+    let (mut ed, _dir) = commit("follow");
+    ed.type_keys("j");
+    // One file is there from start to end.
+    let rows = under_titles(&mut ed, 17);
+    assert!(
+        rows.contains(&"10 │ ten".to_string()) && !rows.contains(&"⋯".to_string()),
+        "{rows:?}"
+    );
+    ed.type_keys("jj");
+    assert_eq!(under_titles(&mut ed, 2), ["M photo", "not UTF-8 text"]);
+    ed.type_keys("kkk");
+    assert_eq!(under_titles(&mut ed, 17), WHOLE);
+    assert_eq!(ed.focus, Focus::Git);
+    // Enter goes into a file, and Esc back to the list.
+    ed.type_keys("j<CR>");
+    assert_eq!(ed.focus, Focus::Editor);
+    draw(&mut ed);
+    ed.type_keys("<Esc>");
+    assert!(ed.git_shown() && ed.focus == Focus::Git);
+    // Closed: Enter on the commit shows it again, and then folds it.
+    ed.type_keys("k");
+    assert_eq!(under_titles(&mut ed, 17), WHOLE);
+    ed.type_keys("<CR>");
+    let text = main_area(&mut ed, 19).join("\n");
+    assert!(!text.contains("before abc1234"), "{text}");
+    assert!(panel(&mut ed).contains(&"▸ abc1234 First".to_string()));
+}
+
+#[test]
+fn a_commit_doesnt_cover_what_is_being_done() {
+    let (mut ed, _dir) = page("late");
+    let c = file("made.txt", State::Added, false);
+    ed.git_answered(Answer::Files("abc1234".into(), Ok(vec![c.clone()])));
+    ed.type_keys("G<Esc>");
+    let part = Part::new(c, Ok((None, Some(b"hello\n".to_vec()))));
+    ed.git_answered(Answer::Commit("abc1234".into(), vec![part]));
+    assert!(!main_area(&mut ed, 19).join("\n").contains("hello"));
 }

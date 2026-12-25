@@ -612,6 +612,19 @@ pub fn commit_versions(root: &Path, id: &str, file: &Change) -> Result<Versions,
     Ok((old, new))
 }
 
+/// Files of a commit read at the same time.
+const READERS: usize = 4;
+
+/// Each of `files` before and after a commit, in the same order.
+pub fn commit_contents(root: &Path, id: &str, files: &[Change]) -> Vec<Result<Versions, Problem>> {
+    let size = files.len().div_ceil(READERS).max(1);
+    let read = |some: &[Change]| -> Vec<_> { some.iter().map(|c| commit_versions(root, id, c)).collect() };
+    std::thread::scope(|s| {
+        let threads: Vec<_> = files.chunks(size).map(|some| s.spawn(move || read(some))).collect();
+        threads.into_iter().flat_map(|t| t.join().unwrap_or_default()).collect()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

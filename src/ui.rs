@@ -388,6 +388,11 @@ fn draw_versions(buf: &mut Buffer, ed: &mut Editor, mut area: Rect) {
     d.height = area.height as usize;
     d.scroll(0);
     let left = d.old.view.left;
+    if let Some(all) = &mut d.all {
+        draw_commit(buf, ed, all, (d.first, left), old_area, area);
+        ed.diff = Some(d);
+        return;
+    }
     let (old, new) = [true, false].map(|old| d.rows.side(old, d.first, d.height)).into();
     draw_side(buf, ed, &mut d.old, old_area, &old);
     if let Some(side) = &mut d.new {
@@ -395,6 +400,86 @@ fn draw_versions(buf: &mut Buffer, ed: &mut Editor, mut area: Rect) {
         draw_side(buf, ed, side, area, &new);
     }
     ed.diff = Some(d);
+}
+
+/// Draws the files of a commit under each other, from row `first`, on two sides.
+fn draw_commit(
+    buf: &mut Buffer,
+    ed: &mut Editor,
+    all: &mut diff::All,
+    (first, left): (usize, usize),
+    old_area: Rect,
+    new_area: Rect,
+) {
+    use diff::AllRow;
+    let line = Rect {
+        width: new_area.right() - old_area.x,
+        height: 1,
+        ..old_area
+    };
+    let width = line.width as usize;
+    let parts = all.parts.clone();
+    let shown: Vec<AllRow> = all
+        .rows
+        .iter()
+        .skip(first)
+        .take(new_area.height as usize)
+        .copied()
+        .collect();
+    let mut at = 0;
+    while at < shown.len() {
+        let y = old_area.y + at as u16;
+        let row = Rect { y, ..line };
+        let t = &ed.theme;
+        let dim = t.base.patch(t.ui("nontext"));
+        at += 1;
+        match shown[at - 1] {
+            AllRow::Line(n, from) => {
+                // The lines that follow it in the file, in one go.
+                let more = shown[at..].iter().zip(from + 1..);
+                let count = 1 + more.take_while(|(r, next)| **r == AllRow::Line(n, *next)).count();
+                at += count - 1;
+                let part = &parts[n];
+                let path = part.change.path.as_ref();
+                if all.sides[n].is_none() {
+                    let old = ed.make_side(path, part.old.clone());
+                    all.sides[n] = Some((old, ed.make_side(path, part.new.clone())));
+                }
+                let Some((old, new)) = &mut all.sides[n] else { continue };
+                for (side, area, is_old) in [(old, old_area, true), (new, new_area, false)] {
+                    side.view.left = left;
+                    let area = Rect {
+                        y,
+                        height: count as u16,
+                        ..area
+                    };
+                    draw_side(buf, ed, side, area, &part.side(is_old, from, count));
+                }
+            }
+            AllRow::Title(n) => {
+                let bar = t.base.patch(t.ui("statusline"));
+                fill(buf, row, bar);
+                let color = t.ui(parts[n].change.state.theme_key()).fg;
+                let style = color.map_or(bar, |c| bar.fg(c)).add_modifier(Modifier::BOLD);
+                buf.set_string(row.x, y, cut(&format!(" {}", parts[n].title()), width), style);
+            }
+            AllRow::Note(n) => {
+                fill(buf, row, t.base);
+                let note = parts[n].note.as_deref().unwrap_or_default();
+                buf.set_string(row.x, y, cut(&format!("   {note}"), width), dim);
+            }
+            AllRow::Gap => {
+                fill(buf, row, t.base);
+                buf.set_string(row.x, y, cut("  ⋯", width), dim);
+            }
+            AllRow::Blank => fill(buf, row, t.base),
+            AllRow::More(n) => {
+                fill(buf, row, t.base);
+                let text = format!(" {n} more files: Enter on one in the list shows it");
+                buf.set_string(row.x, y, cut(&text, width), dim);
+            }
+        }
+    }
 }
 
 /// Draws one version that can't be edited, `rows` saying which line goes where.
@@ -1116,7 +1201,10 @@ fn draw_git(buf: &mut Buffer, ed: &mut Editor, rect: Rect, side: Rule) -> Option
                 let style = base.patch(t.ui(c.state.theme_key()));
                 (format!("{} {name}", c.state.letter()), style, folder)
             }
-            Row::Commit { id, title } => (id.clone(), dim, title.as_str()),
+            Row::Commit { id, title } => {
+                let fold = if v.is_unfolded(id) { "▾" } else { "▸" };
+                (format!("{fold} {id}"), dim, title.as_str())
+            }
             Row::CommitFile(c) => {
                 let (folder, name) = c.path.rsplit_once('/').unwrap_or(("", &c.path));
                 let style = base.patch(t.ui(c.state.theme_key()));

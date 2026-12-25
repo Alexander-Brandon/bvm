@@ -90,7 +90,11 @@ a language server client, TOML config and themes, and a small dependency tree.
   asking, `R` reads the list again, and Esc or `q` hides it. See Sessions under Configuration.
 - **Git page:** `:Git`, `git.toggle` (`<leader>G`) or the dock's `G` shows the branch, the
   changed files, staged ones first, and the last commits. `j` and `k` move, Enter or a double
-  click opens a file beside its last commit or lists a commit's files, `R` looks again, and Esc or `q` hides it. The file tree and `:Explore`
+  click opens a file beside its last commit, `R` looks again, and Esc or `q` hides it. On a
+  commit they fold out the files it changed, and the main area shows all its changes, file
+  after file. Moving to one of the files shows only that one, and back on the commit all of
+  them again. `l`, or Enter on a file, goes into the main area to scroll there, and Enter
+  on the commit folds it again. The file tree and `:Explore`
   colour changed files and put a letter beside them: `M` modified, `A` added, `D` deleted,
   `R` renamed, `U` in conflict, `?` not in git yet. A folder with changes inside has a `•`.
   On the page, `s` or a click on `+` or `-` stages or unstages a file, or all of them on a

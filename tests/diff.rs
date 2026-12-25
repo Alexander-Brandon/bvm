@@ -455,7 +455,7 @@ fn a_file_of_a_commit() {
     ));
     let buf = draw(&mut ed);
     let text: String = buf.content.iter().map(|c| c.symbol()).collect();
-    assert!(text.contains("abc1234 First") && text.contains("  M f.txt src") && text.contains("  A n.txt"));
+    assert!(text.contains("▾ abc1234 First") && text.contains("  M f.txt src") && text.contains("  A n.txt"));
     let old: String = (1..=40).map(|i| format!("{i}\n")).collect();
     let versions = Versions {
         path: f.0.clone(),

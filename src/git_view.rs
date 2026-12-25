@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::diff::{New, Versions};
+use crate::diff::{New, Part, Versions};
 use crate::editor::Editor;
 use crate::explorer::Focus;
 use crate::git::{Change, Do, Problem, State, Status};
@@ -17,6 +17,8 @@ use crate::keys::{self, ctrl};
 
 /// How often to look again, for changes made outside bvm.
 const EVERY: Duration = Duration::from_secs(5);
+/// Files of a commit that are shown together.
+const TOGETHER: usize = 200;
 
 /// What a look at a folder came back with.
 pub struct Looked {
@@ -29,6 +31,8 @@ pub enum Answer {
     Looked(Looked),
     /// The files of a commit, by its id.
     Files(String, Result<Vec<Change>, Problem>),
+    /// What a commit did to its files, or to the first of them.
+    Commit(String, Vec<Part>),
     Versions(Result<Versions, Problem>),
     /// A change was made, or not.
     Did(Do, Result<(), Problem>),
@@ -80,6 +84,8 @@ pub struct GitView {
     pub(crate) mark_x: u16,
     /// The commit whose files are listed.
     unfolded: Option<(String, Vec<Change>)>,
+    /// What it did to them, once git has said.
+    parts: Option<Arc<Vec<Part>>>,
     /// The document, its version and the cursor when a comparison was asked for.
     pub(crate) asked_at: Option<(u64, u64, usize)>,
     notify: Option<Notify>,
@@ -93,6 +99,10 @@ impl GitView {
 
     pub fn status(&self) -> Option<&Status> {
         self.found.as_ref()?.as_ref().ok()
+    }
+
+    pub(crate) fn is_unfolded(&self, id: &str) -> bool {
+        self.unfolded.as_ref().is_some_and(|(open, _)| open == id)
     }
 
     fn lay_out(&mut self) {
@@ -236,8 +246,24 @@ impl Editor {
         match answer {
             Answer::Looked(l) => self.git_looked(l),
             Answer::Files(id, Ok(files)) => {
-                self.git_view.unfolded = Some((id, files));
+                self.git_view.unfolded = Some((id.clone(), files.clone()));
+                self.git_view.parts = None;
                 self.git_view.lay_out();
+                let Some(root) = self.git_view.status().map(|s| s.root.clone()) else {
+                    return;
+                };
+                self.ask_git(move || {
+                    let files = &files[..files.len().min(TOGETHER)];
+                    let read = crate::git::commit_contents(&root, &id, files);
+                    let parts = files.iter().cloned().zip(read).map(|(c, v)| Part::new(c, v));
+                    Answer::Commit(id, parts.collect())
+                });
+            }
+            Answer::Commit(id, parts) => {
+                if self.git_view.is_unfolded(&id) {
+                    self.git_view.parts = Some(Arc::new(parts));
+                    self.follow_commit();
+                }
             }
             Answer::Versions(Ok(v)) => self.show_diff(v),
             Answer::Did(what, Ok(())) => self.git_did(what),
@@ -326,12 +352,44 @@ impl Editor {
             's' => return self.stage_row(),
             'd' => return self.ask_discard(),
             'c' => return self.type_commit(),
+            'l' | keys::RIGHT => {
+                if self.diff_here() == Some(true) {
+                    self.enter_versions();
+                }
+                return;
+            }
             '\n' | keys::ENTER => return self.open_git_row(),
             ':' => return self.command_key(c),
             'q' | keys::ESC => return self.show_git(false),
             _ => return,
         }
         .min(last);
+        self.follow_commit();
+    }
+
+    /// Shows what is selected of the commit that is folded out: all of it on its own
+    /// row, or one file.
+    fn follow_commit(&mut self) {
+        let v = &self.git_view;
+        let (Some(s), Some(parts), Some((open, files))) = (v.status(), &v.parts, &v.unfolded) else {
+            return;
+        };
+        if self.focus != Focus::Git {
+            return;
+        }
+        let file = match v.rows.get(v.selected) {
+            Some(Row::Commit { id, .. }) if id == open => None,
+            Some(Row::CommitFile(c)) => match parts.iter().position(|p| p.change == *c) {
+                Some(n) => Some(n),
+                // Past those read. Enter asks for it.
+                None => return,
+            },
+            _ => return,
+        };
+        let title = s.commits.iter().find(|c| c.id == *open).map(|c| c.title.clone());
+        let more = files.len().saturating_sub(parts.len());
+        let (root, id, parts) = (s.root.clone(), open.clone(), parts.clone());
+        self.show_commit(&root, &id, &title.unwrap_or_default(), &parts, file, more);
     }
 
     fn open_git_row(&mut self) {
@@ -349,8 +407,16 @@ impl Editor {
             Row::File(c) => c.clone(),
             Row::Commit { id, .. } => {
                 let id = id.clone();
-                if v.unfolded.as_ref().is_some_and(|(open, _)| *open == id) {
-                    v.unfolded = None;
+                if v.is_unfolded(&id) {
+                    if v.parts.is_some() && self.shows_commit(&id) != Some(true) {
+                        // Closed since, or another file is in front.
+                        return self.follow_commit();
+                    }
+                    if self.shows_commit(&id).is_some() {
+                        self.close_diff();
+                    }
+                    let v = &mut self.git_view;
+                    (v.unfolded, v.parts) = (None, None);
                     return v.lay_out();
                 }
                 return self.ask_git(move || {
@@ -362,6 +428,10 @@ impl Editor {
                 let (Some((id, _)), c) = (v.unfolded.clone(), c.clone()) else {
                     return;
                 };
+                if v.parts.iter().any(|p| p.iter().any(|p| p.change == c)) {
+                    self.follow_commit();
+                    return self.enter_versions();
+                }
                 return self.ask_git(move || {
                     let versions = crate::git::commit_versions(&root, &id, &c);
                     Answer::Versions(versions.map(|(old, new)| Versions {
@@ -574,6 +644,8 @@ impl Editor {
                 }
             } else if clicks == 2 {
                 self.open_git_row();
+            } else {
+                self.follow_commit();
             }
         }
     }
