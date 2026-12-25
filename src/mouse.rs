@@ -508,7 +508,20 @@ impl Editor {
     fn click_text(&mut self, window: u32, area: Rect, gutter: u16, at: Position, clicks: u8, held: KeyModifiers) {
         self.mouse.hold = true;
         // Terminals don't report Cmd with a click.
-        let definition = held.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        let both = KeyModifiers::CONTROL | KeyModifiers::ALT;
+        if held.contains(both) {
+            let pos = self.text_at(area, gutter, at);
+            return self.cursor_step(false, |ed| ed.click_cursor(pos));
+        }
+        if self.choosing() {
+            // It moves the one that was picked.
+            let pos = self.text_at(area, gutter, at);
+            return self.cursor_step(false, |ed| ed.set_cursor(pos));
+        }
+        if self.many_cursors() {
+            self.cursor_step(false, |ed| ed.clear_cursors());
+        }
+        let definition = held.intersects(both);
         if definition {
             self.leave_mode();
             self.settle_style();

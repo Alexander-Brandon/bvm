@@ -1486,6 +1486,10 @@ impl Editor {
 
     /// `clipboard.copy`, `clipboard.cut` and `clipboard.paste`.
     pub(crate) fn clipboard_action(&mut self, name: &str) {
+        let text = !self.listing_active() && !self.search_active() && self.ide.menu.is_none();
+        if self.fans_out() && text && !matches!(self.mode, Mode::CmdLine { .. }) {
+            return self.everywhere(|ed| ed.clipboard_action(name));
+        }
         if name == "clipboard.paste" {
             let Some(reg) = self.regs.get('+') else {
                 return self.error("The clipboard is empty");
@@ -1564,38 +1568,39 @@ impl Editor {
     // ---- Visual mode -----------------------------------------------------------
 
     pub(crate) fn visual_region(&self, kind: VisualKind) -> Region {
-        let (a, b) = if self.anchor <= self.cursor {
-            (self.anchor, self.cursor)
-        } else {
-            (self.cursor, self.anchor)
-        };
+        self.region_between(kind, self.anchor, self.cursor, self.want_col)
+    }
+
+    /// What is selected from `anchor` to `cursor`, whose remembered column is `want_col`.
+    pub(crate) fn region_between(&self, kind: VisualKind, anchor: usize, cursor: usize, want_col: usize) -> Region {
+        let (a, b) = (anchor.min(cursor), anchor.max(cursor));
         match kind {
             VisualKind::Char => {
                 let mut e = (b + 1).min(self.doc.text.len_chars());
-                if self.want_col == usize::MAX && self.doc.line_of(b) < self.last_line() {
+                if want_col == usize::MAX && self.doc.line_of(b) < self.last_line() {
                     e = self.line_end(self.doc.line_of(b)) + 1;
                 }
                 Region::Chars(a, e)
             }
             VisualKind::Line => Region::Lines(self.doc.line_of(a), self.doc.line_of(b)),
             VisualKind::Block => {
-                let (la, lc) = (self.doc.line_of(self.anchor), self.line());
-                let va = self.display_col(la, self.col_of(self.anchor));
+                let (la, lc) = (self.doc.line_of(anchor), self.doc.line_of(cursor));
+                let va = self.display_col(la, self.col_of(anchor));
                 // On a line shorter than the remembered column, the block still
                 // reaches that column.
-                let (vc, vc_end) = if self.want_col != usize::MAX && self.want_col >= self.display_end(self.cursor) {
-                    (self.want_col, self.want_col + 1)
+                let (vc, vc_end) = if want_col != usize::MAX && want_col >= self.display_end(cursor) {
+                    (want_col, want_col + 1)
                 } else {
-                    (self.display_col(lc, self.col()), self.display_end(self.cursor))
+                    (self.display_col(lc, self.col_of(cursor)), self.display_end(cursor))
                 };
                 let left = va.min(vc);
-                let right = self.display_end(self.anchor).max(vc_end);
+                let right = self.display_end(anchor).max(vc_end);
                 Region::Block {
                     first: la.min(lc),
                     last: la.max(lc),
                     left,
                     right,
-                    to_end: self.want_col == usize::MAX,
+                    to_end: want_col == usize::MAX,
                 }
             }
         }

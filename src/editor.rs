@@ -189,6 +189,8 @@ pub struct Editor {
     pub message: Option<Message>,
     pub view: View,
     pub mouse: crate::mouse::Mouse,
+    /// The cursors besides this one (see [`crate::cursors`]).
+    pub(crate) cursors: crate::cursors::Cursors,
     /// The mouse style's selection (see [`crate::gui`]), whether the style was
     /// on when last looked at, and the line last copied with nothing selected.
     pub(crate) select: Option<crate::gui::Select>,
@@ -232,7 +234,7 @@ pub struct Editor {
     /// What the pending keys mean on their own: a plugin's motion that a
     /// longer key could still extend. Enter runs it; a key that extends
     /// nothing runs it and then itself.
-    grammar_fallback: Option<grammar::Cmd>,
+    pub(crate) grammar_fallback: Option<grammar::Cmd>,
     /// Above zero while feeding keys from a binding, so they aren't bound again.
     noremap: usize,
     /// Set by the config.reload action; the main loop reloads and clears it.
@@ -328,6 +330,7 @@ impl Editor {
             resizing: false,
             view: View::default(),
             mouse: Default::default(),
+            cursors: Default::default(),
             select: None,
             gui_on: false,
             copied_line: None,
@@ -741,6 +744,13 @@ impl Editor {
         if self.theme_typing() {
             return self.paste_color(&text);
         }
+        if self.fans_out() && !matches!(self.mode, Mode::CmdLine { .. }) && !self.listing_active() {
+            self.message = None;
+            return self.everywhere(|ed| {
+                let text = ed.own_part(&text);
+                ed.handle_paste(&text);
+            });
+        }
         match self.mode {
             Mode::Insert if self.gui() => {
                 if !self.listing_active() {
@@ -792,6 +802,7 @@ impl Editor {
                 if stops {
                     let (reg, keys) = (*reg, std::mem::take(keys));
                     self.recording = None;
+                    self.cursors.set_macro(reg, &keys);
                     self.regs.set_macro(reg, keys);
                     return;
                 }
@@ -1060,6 +1071,7 @@ impl Editor {
                 Some(Builtin::FileTree) => self.filetree_action(name),
                 Some(Builtin::Window) => self.window_action(name),
                 Some(Builtin::Resize) => self.resize_action(name),
+                Some(Builtin::Cursor) => self.cursor_action(name),
                 Some(Builtin::Clipboard) => self.clipboard_action(name),
                 Some(Builtin::Search) => self.search_action(name),
                 Some(Builtin::Plugins) => self.toggle_plugins(),
@@ -1113,13 +1125,16 @@ impl Editor {
         if self.search_active() {
             return; // No meaning there, and not a key for the file.
         }
-        if gui {
-            return self.gui_key(c);
-        }
         // In a comparison these are for its changes. A macro or `:norm` still indents.
         if ready && matches!(c, '>' | '<') && self.replaying == 0 && self.steps_changes() {
             self.message = None;
             return self.step_change(c);
+        }
+        if self.cursors_key(c) {
+            return;
+        }
+        if gui {
+            return self.gui_key(c);
         }
         match self.mode {
             Mode::Normal | Mode::Visual(_) => self.command_key(c),
@@ -1365,7 +1380,7 @@ impl Editor {
     }
 
     pub(crate) fn insert_key(&mut self, c: char) {
-        let live = self.replaying == 0 && !self.repeating && self.insert_pending.is_none();
+        let live = self.replaying == 0 && !self.repeating && self.insert_pending.is_none() && !self.fanning();
         if live && self.mode == Mode::Insert && self.completion_key(c) {
             return;
         }
@@ -1740,7 +1755,7 @@ impl Editor {
         self.wild = None;
     }
 
-    fn cmdline_key(&mut self, c: char) {
+    pub(crate) fn cmdline_key(&mut self, c: char) {
         // The document goes back to how it was before any key is handled.
         self.end_sub_preview();
         let Mode::CmdLine { kind, text } = &mut self.mode else {

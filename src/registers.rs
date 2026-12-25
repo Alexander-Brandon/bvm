@@ -1,8 +1,10 @@
 //! Registers, and the rules for which ones a yank or delete fills.
 
+use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::io::Write;
 use std::process::{Command, Stdio};
+use std::rc::Rc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RegKind {
@@ -28,9 +30,29 @@ impl Register {
     }
 }
 
-#[derive(Default)]
+/// The system clipboard while a key runs for each of several cursors: read once, and
+/// not written until all are done.
+#[derive(Debug)]
+pub struct Clip {
+    system: OnceCell<Option<Register>>,
+    /// What they all copied last. While the clipboard still has that, each pastes its
+    /// own part.
+    joined: Option<String>,
+}
+
+impl Clip {
+    pub fn new(joined: Option<String>) -> Clip {
+        Clip {
+            system: OnceCell::new(),
+            joined,
+        }
+    }
+}
+
+/// Cheap to clone, as each of several cursors has its own.
+#[derive(Debug, Clone, Default)]
 pub struct Registers {
-    named: HashMap<char, Register>,
+    named: HashMap<char, Rc<Register>>,
     /// Register the unnamed register `"` currently points at.
     unnamed: Option<char>,
     pub last_search: Option<String>,
@@ -44,7 +66,10 @@ pub struct Registers {
     /// 'clipboard' has `osc52`: copy by asking the terminal, which works over ssh.
     pub osc52: bool,
     /// What was last copied out, so reading the same text back keeps its kind (lines, block).
-    last_copied: Option<Register>,
+    last_copied: Option<Rc<Register>>,
+    /// Set while a key runs for each of several cursors, and whether this one copied.
+    pub(crate) many: Option<Rc<Clip>>,
+    pub(crate) copied: bool,
 }
 
 impl Registers {
@@ -52,22 +77,45 @@ impl Registers {
         let read_only = |s: &Option<String>| s.clone().map(|t| Register::new(t, RegKind::Char));
         match name {
             '"' if self.unnamed_plus => self.get('+'),
-            '"' => self.unnamed.and_then(|r| self.named.get(&r).cloned()),
+            '"' => self.unnamed.and_then(|r| self.own(r)),
             '/' => read_only(&self.last_search),
             '.' => read_only(&self.last_inserted),
             ':' => read_only(&self.last_command),
             '%' => read_only(&self.file_name),
             '_' => None,
+            '+' | '*' if self.use_clipboard && self.many.is_some() => {
+                let clip = self.many.as_ref()?;
+                let system = clip.system.get_or_init(clipboard_get).clone();
+                let own = self.own_copy();
+                match system {
+                    Some(s) if clip.joined.as_deref().map(|t| t.trim_end_matches('\n')) != Some(s.text.as_str()) => {
+                        match &self.last_copied {
+                            Some(last) if last.text == s.text => Some((**last).clone()),
+                            _ => Some(s),
+                        }
+                    }
+                    s => own.or(s),
+                }
+            }
             '+' | '*' if self.use_clipboard => match clipboard_get() {
                 Some(r) => match &self.last_copied {
-                    Some(last) if last.text == r.text => Some(last.clone()),
+                    Some(last) if last.text == r.text => Some((**last).clone()),
                     _ => Some(r),
                 },
-                None => self.named.get(&'+').cloned(),
+                None => self.own('+'),
             },
-            '*' => self.named.get(&'+').cloned(),
-            c => self.named.get(&c.to_ascii_lowercase()).cloned(),
+            '*' => self.own('+'),
+            c => self.own(c.to_ascii_lowercase()),
         }
+    }
+
+    fn own(&self, name: char) -> Option<Register> {
+        self.named.get(&name).map(|r| (**r).clone())
+    }
+
+    /// What was last copied here, whatever the system clipboard has.
+    pub(crate) fn own_copy(&self) -> Option<Register> {
+        self.own('+')
     }
 
     pub fn valid_name(c: char) -> bool {
@@ -80,12 +128,12 @@ impl Registers {
             let lower = name.to_ascii_lowercase();
             let merged = match self.named.remove(&lower) {
                 Some(old) if old.kind == RegKind::Char && reg.kind == RegKind::Char => {
-                    Register::new(old.text + &reg.text, RegKind::Char)
+                    Register::new(old.text.clone() + &reg.text, RegKind::Char)
                 }
                 Some(old) => Register::new(format!("{}\n{}", old.text, reg.text), RegKind::Line),
                 None => reg,
             };
-            self.named.insert(lower, merged);
+            self.named.insert(lower, Rc::new(merged));
             self.unnamed = Some(lower);
             return;
         }
@@ -93,7 +141,7 @@ impl Registers {
         if name == '+' {
             self.copy_out(&reg);
         }
-        self.named.insert(name, reg);
+        self.named.insert(name, Rc::new(reg));
         self.unnamed = Some(name);
     }
 
@@ -108,7 +156,11 @@ impl Registers {
         self.unnamed = unnamed;
     }
 
-    fn copy_out(&mut self, reg: &Register) {
+    pub(crate) fn copy_out(&mut self, reg: &Register) {
+        if self.many.is_some() {
+            self.copied = true;
+            return;
+        }
         if !self.use_clipboard {
             return;
         }
@@ -117,13 +169,13 @@ impl Registers {
         } else {
             clipboard_set(reg);
         }
-        self.last_copied = Some(reg.clone());
+        self.last_copied = Some(Rc::new(reg.clone()));
     }
 
     /// With `unnamedplus`, a yank or delete to no register also fills `+`.
     fn also_plus(&mut self, name: Option<char>, reg: &Register) {
         if self.unnamed_plus && matches!(name, None | Some('"')) {
-            self.named.insert('+', reg.clone());
+            self.named.insert('+', Rc::new(reg.clone()));
             self.copy_out(reg);
         }
     }

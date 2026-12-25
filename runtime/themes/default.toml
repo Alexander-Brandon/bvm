@@ -40,6 +40,7 @@ linenr = "mist"
 "linenr.current" = { fg = "lilac", bold = true }
 nontext = "mist"
 selection = { bg = "slate" }
+"cursor.other" = { bg = "frost", fg = "night" }
 search = { bg = "search_bg", fg = "snow" }
 "search.current" = { bg = "match_bg", fg = "night" }
 substitute = { bg = "match_bg", fg = "night" }

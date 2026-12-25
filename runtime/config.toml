@@ -140,6 +140,18 @@ grt = "lsp.type_definition"
 "<leader>D" = { do = "diff.toggle", name = "Compare with last commit" }
 "<leader>cu" = { do = "diff.put_back", name = "Put change back" }
 
+# Several cursors, under <leader>c: each key you press then happens at all of them.
+# <leader>c. and c, start Caret mode, with one picked: moving then moves only that one, x removes it, u undoes that, Esc is done.
+"<leader>c" = { name = "Cursors" }
+"<leader>ca" = { do = "cursor.up", name = "Add above" }
+"<leader>cb" = { do = "cursor.down", name = "Add below" }
+"<leader>cd" = { do = "cursor.next_match", name = "Select word, then add next match" }
+"<leader>cD" = { do = "cursor.all_matches", name = "Add at every match" }
+"<leader>c." = { do = "cursor.next", name = "Pick next" }
+"<leader>c," = { do = "cursor.prev", name = "Pick previous" }
+"<leader>cx" = { do = "cursor.remove", name = "Remove this one" }
+"<leader>cz" = { do = "cursor.undo", name = "Undo the last cursor change" }
+
 # The control panel's pages, and the dock.
 "<leader>t" = { do = "filetree.toggle", name = "File tree" }
 "<leader>G" = { do = "git.toggle", name = "Git" }
@@ -187,6 +199,14 @@ grt = "lsp.type_definition"
 # Keys while text is selected.
 [keys.visual]
 "<leader>em" = { do = "lsp.format", name = "Format" }
+"<leader>c" = { name = "Cursors" }
+"<leader>cd" = { do = "cursor.next_match", name = "Add next match" }
+"<leader>cD" = { do = "cursor.all_matches", name = "Add at every match" }
+"<leader>cl" = { do = "cursor.lines", name = "One on each line" }
+"<leader>c." = { do = "cursor.next", name = "Pick next" }
+"<leader>c," = { do = "cursor.prev", name = "Pick previous" }
+"<leader>cx" = { do = "cursor.remove", name = "Remove this one" }
+"<leader>cz" = { do = "cursor.undo", name = "Undo the last cursor change" }
 gra = "lsp.code_action"
 
 # Keys while typing. Completion keys are built in: Tab and Shift-Tab move, Enter accepts, Ctrl-e
@@ -216,6 +236,8 @@ gra = "lsp.code_action"
 "<Cmd-S-j>" = "pane.smaller"
 "<Cmd-S-h>" = "agent.line_left"    # move the line beside the agent pane
 "<Cmd-S-l>" = "agent.line_right"
+"<Cmd-M-Up>" = "cursor.up"         # one more cursor on the line above, or below
+"<Cmd-M-Down>" = "cursor.down"
 
 # Keys for inside the terminal and agent panes only. All others go to the program there,
 # but for the Ctrl-h, j, k and l above when there is something that way.

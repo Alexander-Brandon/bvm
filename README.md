@@ -197,6 +197,29 @@ a language server client, TOML config and themes, and a small dependency tree.
 
   In both styles `Ctrl`-click or `Alt`-click goes to a definition; terminals don't
   report Cmd with a click. Bindings for the mouse style go in `[keys.mouse]`.
+- **Several cursors:** each key happens at every cursor, in both styles: typing, deleting,
+  commands, selections, completion, copy and paste.
+  - *Adding:* `<leader>ca` and `<leader>cb` (or `Cmd-Alt-Up` and `Cmd-Alt-Down`) add one on
+    the line above or below. `<leader>cd` selects the word, then adds one at its next match
+    each time; `<leader>cD` adds one at every match. With part of a line selected, they look
+    for that. `<leader>cl` puts one on each selected line. `Ctrl-Alt`-click adds one.
+  - *Caret mode*, for moving and removing one: `<leader>c.` and `<leader>c,` start it with
+    the next or previous one picked. Movement keys, or a click, then move only that one; `.` and `,` pick another, `x`
+    removes it, and `Esc` is done. Any other command ends it too, and happens at all.
+    `<leader>cx`, or `Ctrl-Alt`-click on one, removes it right away. Meanwhile the status
+    line has `CARET 2 of 5` in another colour, and the other cursors are fainter.
+  - *Undoing that:* `<leader>cz`, or `u` in Caret mode, takes back the last cursor
+    added, moved by itself or removed, and also an `Esc` that dropped them all. The text
+    stays as it is; an edit starts this afresh.
+  - `Esc` goes back to one cursor; in Insert or Visual mode it first leaves that at all.
+  - A change at all of them is one undo step, and undo puts the cursors back. Each pastes
+    what it copied itself.
+  - `:` commands run once, and cursors that meet become one. The status line has their
+    number.
+
+  The mouse style has `Cmd-D`, `Shift-Cmd-D` and `Cmd-L` for the matches and lines, and
+  `Cmd-.` and `Cmd-,` for Caret mode. The `<leader>` keys come from the default config; a config
+  made before needs its `cursor.*` lines. A theme can set `"cursor.other"`.
 - **Cmd keys (macOS):** in both styles `Cmd-S` saves, `Cmd-Z` and `Shift-Cmd-Z` undo and
   redo, `Cmd-X` cuts and `Cmd-V` pastes. The mouse style also takes Cmd for its other
   letters, and with the arrows for the ends of the line and the file. This needs a
@@ -589,6 +612,7 @@ Undo history and global marks live in `$XDG_STATE_HOME/bvm` (default `~/.local/s
 | `src/page_view.rs` | The control panel's pages that belong to plugins |
 | `src/panel.rs` | The control panel and the dock: where they go, positions kept from dragging |
 | `src/gui.rs` | The mouse editing style: its keys, selection and clipboard |
+| `src/cursors.rs` | More than one cursor: running each key for all of them |
 | `src/pointer.rs` | Its problems beside the pointer, and the right-click menu |
 | `src/mouse.rs` | Clicks, dragging and the wheel; asking the terminal for mouse events |
 | `src/buffers.rs` | Files in the background, files changed on disk, the jump list, the buffer list |

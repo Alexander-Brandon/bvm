@@ -50,6 +50,8 @@ pub enum Builtin {
     FileTree,
     /// Shows the file on the tab at this place, from 1 (see [`crate::buffers`]).
     Tab(usize),
+    /// More cursors (see `cursors.rs`).
+    Cursor,
     /// Copy, cut and paste with the system clipboard.
     Clipboard,
     /// The control panel's search (see [`crate::search`]).
@@ -132,6 +134,16 @@ pub const ACTIONS: &[(&str, Builtin)] = &[
     ("diagnostic.prev", Builtin::Ide),
     ("diagnostic.float", Builtin::Ide),
     ("diagnostic.list", Builtin::Ide),
+    ("cursor.next_match", Builtin::Cursor),
+    ("cursor.all_matches", Builtin::Cursor),
+    ("cursor.lines", Builtin::Cursor),
+    ("cursor.up", Builtin::Cursor),
+    ("cursor.down", Builtin::Cursor),
+    ("cursor.next", Builtin::Cursor),
+    ("cursor.prev", Builtin::Cursor),
+    ("cursor.remove", Builtin::Cursor),
+    ("cursor.undo", Builtin::Cursor),
+    ("cursor.clear", Builtin::Cursor),
     ("clipboard.copy", Builtin::Clipboard),
     ("clipboard.cut", Builtin::Clipboard),
     ("clipboard.paste", Builtin::Clipboard),
@@ -206,6 +218,8 @@ pub const GLOBAL_KEYS: &[(&str, &str)] = &[
     ("<Cmd-S-j>", "pane.smaller"),
     ("<Cmd-S-h>", "agent.line_left"),
     ("<Cmd-S-l>", "agent.line_right"),
+    ("<Cmd-M-Up>", "cursor.up"),
+    ("<Cmd-M-Down>", "cursor.down"),
 ];
 pub const PANE_KEYS: &[(&str, &str)] = &[
     ("<Cmd-Up>", "pane.leave"),

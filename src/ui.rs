@@ -1912,6 +1912,18 @@ fn draw_text(
         Mode::Visual(kind) => Some(ed.visual_region(kind)),
         _ => ed.selection().map(|(s, e)| Region::Chars(s, e)),
     };
+    let (carets, mut selections) = if shown.cursor {
+        ed.carets_shown()
+    } else {
+        Default::default()
+    };
+    selections.extend(selection);
+    // While one is picked the others are fainter.
+    let caret_key = if ed.choosing() { "selection" } else { "cursor.other" };
+    // A theme without its own style for them has them in reverse, like the terminal's.
+    let caret = Some(t.ui(caret_key))
+        .filter(|s| *s != Style::default())
+        .unwrap_or(Style::new().add_modifier(Modifier::REVERSED));
     // While a `:s` is previewed, only what it changes is marked.
     let search = match (&ed.search, ed.hl_search && ed.opts.hlsearch && ed.sub_spans.is_empty()) {
         (Some((p, _)), true) => ed.compile(p, true).ok(),
@@ -2007,18 +2019,18 @@ fn draw_text(
             let i = ed.sub_spans.partition_point(|s| s.1 <= pos);
             ed.sub_spans.get(i).is_some_and(|s| s.0 <= pos)
         };
-        let in_selection = |c: usize, vcol: usize| match selection {
-            Some(Region::Chars(s, e)) => ls + c >= s && ls + c < e,
-            Some(Region::Lines(a, b)) => line >= a && line <= b,
-            Some(Region::Block {
+        let in_region = |r: &Region, c: usize, vcol: usize| match *r {
+            Region::Chars(s, e) => ls + c >= s && ls + c < e,
+            Region::Lines(a, b) => line >= a && line <= b,
+            Region::Block {
                 first,
                 last,
                 left,
                 right,
                 to_end,
-            }) => line >= first && line <= last && vcol >= left && (to_end || vcol < right),
-            None => false,
+            } => line >= first && line <= last && vcol >= left && (to_end || vcol < right),
         };
+        let in_selection = |c: usize, vcol: usize| selections.iter().any(|r| in_region(r, c, vcol));
         let line_base = if on_cursor_line {
             t.base.patch(cursorline)
         } else {
@@ -2084,6 +2096,13 @@ fn draw_text(
             }
             col = end;
         }
+        for p in carets.iter().filter(|p| (ls..=le).contains(*p)) {
+            let at = ed.display_col(line, p - ls);
+            if (left..right).contains(&at) {
+                let x = area.x + gutter + (at - left) as u16;
+                buf.set_style(Rect::new(x, y, 1, 1), caret);
+            }
+        }
         // Virtual text: two columns past the line's end, cut at the edge.
         if let (false, Some(pieces)) = (cut, virtual_text.get(&line)) {
             let mut at = text_end + 2;
@@ -2146,6 +2165,7 @@ fn draw_status(buf: &mut Buffer, ed: &Editor, area: Rect) {
     }
     let t = &ed.theme;
     let mode_key = match ed.mode {
+        _ if ed.choosing() => "statusline.command",
         Mode::Normal => "statusline.normal",
         Mode::Insert => "statusline.insert",
         Mode::Replace => "statusline.replace",
@@ -2161,7 +2181,11 @@ fn draw_status(buf: &mut Buffer, ed: &Editor, area: Rect) {
         Mode::Insert if ed.gui() => "EDIT",
         _ => ed.mode.label(),
     };
-    let mode = format!(" {label} ");
+    let mode = match ed.cursor_count() {
+        1 => format!(" {label} "),
+        n if ed.choosing() => format!(" CARET {} of {n} ", ed.cursor_number()),
+        n => format!(" {label}  {n} cursors "),
+    };
     let after_mode = buf
         .set_stringn(area.x, area.y, &mode, area.width as usize, base.patch(t.ui(mode_key)))
         .0;

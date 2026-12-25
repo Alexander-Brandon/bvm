@@ -9,6 +9,7 @@ pub mod chord;
 pub mod cmdline;
 pub mod config;
 mod confirm;
+mod cursors;
 pub mod decorations;
 pub mod diff;
 pub mod document;

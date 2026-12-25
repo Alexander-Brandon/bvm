@@ -189,6 +189,31 @@ impl Rng {
     }
 }
 
+/// More cursors, however things are.
+fn add_cursors(ed: &mut Editor, rng: &mut Rng, log: &mut Vec<String>) {
+    const ACTIONS: &[&str] = &[
+        "cursor.next_match",
+        "cursor.next_match",
+        "cursor.all_matches",
+        "cursor.lines",
+        "cursor.next",
+        "cursor.prev",
+        "cursor.remove",
+        "cursor.undo",
+        "cursor.undo",
+        "cursor.up",
+        "cursor.down",
+        "cursor.down",
+    ];
+    let name = ACTIONS[rng.next() % ACTIONS.len()];
+    log.push(name.to_string());
+    ed.run_action(bvm::keymap::Action::Named(name));
+    let len = ed.doc.text.len_chars();
+    for p in &ed.doc.carets {
+        assert!(p.at[0] <= len, "another cursor past the end");
+    }
+}
+
 /// Random mouse events between random keys, in splits and with a picker or the
 /// buffer row up. Some events come before the next frame is drawn.
 fn mouse_rounds(rounds: usize, style: &str) {
@@ -306,6 +331,9 @@ fn mouse_rounds(rounds: usize, style: &str) {
                         ed.handle_mouse(ev);
                     }
                 }
+                if rng.next() % 6 == 0 {
+                    add_cursors(&mut ed, &mut rng, &mut log);
+                }
                 if rng.next() % 4 > 0 {
                     ed.sync_filetree();
                     term.draw(|f| bvm::ui::draw(f, &mut ed)).unwrap();
@@ -340,12 +368,13 @@ fn random_input_never_panics() {
     std::thread::scope(|s| {
         s.spawn(|| mouse_rounds(rounds / 2, "keyboard"));
         s.spawn(|| mouse_rounds(rounds / 2, "mouse"));
-        s.spawn(|| key_rounds(rounds));
+        s.spawn(|| key_rounds(rounds, false));
+        s.spawn(|| key_rounds(rounds, true));
     });
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-fn key_rounds(rounds: usize) {
+fn key_rounds(rounds: usize, cursors: bool) {
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
     let rt = runtime();
     for round in 0..rounds {
@@ -358,8 +387,14 @@ fn key_rounds(rounds: usize) {
         ed.runtime = Some(rt.clone());
         ed.attach_language();
         ed.view.height = 5;
+        ed.regs.use_clipboard = false;
+        let mut log = Vec::new();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             for chunk in keys.split_inclusive("<Esc>") {
+                if cursors {
+                    add_cursors(&mut ed, &mut rng, &mut log);
+                    add_cursors(&mut ed, &mut rng, &mut log);
+                }
                 ed.type_keys(chunk);
                 ed.scroll_to_cursor(5, 20);
                 ed.highlights(ed.view.top, 5);
@@ -368,7 +403,7 @@ fn key_rounds(rounds: usize) {
             assert!(ed.cursor <= ed.doc.text.len_chars(), "cursor past the end");
         }));
         if result.is_err() {
-            panic!("round {round} panicked on {text:?} with keys {keys:?}");
+            panic!("round {round} panicked on {text:?} with keys {keys:?} {log:?}");
         }
     }
 }

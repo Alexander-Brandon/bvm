@@ -154,6 +154,18 @@ impl Editor {
             return;
         }
         if self.gui() {
+            // The other style has these on the leader key.
+            let cursors = match code {
+                KeyCode::Char('d') => Some("cursor.next_match"),
+                KeyCode::Char('D') => Some("cursor.all_matches"),
+                KeyCode::Char('l') => Some("cursor.lines"),
+                KeyCode::Char('.') => Some("cursor.next"),
+                KeyCode::Char(',') => Some("cursor.prev"),
+                _ => None,
+            };
+            if let Some(name) = cursors {
+                return self.run_action(Action::Named(name));
+            }
             let c = match code {
                 KeyCode::Char('Z') => REDO,
                 KeyCode::Char('/') => COMMENT,
@@ -178,11 +190,7 @@ impl Editor {
             }
             KeyCode::Char('z' | 'Z' | 'y') if !self.listing_active() && !self.search_active() => {
                 self.cancel_keys();
-                match self.mode {
-                    Mode::Insert | Mode::Replace => self.finish_insert(),
-                    Mode::Visual(kind) => self.exit_visual(kind),
-                    _ => {}
-                }
+                self.everywhere(|ed| ed.leave_mode());
                 let keys = if code == KeyCode::Char('z') { 'u' } else { ctrl('r') };
                 self.run_action(Action::Keys(keys.to_string()));
             }
@@ -246,13 +254,13 @@ impl Editor {
         (self.gui() && here && s.anchor != self.cursor).then(|| (s.anchor.min(self.cursor), s.anchor.max(self.cursor)))
     }
 
-    fn select_anchor(&self) -> Option<usize> {
+    pub(crate) fn select_anchor(&self) -> Option<usize> {
         self.selection()?;
         self.select.map(|s| s.anchor)
     }
 
     /// Selects from `anchor` to the cursor.
-    fn select_from_anchor(&mut self, anchor: usize) {
+    pub(crate) fn select_from_anchor(&mut self, anchor: usize) {
         self.select = Some(Select {
             doc: self.doc.id,
             version: self.doc.version,
@@ -267,7 +275,7 @@ impl Editor {
     }
 
     /// The first and last line of the selection, or the cursor's.
-    fn selected_lines(&self) -> (usize, usize) {
+    pub(crate) fn selected_lines(&self) -> (usize, usize) {
         match self.selection() {
             Some((s, e)) => {
                 let (a, b) = (self.doc.line_of(s), self.doc.line_of(e));
@@ -438,8 +446,8 @@ impl Editor {
     }
 
     /// The completion menu: the arrows move, Tab and Enter accept, Esc hides it.
-    fn gui_completion_key(&mut self, c: char) -> bool {
-        if self.ide.completion.as_ref().is_none_or(|m| m.shown.is_empty()) {
+    pub(crate) fn gui_completion_key(&mut self, c: char) -> bool {
+        if self.fanning() || self.ide.completion.as_ref().is_none_or(|m| m.shown.is_empty()) {
             return false;
         }
         match c {
@@ -455,7 +463,7 @@ impl Editor {
     }
 
     /// Movement keys, selecting while Shift is held.
-    fn gui_move(&mut self, c: char) -> bool {
+    pub(crate) fn gui_move(&mut self, c: char) -> bool {
         let (key, extend) = match keys::split_shift(c) {
             Some(plain) => (plain, true),
             None => (c, false),

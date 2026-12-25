@@ -75,6 +75,54 @@ impl Diagnostic {
     }
 }
 
+/// The positions that are one cursor's own (see [`crate::cursors`]): the cursor, the
+/// other end of its selection, where its typing started, the ends of its last Visual
+/// selection, and the start of a line that has only auto-indent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Places {
+    pub at: [usize; 6],
+    /// Text put in right here goes before it.
+    pub after: bool,
+}
+
+impl Places {
+    pub fn all(at: usize) -> Places {
+        Places {
+            at: [at; 6],
+            after: true,
+        }
+    }
+}
+
+/// While a key runs for each cursor, all of its changes are one undo step.
+#[derive(Debug)]
+pub struct Together {
+    /// Changes there were before the key, and before the cursor it runs for now.
+    start: usize,
+    own: usize,
+    /// The main cursor, which an undo step goes back to.
+    cursor: usize,
+    /// The cursor it runs for ended the step after changing something.
+    pub ended: bool,
+}
+
+impl Together {
+    pub fn new(start: usize, cursor: usize) -> Together {
+        Together {
+            start,
+            own: start,
+            cursor,
+            ended: false,
+        }
+    }
+
+    /// The key runs for the next cursor.
+    pub fn next(&mut self, changes: usize) {
+        self.own = changes;
+        self.ended = false;
+    }
+}
+
 /// What [`Document::rollback`] returns to.
 #[derive(Debug, Clone)]
 pub struct Checkpoint {
@@ -152,6 +200,9 @@ pub struct Document {
     /// Positions that move with edits like marks, but become `None` when the
     /// text around them is deleted: the lines `:g` still has to visit.
     pub tracked: Vec<Option<usize>>,
+    /// The other cursors' places, kept in step with edits.
+    pub carets: Vec<Places>,
+    pub together: Option<Together>,
 }
 
 impl Document {
@@ -169,6 +220,8 @@ impl Document {
             disk: None,
             disk_seen: None,
             marks: HashMap::new(),
+            carets: Vec::new(),
+            together: None,
             places: HashMap::new(),
             id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             version: 0,
@@ -408,7 +461,22 @@ impl Document {
 
     /// Starts an undo step if one isn't open, remembering where the cursor was.
     pub fn begin(&mut self, cursor: usize) {
+        let cursor = self.together.as_ref().map_or(cursor, |t| t.cursor);
         self.pending_cursor.get_or_insert(cursor);
+    }
+
+    /// How many changes the open step has.
+    pub fn pending_len(&self) -> usize {
+        self.pending.len()
+    }
+
+    pub fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    /// The open step's changes from number `n` on.
+    pub fn pending_from(&self, n: usize) -> &[Change] {
+        self.pending.get(n..).unwrap_or_default()
     }
 
     /// Whether an undo step is open: [`Document::commit`] hasn't closed it yet.
@@ -428,6 +496,15 @@ impl Document {
     pub fn commit(&mut self) {
         if self.hold > 0 {
             return;
+        }
+        let len = self.pending.len();
+        if let Some(t) = &mut self.together {
+            t.ended |= len != t.own;
+            if len != t.start {
+                return;
+            }
+            // Only what was there before the key.
+            (t.start, t.own) = (0, 0);
         }
         let cursor = self.pending_cursor.take().unwrap_or(0);
         let changes = std::mem::take(&mut self.pending);
@@ -670,6 +747,13 @@ impl Document {
                 std::cmp::Ordering::Less => {}
             }
         }
+        for p in &mut self.carets {
+            for m in &mut p.at {
+                if *m > pos || *m == pos && p.after {
+                    *m += n;
+                }
+            }
+        }
         let places = self.places.values_mut().flat_map(|(c, t)| [c, t]);
         for m in self.marks.values_mut().chain(places) {
             if *m >= pos {
@@ -710,6 +794,7 @@ impl Document {
             }
         };
         self.marks.values_mut().for_each(shift);
+        self.carets.iter_mut().flat_map(|p| &mut p.at).for_each(shift);
         self.places.values_mut().flat_map(|(c, t)| [c, t]).for_each(shift);
         for d in &mut self.diagnostics {
             shift(&mut d.start);

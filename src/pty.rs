@@ -91,6 +91,11 @@ mod sys {
             unsafe {
                 cmd.pre_exec(|| {
                     check(libc::setsid())?;
+                    // A bvm started in the background ignores these, and the
+                    // program would too.
+                    for signal in [libc::SIGINT, libc::SIGQUIT] {
+                        libc::signal(signal, libc::SIG_DFL);
+                    }
                     // The pty is this session's terminal: Ctrl-C and closing it
                     // reach the programs in it.
                     check(libc::ioctl(0, libc::TIOCSCTTY as _, 0)).map(drop)
