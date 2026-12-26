@@ -668,7 +668,7 @@ impl Editor {
             self.error("E444: Cannot close last window");
             return false;
         }
-        // Nothing could get back to a file without a name.
+        // Text without a name is easy to forget about once no window shows it.
         if self.doc.path.is_none() && self.doc.is_modified() && !self.windows.shows(self.doc.id) {
             self.error("E37: No write since last change (give the file a name with :w)");
             return false;

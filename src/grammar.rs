@@ -4,6 +4,7 @@
 //! keys after each and acts once a command is complete.
 
 use crate::keys::{self, ctrl};
+use crate::pairs::Around;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FindKind {
@@ -27,6 +28,10 @@ pub enum Motion {
     BackLeft,
     Up,
     Down,
+    /// `gk`: a row on screen up, when lines wrap.
+    RowUp,
+    /// `gj`
+    RowDown,
     WordForward(bool),
     WordBackward(bool),
     WordEnd(bool),
@@ -172,6 +177,12 @@ pub enum Act {
         before: bool,
         cursor_after: bool,
     },
+    /// `ys`: this around what the target covers.
+    Wrap(Target, Around),
+    /// `ds`: the pair around the cursor goes.
+    Unwrap(char),
+    /// `cs`: it becomes another.
+    Rewrap(char, Around),
     Join {
         spaces: bool,
     },
@@ -227,6 +238,8 @@ pub enum Act {
     VisualInsert {
         append: bool,
     },
+    /// `S`
+    VisualWrap(Around),
     VisualChangeLines,
     VisualDeleteLines,
     VisualYankLines,
@@ -459,11 +472,56 @@ fn op_target(p: &mut P, op: Op, c: char, op_keys: &str, t: char) -> Result<Act, 
     Ok(Act::Operate(op, Target::Motion(motion_from(p, t)?)))
 }
 
+/// What follows `ys`, `cs` or `ds`.
+fn surround(p: &mut P, op: Op, count: &mut Option<usize>) -> Result<Act, Stop> {
+    if op != Op::Yank {
+        let what = char_arg(p)?;
+        return Ok(match op {
+            Op::Delete => Act::Unwrap(what),
+            _ => Act::Rewrap(what, around(p)?),
+        });
+    }
+    *count = mul(*count, p.count());
+    let act = claimed(
+        p,
+        |p| {
+            let t = p.next()?;
+            op_target(p, op, 's', "s", t)
+        },
+        |m| Act::Operate(op, Target::Motion(m)),
+    )?;
+    match act {
+        Act::Operate(_, target) => Ok(Act::Wrap(target, around(p)?)),
+        _ => Err(Stop::Bad),
+    }
+}
+
+/// The char for what goes around a text. `t` or `<` starts a tag, up to `>` or Enter.
+fn around(p: &mut P) -> Result<Around, Stop> {
+    let c = char_arg(p)?;
+    if c != 't' && c != '<' {
+        return Around::of(c).ok_or(Stop::Bad);
+    }
+    let mut inside = String::new();
+    loop {
+        match char_arg(p)? {
+            '>' | keys::ENTER => return Around::tag(&inside).ok_or(Stop::Bad),
+            keys::BS => drop(inside.pop()),
+            c => inside.push(c),
+        }
+    }
+}
+
 fn normal_act(p: &mut P, c: char, count: &mut Option<usize>) -> Result<Act, Stop> {
     let start = p.i - 1;
     if let Some(op) = operator(c, p)? {
         if c == 'g' {
             p.i += 1;
+        }
+        // `ys`, `cs` and `ds`, `s` being no motion.
+        if matches!(op, Op::Yank | Op::Change | Op::Delete) && p.peek() == Some('s') {
+            p.i += 1;
+            return surround(p, op, count);
         }
         let op_keys: String = p.c[start..p.i].iter().collect();
         *count = mul(*count, p.count());
@@ -603,7 +661,8 @@ fn visual_act(p: &mut P, c: char) -> Result<Act, Stop> {
         'U' => Act::VisualOperate(Op::Upper),
         'X' | 'D' => Act::VisualDeleteLines,
         'Y' => Act::VisualYankLines,
-        'C' | 'S' | 'R' => Act::VisualChangeLines,
+        'C' | 'R' => Act::VisualChangeLines,
+        'S' => Act::VisualWrap(around(p)?),
         'r' => Act::VisualReplace(char_arg(p)?),
         'J' => Act::VisualJoin { spaces: true },
         'p' => Act::VisualPut { keep_register: false },
@@ -737,8 +796,8 @@ fn motion_from(p: &mut P, c: char) -> Result<Motion, Stop> {
             '_' => LastNonBlank,
             '0' => LineStart,
             '$' => LineEnd,
-            'j' => Down,
-            'k' => Up,
+            'j' => RowDown,
+            'k' => RowUp,
             _ => return Err(Stop::Bad),
         },
         _ => return Err(Stop::Bad),

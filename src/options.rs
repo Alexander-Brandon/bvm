@@ -22,8 +22,14 @@ pub struct Options {
     pub textwidth: usize,
     pub joinspaces: bool,
     pub cursorline: bool,
+    /// Lines too long for the window go on on the next row.
+    pub wrap: bool,
+    /// Somebody said so; if not, it is on for prose.
+    pub(crate) wrap_chosen: bool,
     /// Indent after `{`, `(` or `[` at the end of a line, and outdent a typed `}`.
     pub smartindent: bool,
+    /// Typing a bracket or quote types its closing half too.
+    pub autopairs: bool,
     /// How long a key binding that is also the start of a longer one waits, in ms.
     pub timeoutlen: usize,
     /// Keep undo history on disk.
@@ -95,7 +101,10 @@ impl Default for Options {
             textwidth: 0,
             joinspaces: false,
             cursorline: false,
+            wrap: false,
+            wrap_chosen: false,
             smartindent: false,
+            autopairs: true,
             timeoutlen: 1000,
             undofile: true,
             clipboard: String::new(),
@@ -139,7 +148,9 @@ impl Options {
         "textwidth",
         "joinspaces",
         "cursorline",
+        "wrap",
         "smartindent",
+        "autopairs",
         "timeoutlen",
         "undofile",
         "clipboard",
@@ -211,7 +222,9 @@ impl Options {
             "textwidth" | "tw" => ("textwidth", Opt::Num(&mut self.textwidth)),
             "joinspaces" | "js" => ("joinspaces", Opt::Bool(&mut self.joinspaces)),
             "cursorline" | "cul" => ("cursorline", Opt::Bool(&mut self.cursorline)),
+            "wrap" => ("wrap", Opt::Bool(&mut self.wrap)),
             "smartindent" | "si" => ("smartindent", Opt::Bool(&mut self.smartindent)),
+            "autopairs" => ("autopairs", Opt::Bool(&mut self.autopairs)),
             "timeoutlen" | "tm" => ("timeoutlen", Opt::Num(&mut self.timeoutlen)),
             "undofile" | "udf" => ("undofile", Opt::Bool(&mut self.undofile)),
             "clipboard" | "cb" => ("clipboard", Opt::Str(&mut self.clipboard)),
@@ -298,7 +311,8 @@ impl Options {
         let Some((full, opt)) = self.lookup(name) else {
             return Err(unknown());
         };
-        match (opt, action) {
+        let chosen = full == "wrap" && action != '?';
+        let shown = match (opt, action) {
             (Opt::Bool(b), '?') => Ok(Some(format!("{}{full}", if *b { "  " } else { "no" }))),
             (Opt::Bool(b), '!') => {
                 *b = !*b;
@@ -311,7 +325,9 @@ impl Options {
             (Opt::Num(n), '?' | '+') => Ok(Some(format!("  {full}={n}"))),
             (Opt::Str(s), '?' | '+') => Ok(Some(format!("  {full}={s}"))),
             (Opt::Num(_) | Opt::Str(_), _) => Err(format!("E474: Invalid argument: {arg}")),
-        }
+        };
+        self.wrap_chosen |= chosen;
+        shown
     }
 
     /// Applies one `[options]` entry from config.toml.

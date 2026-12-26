@@ -126,6 +126,8 @@ pub const ACTIONS: &[(&str, Builtin)] = &[
     ("lsp.implementation", Builtin::Ide),
     ("lsp.hover", Builtin::Ide),
     ("lsp.references", Builtin::Ide),
+    ("lsp.symbols", Builtin::Ide),
+    ("lsp.project_symbols", Builtin::Ide),
     ("lsp.rename", Builtin::Ide),
     ("lsp.code_action", Builtin::Ide),
     ("lsp.signature_help", Builtin::Ide),

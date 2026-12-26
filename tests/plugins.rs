@@ -456,9 +456,7 @@ fn file_preview() {
     let mut menu = bvm::ide::Menu::new(
         "x",
         vec![("f".into(), String::new())],
-        bvm::ide::MenuAction::Buffers {
-            paths: vec![dir.join("file.txt")],
-        },
+        bvm::ide::MenuAction::Buffers { ids: vec![ed.doc.id] },
     );
     menu.preview = true;
     menu.previews = vec![Some(Preview::File {

@@ -30,11 +30,7 @@ impl Editor {
         if self.place_in_diff(line, down) {
             return;
         }
-        self.view.top = match to {
-            ScrollTo::Top => line.saturating_sub(off),
-            ScrollTo::Middle => line.saturating_sub((h - 1) / 2),
-            ScrollTo::Bottom => (line + off + 1).saturating_sub(h),
-        };
+        self.set_top(self.step(self.place_of(self.cursor), -(down as isize)));
     }
 
     /// `Ctrl-e` (down) and `Ctrl-y`: the view moves `count` lines; the cursor
@@ -44,21 +40,19 @@ impl Editor {
         if self.scroll_diff_lines(if down { by } else { -by }) {
             return;
         }
-        let last = self.last_line();
-        let h = self.view.height.max(1);
         let off = self.scroll_margin();
-        let line = self.line();
+        let at = self.place_of(self.cursor);
+        self.set_top(self.step(self.top(), if down { by } else { -by }));
         if down {
-            self.view.top = (self.view.top + count).min(last);
-            let min = (self.view.top + off).min(last);
-            if line < min {
-                self.goto_line(min);
+            let min = self.step(self.top(), off as isize);
+            if at < min {
+                self.goto_place(min);
             }
         } else {
-            self.view.top = self.view.top.saturating_sub(count);
-            let max = (self.view.top + h - 1).saturating_sub(off);
-            if line > max {
-                self.goto_line(max);
+            let rows = (self.view.height.max(1) - 1).saturating_sub(off);
+            let max = self.step(self.top(), rows as isize);
+            if at > max {
+                self.goto_place(max);
             }
         }
     }

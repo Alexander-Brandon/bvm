@@ -36,6 +36,9 @@ number = true                # line numbers
 relative_number = true       # distance from the cursor line on the others
 cursorline = true            # shade the line the cursor is on
 scrolloff = 8                # lines kept in view above and below the cursor
+# Long lines go on on the next row in Markdown and text files, and scroll sideways in
+# the others. true or false here is for every file.
+# wrap = true
 undo_file = true             # undo history survives closing a file
 ignore_case = true           # searches ignore case...
 smart_case = true            # ...unless they have a capital
@@ -45,6 +48,7 @@ tab_stop = 2                 # how wide a tab looks
 shift_width = 2              # how far one indent goes
 expand_tab = true            # indent with spaces
 smart_indent = true          # indent after {, ( and [ at a line's end
+autopairs = true             # typing a bracket or quote types its closing half too
 sign_column = "yes"          # "no" hides the column for diagnostics and plugin signs
 # Click, drag and scroll in bvm. To select with the terminal instead, hold Shift
 # (in most terminals) while dragging.
@@ -119,6 +123,8 @@ leader = "space"
 "<leader>ed" = { do = "lsp.definition", name = "Go to definition" }
 "<leader>eD" = { do = "lsp.declaration", name = "Go to declaration" }
 "<leader>eh" = { do = "lsp.hover", name = "Hover" }
+"<leader>es" = { do = "lsp.symbols", name = "Symbols in this file" }
+"<leader>eS" = { do = "lsp.project_symbols", name = "Symbols in the project" }
 "<leader>ef" = { do = "diagnostic.float", name = "Show diagnostic" }
 "<leader>ej" = { do = "diagnostic.next", name = "Next diagnostic" }
 "<leader>ek" = { do = "diagnostic.prev", name = "Previous diagnostic" }

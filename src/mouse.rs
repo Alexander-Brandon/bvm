@@ -506,10 +506,13 @@ impl Editor {
     /// Outside of it, the place there would be if the text went on.
     fn text_at(&self, area: Rect, gutter: u16, at: Position) -> usize {
         let row = i32::from(at.y) - i32::from(area.y);
-        let line = self.line_near_row(row as isize);
         // One column at a time past the sides: the next window may be there.
         let x = i32::from(at.x.min(area.right())) - i32::from(area.x + gutter);
         let x = if at.x < area.x { -1 } else { x.max(0) };
+        if let Some(pos) = self.wrapped_pos_at(row as isize, x.max(0) as usize) {
+            return pos;
+        }
+        let line = self.line_near_row(row as isize);
         let col = self.view.left.saturating_add_signed(x as isize);
         self.doc.line_start(line) + self.col_for_display(line, col, self.max_col(line))
     }
@@ -896,11 +899,7 @@ impl Editor {
                     if self.wheel_diff(if down { by } else { -by }) {
                         return self.stay_put();
                     }
-                    self.view.top = if down {
-                        (self.view.top + WHEEL_LINES).min(self.last_line())
-                    } else {
-                        self.view.top.saturating_sub(WHEEL_LINES)
-                    };
+                    self.set_top(self.step(self.top(), if down { by } else { -by }));
                     return self.stay_put();
                 }
                 let before = self.cursor;

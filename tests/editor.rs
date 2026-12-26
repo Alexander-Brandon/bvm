@@ -261,6 +261,8 @@ fn key_bindings() {
 fn smart_indent() {
     let cfg = "[options]\nsmart_indent = true\nexpand_tab = true\nshift_width = 2\ntab_stop = 2\n";
     let mut ed = configured("smartindent", &[("config.toml", cfg)], "a.c", "");
+    // Typed in full here, with the closing brackets.
+    ed.opts.autopairs = false;
     ed.type_keys("iint f() {<CR>return (<CR>1<CR>);<CR>}<Esc>");
     assert_eq!(ed.doc.text.to_string(), "int f() {\n  return (\n    1\n  );\n}");
     // Enter between a pair puts the closing bracket on its own line.
@@ -866,4 +868,227 @@ fn default_config_lists_the_global_keys() {
             assert_eq!(listed[*key].as_str(), Some(*action), "{key}");
         }
     }
+}
+
+fn text(ed: &Editor) -> String {
+    ed.doc.text.to_string()
+}
+
+fn message(ed: &Editor) -> String {
+    ed.message.as_ref().map(|m| m.text.clone()).unwrap_or_default()
+}
+
+/// Files a and b, two lines each; a is open.
+fn two_files(name: &str) -> (PathBuf, Editor) {
+    let dir = scratch(name);
+    fs::write(dir.join("a.txt"), "a1\na2\n").unwrap();
+    fs::write(dir.join("b.txt"), "b1\nb2\n").unwrap();
+    let ed = open(&dir, "a.txt");
+    (dir, ed)
+}
+
+/// Line ends that were not all the same become so when the one that differs is deleted.
+#[test]
+fn undo_after_mixed_line_ends() {
+    let dir = scratch("mixed");
+    let file = dir.join("a.txt");
+    let disk = || fs::read_to_string(&file).unwrap();
+    fs::write(&file, "one\ntwo\r\nthree\r\nfour\r\n").unwrap();
+    let mut ed = open(&dir, "a.txt");
+    ed.type_keys("G0x:w<CR>ggdd:w<CR>");
+    assert_eq!(disk(), "two\r\nthree\r\nour\r\n");
+
+    for _ in 0..2 {
+        // Not saved, so the next one finds the same.
+        let mut ed = open(&dir, "a.txt");
+        assert_eq!(text(&ed), "two\nthree\nour");
+        assert!(!ed.doc.is_modified());
+        ed.type_keys("uuu");
+        assert_eq!(text(&ed), "one\ntwo\r\nthree\r\nfour\r");
+        ed.type_keys("<C-r><C-r><C-r>");
+        assert_eq!(text(&ed), "two\nthree\nour");
+        assert!(!ed.doc.is_modified());
+    }
+
+    // An old text saved has whole line ends, not doubled ones.
+    let mut ed = open(&dir, "a.txt");
+    ed.type_keys("uuu:w<CR>");
+    assert_eq!(disk(), "one\r\ntwo\r\nthree\r\nfour\r\n");
+    let mut ed = open(&dir, "a.txt");
+    assert_eq!(text(&ed), "one\ntwo\nthree\nfour");
+    ed.type_keys("u");
+    assert_eq!(
+        text(&ed),
+        "one\ntwo\nthree\nfour",
+        "no history, rather than a wrong one"
+    );
+
+    // The usual ones keep theirs.
+    fs::write(&file, "one\r\ntwo\r\n").unwrap();
+    let mut ed = open(&dir, "a.txt");
+    ed.type_keys("x:w<CR>");
+    let mut ed = open(&dir, "a.txt");
+    ed.type_keys("u");
+    assert_eq!(text(&ed), "one\ntwo");
+
+    // Doubled ones are left as they are.
+    fs::write(&file, "one\r\r\ntwo\r\n").unwrap();
+    let mut ed = open(&dir, "a.txt");
+    ed.type_keys(":w<CR>");
+    assert_eq!(disk(), "one\r\r\ntwo\r\n");
+}
+
+#[test]
+fn undo_after_a_command_that_changed_files() {
+    let (dir, mut ed) = two_files("g-switch");
+    let b = dir.join("b.txt").display().to_string();
+    ed.run_ex(&format!("g/a/norm x:e {b}"));
+    ed.run_ex(&format!("g/a/s/a/c/ | e {b}"));
+    ed.run_ex(&format!("g/./e {b}"));
+    assert_eq!(text(&ed), "b1\nb2");
+    // Each a step of its own.
+    ed.type_keys("xjx");
+    assert_eq!(text(&ed), "1\n2");
+    ed.type_keys("u");
+    assert_eq!(text(&ed), "1\nb2");
+    ed.type_keys("u");
+    assert_eq!(text(&ed), "b1\nb2");
+
+    // The file it left has its steps too, and `:norm` stops at the first line.
+    let (dir, mut ed) = two_files("norm-switch");
+    let b = dir.join("b.txt").display().to_string();
+    ed.run_ex(&format!("e {b}"));
+    ed.type_keys("mB");
+    ed.run_ex(&format!("e {}", dir.join("a.txt").display()));
+    ed.run_ex("%norm x'B");
+    assert_eq!(text(&ed), "b1\nb2");
+    ed.type_keys("xu");
+    assert_eq!(text(&ed), "b1\nb2");
+    ed.run_ex("bp");
+    assert_eq!(text(&ed), "1\na2");
+    ed.type_keys("x");
+    assert_eq!(text(&ed), "\na2");
+    ed.type_keys("u");
+    assert_eq!(text(&ed), "1\na2");
+    ed.type_keys("u");
+    assert_eq!(text(&ed), "a1\na2");
+
+    // Under `:g` its lines are still followed after a `:norm`.
+    let (_, mut ed) = two_files("g-norm");
+    ed.run_ex("g/a/norm Ox");
+    assert_eq!(text(&ed), "x\na1\nx\na2");
+    ed.type_keys("u");
+    assert_eq!(text(&ed), "a1\na2");
+}
+
+#[test]
+fn read_only_files_need_a_bang() {
+    use std::os::unix::fs::PermissionsExt;
+    let (dir, mut ed) = two_files("read-only");
+    let a = dir.join("a.txt");
+    let disk = |f: &str| fs::read_to_string(dir.join(f)).unwrap();
+    for f in ["a.txt", "b.txt"] {
+        fs::set_permissions(dir.join(f), fs::Permissions::from_mode(0o444)).unwrap();
+    }
+    ed.type_keys("x");
+    for cmd in ["w", "x", "wq", "wa", "wqa"] {
+        ed.run_ex(cmd);
+        assert!(message(&ed).contains("is read-only"), "{cmd}: {}", message(&ed));
+        assert!(!ed.quit && ed.doc.is_modified() && disk("a.txt") == "a1\na2\n", "{cmd}");
+    }
+    // In the background too.
+    ed.run_ex(&format!("e {}", dir.join("b.txt").display()));
+    ed.run_ex("wa");
+    assert!(message(&ed).contains("is read-only"), "{}", message(&ed));
+    ed.run_ex("bp");
+    ed.run_ex("w!");
+    assert_eq!(disk("a.txt"), "1\na2\n");
+    assert_eq!(
+        fs::metadata(&a).unwrap().permissions().mode() & 0o777,
+        0o444,
+        "it stays read-only"
+    );
+}
+
+#[test]
+fn a_named_text_gets_its_language() {
+    let langs = "[[language]]\nname = \"rust\"\ntab_width = 2\nexpand_tab = true\n";
+    let named = |name: &str, keys: &str| {
+        let files = [("config.toml", "[options]\ntab_stop = 8\n"), ("languages.toml", langs)];
+        let mut ed = configured(&format!("named-{name}"), &files, "x.log", "");
+        ed.run_ex("enew");
+        ed.type_keys("ifn a() {}<Esc>");
+        ed.type_keys(keys);
+        let file = scratch("named-out").join(name);
+        ed.run_ex(&format!("w {}", file.display()));
+        assert!(message(&ed).contains("written"), "{}", message(&ed));
+        assert!(!ed.doc.is_modified());
+        (ed.language.clone(), ed.opts.tabstop, ed.opts.wrap)
+    };
+    assert_eq!(named("m.rs", ""), (Some("rust".into()), 2, false));
+    assert_eq!(named("n.txt", ""), (None, 8, true));
+    // What was set for the text stays.
+    assert_eq!(named("o.txt", ":set nowrap<CR>"), (None, 8, false));
+    assert_eq!(named("p.log", ":set ts=3<CR>"), (None, 3, false));
+}
+
+#[test]
+fn a_search_that_takes_too_much_says_so() {
+    let dir = scratch("hard-search");
+    let line = "a".repeat(60_000);
+    fs::write(dir.join("a.txt"), format!("ax\n{line}\nax\n")).unwrap();
+    let mut ed = open(&dir, "a.txt");
+    let before = text(&ed);
+    for cmd in [
+        r"%s/\(a\+\)\+x/b/",
+        r"g/\(a\+\)\+x/d",
+        r"1;/\(a\+\)\+x/d",
+        r"2,3s/\(a\+\)\+x/b/c",
+    ] {
+        ed.run_ex(cmd);
+        assert!(message(&ed).contains("too much work"), "{cmd}: {}", message(&ed));
+        assert!(text(&ed) == before && !ed.doc.is_modified(), "{cmd} changed something");
+        assert_eq!(ed.mode, Mode::Normal);
+    }
+    ed.type_keys("gg0/\\(a\\+\\)\\+x<CR>");
+    assert!(message(&ed).contains("too much work"), "{}", message(&ed));
+}
+
+#[test]
+fn a_letter_that_becomes_two() {
+    let dir = scratch("sharp-s");
+    fs::write(dir.join("a.txt"), "straße x\n").unwrap();
+    for (keys, want, col) in [
+        ("gUU", "STRASSE X", 0),
+        ("VU", "STRASSE X", 0),
+        ("fß~", "straSSe x", 6),
+        ("fß~~", "straSSE x", 7),
+        ("fß<C-v>U", "straSSe x", 4),
+        (":s/.*/\\U&/<CR>", "STRASSE X", 0),
+        (":s/a\\(ß\\)/a\\u\\1/<CR>", "straSSe x", 0),
+    ] {
+        let mut ed = open(&dir, "a.txt");
+        ed.type_keys(keys);
+        assert_eq!((text(&ed).as_str(), ed.col()), (want, col), "{keys}");
+        // Each `~` is a step.
+        ed.type_keys("uu");
+        assert_eq!(text(&ed), "straße x", "{keys}");
+    }
+}
+
+/// It runs in the file's folder, and gets a path that leads to the file from there.
+#[test]
+fn formatters_get_the_files_path() {
+    let script = "cat > /dev/null; test -e \"$0\" && test -e lib.rs && echo found";
+    let cmd = bvm::languages::Command {
+        command: "sh".into(),
+        args: vec!["-c".into(), script.into(), "{file}".into()],
+        ..Default::default()
+    };
+    // Tests run in the project's folder.
+    let file = Path::new("src/lib.rs");
+    assert_eq!(
+        bvm::ide::run_formatter(&cmd, "x", Some(file), &[]),
+        Ok("found\n".into())
+    );
 }

@@ -63,6 +63,12 @@ pub enum Pending {
         version: u64,
     },
     References,
+    /// The symbols of the document `doc_id`.
+    Symbols {
+        doc_id: u64,
+    },
+    /// The project's, for a query.
+    ProjectSymbols,
     /// `seen` is what the documents were when asking, to refuse a stale answer.
     Rename {
         seen: Versions,
@@ -101,6 +107,8 @@ pub enum Event {
         language: String,
         /// It never finished starting.
         early: bool,
+        /// The ids of the documents that were open on it.
+        docs: Vec<u64>,
     },
 }
 
@@ -359,6 +367,7 @@ impl Client {
                     name: s.name,
                     language: s.language,
                     early: !s.ready,
+                    docs: s.open.values().map(|(id, _)| *id).collect(),
                 }];
             }
         };
@@ -586,6 +595,7 @@ fn capabilities() -> Value {
             "typeDefinition": {"linkSupport": true},
             "implementation": {"linkSupport": true},
             "references": {},
+            "documentSymbol": {"hierarchicalDocumentSymbolSupport": true},
             "formatting": {},
             "rename": {"prepareSupport": false},
             "codeAction": {
@@ -604,6 +614,7 @@ fn capabilities() -> Value {
             "workspaceEdit": {"documentChanges": true},
             "workspaceFolders": true,
             "configuration": true,
+            "symbol": {},
             "didChangeConfiguration": {"dynamicRegistration": false},
         },
         "window": {"workDoneProgress": true, "showMessage": {}},
@@ -775,6 +786,82 @@ pub fn locations(v: &Value) -> Vec<Location> {
     }
 }
 
+/// A function, type or the like.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Symbol {
+    pub name: String,
+    pub kind: &'static str,
+    /// What it is inside of, or empty.
+    pub inside: String,
+    pub place: Location,
+}
+
+/// The symbols in a reply, in either of the shapes servers use: `DocumentSymbol`,
+/// which nests and is about the document `uri`, or `SymbolInformation`, a flat list
+/// where each says where it is.
+pub fn symbols(v: &Value, uri: &str) -> Vec<Symbol> {
+    fn add(v: &Value, uri: &str, inside: &str, out: &mut Vec<Symbol>) {
+        for s in v.as_array().into_iter().flatten() {
+            let text = |key: &str| s.get(key).and_then(Value::as_str);
+            let Some(name) = text("name") else { continue };
+            let place = match s.get("location") {
+                Some(l) => locations(l).pop(),
+                None => s.get("selectionRange").and_then(range).map(|(start, end)| Location {
+                    uri: uri.to_string(),
+                    start,
+                    end,
+                }),
+            };
+            if let Some(place) = place {
+                out.push(Symbol {
+                    name: name.to_string(),
+                    kind: symbol_kind(s.get("kind").and_then(Value::as_u64).unwrap_or(0)),
+                    inside: text("containerName").unwrap_or(inside).to_string(),
+                    place,
+                });
+            }
+            if let Some(children) = s.get("children") {
+                add(children, uri, name, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    add(v, uri, "", &mut out);
+    out
+}
+
+fn symbol_kind(k: u64) -> &'static str {
+    const NAMES: [&str; 26] = [
+        "file",
+        "module",
+        "namespace",
+        "package",
+        "class",
+        "method",
+        "property",
+        "field",
+        "constructor",
+        "enum",
+        "interface",
+        "fn",
+        "variable",
+        "constant",
+        "string",
+        "number",
+        "boolean",
+        "array",
+        "object",
+        "key",
+        "null",
+        "enum member",
+        "struct",
+        "event",
+        "operator",
+        "type param",
+    ];
+    NAMES.get((k as usize).wrapping_sub(1)).copied().unwrap_or("")
+}
+
 /// The text of `MarkupContent`, a `MarkedString`, or a list of them, as markdown.
 pub fn markup(v: &Value) -> String {
     match v {
@@ -927,6 +1014,34 @@ mod tests {
         assert_eq!(read_message(&mut r).unwrap().unwrap()["id"], 1);
         assert_eq!(read_message(&mut r).unwrap().unwrap()["params"]["s"], "é");
         assert!(read_message(&mut r).is_err());
+    }
+
+    #[test]
+    fn symbols_in_both_shapes() {
+        let at = |l: usize| json!({"start": {"line": l, "character": 3}, "end": {"line": l, "character": 6}});
+        let nested = json!([{
+            "name": "Dog", "kind": 23, "range": at(0), "selectionRange": at(1),
+            "children": [{"name": "bark", "kind": 6, "range": at(2), "selectionRange": at(2)}],
+        }]);
+        let flat = json!([
+            {"name": "run", "kind": 12, "containerName": "main", "location": {"uri": "file:///b", "range": at(4)}},
+            {"name": "nowhere", "kind": 12, "location": {"uri": "file:///b"}},
+        ]);
+        let short = |v: &Value| -> Vec<String> {
+            let line = |s: &Symbol| {
+                format!(
+                    "{} {} [{}] {}:{}",
+                    s.kind, s.name, s.inside, s.place.uri, s.place.start.0
+                )
+            };
+            symbols(v, "file:///a").iter().map(line).collect()
+        };
+        assert_eq!(
+            short(&nested),
+            ["struct Dog [] file:///a:1", "method bark [Dog] file:///a:2"]
+        );
+        assert_eq!(short(&flat), ["fn run [main] file:///b:4"]);
+        assert!(symbols(&Value::Null, "file:///a").is_empty());
     }
 
     #[test]

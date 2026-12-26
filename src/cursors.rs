@@ -30,6 +30,7 @@ const MOST: usize = 1000;
 struct Caret {
     mode: Mode,
     want_col: usize,
+    want_x: Option<(usize, usize)>,
     insert: Option<InsertSession>,
     replaced: Vec<Option<char>>,
     /// The kind of the last Visual selection, and whether it went to the line ends.
@@ -430,6 +431,7 @@ impl Editor {
         let caret = Caret {
             mode: self.mode.clone(),
             want_col: self.want_col,
+            want_x: self.want_x,
             insert: self.insert.take(),
             replaced: std::mem::take(&mut self.replaced),
             last_visual: last.map(|l| (l.0, l.3)),
@@ -454,6 +456,7 @@ impl Editor {
         self.mode = caret.mode;
         self.cursor = cursor;
         self.want_col = caret.want_col;
+        self.want_x = caret.want_x;
         self.anchor = anchor;
         self.insert = caret.insert.map(|s| InsertSession { start, ..s });
         self.replaced = caret.replaced;
@@ -858,7 +861,10 @@ impl Editor {
                     self.cursor_step(true, |ed| ed.fan_out(false, |ed| ed.command_key(c)));
                     return true;
                 }
-                Act::Operate(_, Target::Lines) | Act::SubstituteLine | Act::Join { .. } => self.one_a_line(),
+                Act::Operate(_, Target::Lines)
+                | Act::Wrap(Target::Lines, _)
+                | Act::SubstituteLine
+                | Act::Join { .. } => self.one_a_line(),
                 _ => {}
             },
             // The end of a macro that is recorded.

@@ -1,4 +1,5 @@
-//! The built-in finders: files, open files and grep. Grep needs ripgrep (rg).
+//! The built-in finders: files, open files and grep. Grep uses ripgrep (rg),
+//! which is optional, or grep without it.
 
 use std::fs;
 use std::path::{Path, PathBuf};

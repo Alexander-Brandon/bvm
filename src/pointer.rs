@@ -60,17 +60,19 @@ impl Editor {
             return Vec::new();
         }
         let find = |ed: &mut Editor| {
-            let Some(line) = ed.line_at_row((at.y - rect.y) as usize) else {
+            let row = (at.y - rect.y) as usize;
+            let Some(line) = ed.line_at_row(row) else {
                 return Vec::new();
             };
             let (start, end) = (ed.doc.line_start(line), ed.line_end(line));
             let x = at.x - rect.x;
             let on_sign = x < gutter.min(2) && ed.opts.signcolumn != "no";
             let pos = if x >= gutter {
-                let col = ed.view.left + (x - gutter) as usize;
+                let col = ed.display_col_at(row, (x - gutter) as usize);
                 // One cell past the end: a problem there is on the line's end.
                 let width = ed.display_col(line, end - start);
-                (col <= width).then(|| start + ed.col_for_display(line, col, end - start))
+                col.filter(|c| *c <= width)
+                    .map(|c| start + ed.col_for_display(line, c, end - start))
             } else {
                 None
             };
@@ -104,10 +106,11 @@ impl Editor {
             return None;
         }
         let find = |ed: &mut Editor| {
-            let line = ed.line_at_row((at.y - rect.y) as usize)?;
+            let row = (at.y - rect.y) as usize;
+            let line = ed.line_at_row(row)?;
             let start = ed.doc.line_start(line);
             let len = ed.line_end(line) - start;
-            let col = ed.view.left + (at.x - rect.x - gutter) as usize;
+            let col = ed.display_col_at(row, (at.x - rect.x - gutter) as usize)?;
             if col >= ed.display_col(line, len) {
                 return None;
             }

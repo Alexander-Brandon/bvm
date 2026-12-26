@@ -147,10 +147,43 @@ pub struct Saved {
 /// The longest file name the common file systems take, in bytes.
 const NAME_MAX: usize = 255;
 
-/// Whether every line break in `text` is CRLF, and there is one.
+/// Marks the undo file of a text that has a `\r` at the end of every line: opened with
+/// line ends that were not all the same, and then without the ones that differed.
+const KEEPS_CR: u64 = 0x5bd1_e995_9d1b_54a5;
+
+/// Whether every line break in `text` is CRLF, and there is one. Not when there are
+/// more `\r`s before one: taking off a single one couldn't be told from none.
 pub(crate) fn is_crlf(text: &str) -> bool {
+    if text.contains("\r\r\n") {
+        return false;
+    }
     let crlf = text.matches("\r\n").count();
     crlf > 0 && crlf == text.matches('\n').count()
+}
+
+/// Undo files are named after the absolute path with `/` turned into `%`,
+/// or after its hash when that is too long for a file name. Should two
+/// paths share a hash, the hash of the text in the file tells them apart.
+fn undo_name(abs: &Path) -> String {
+    let name = abs.to_string_lossy().replace('/', "%");
+    if name.len() <= NAME_MAX {
+        return name;
+    }
+    format!("long-{:016x}", hash_bytes(name.as_bytes()))
+}
+
+/// `old` was renamed to `new`: its undo file in `dir` goes along, and those of the
+/// files in it when it is a folder. One left behind only means no history.
+pub(crate) fn move_undo(dir: &Path, old: &Path, new: &Path) {
+    let _ = fs::rename(dir.join(undo_name(old)), dir.join(undo_name(new)));
+    let flat = |p: &Path| p.to_string_lossy().replace('/', "%") + "%";
+    let (old, new) = (flat(old), flat(new));
+    for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if let Some(rest) = name.strip_prefix(&old) {
+            let _ = fs::rename(e.path(), dir.join(undo_name(Path::new(&(new.clone() + rest)))));
+        }
+    }
 }
 
 static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -254,13 +287,36 @@ impl Document {
             }
             Err(e) => return Err(e),
         };
-        let mut s = doc.decode(bytes.clone())?;
+        let hash = hash_bytes(&bytes);
+        let raw = bytes.clone();
+        let mut s = doc.decode(bytes)?;
         if doc.final_newline {
             s.pop();
         }
-        doc.text = Rope::from_str(&s);
-        doc.load_undo(hash_bytes(&bytes));
+        if doc.crlf && doc.load_undo(hash ^ KEEPS_CR) {
+            doc.drop_crs(raw);
+        } else {
+            doc.text = Rope::from_str(&s);
+            doc.load_undo(hash);
+        }
         Ok(doc)
+    }
+
+    /// The text as it was saved, which the undo history goes with, and then without the
+    /// `\r`s, as one more step.
+    fn drop_crs(&mut self, raw: Vec<u8>) {
+        let mut text = String::from_utf8(raw).unwrap_or_default();
+        text.pop();
+        self.text = Rope::from_str(&text);
+        self.begin(0);
+        for line in (0..self.len_lines()).rev() {
+            let end = self.line_start(line) + self.line_len(line);
+            if end > 0 && self.char_at(end - 1) == Some('\r') {
+                self.remove(end - 1, end);
+            }
+        }
+        self.commit();
+        self.saved_node = Some(self.undo.current);
     }
 
     /// The text of a file, with `\n` line ends, noting how it ended its lines.
@@ -303,28 +359,23 @@ impl Document {
         Ok(changed)
     }
 
-    fn load_undo(&mut self, hash: u64) {
-        let Some(file) = self.undo_file() else { return };
-        let Ok(f) = fs::File::open(file) else { return };
+    /// Returns whether there was one for the text with this hash.
+    fn load_undo(&mut self, hash: u64) -> bool {
+        let Some(file) = self.undo_file() else { return false };
+        let Ok(f) = fs::File::open(file) else { return false };
         // A missing, stale or damaged undo file just means starting with no history.
         if let Ok(Some(tree)) = UndoTree::read_from(hash, &mut io::BufReader::new(f)) {
             self.saved_node = Some(tree.current);
             self.undo = tree;
+            return true;
         }
+        false
     }
 
-    /// Undo files are named after the absolute path with `/` turned into `%`,
-    /// or after its hash when that is too long for a file name. Should two
-    /// paths share a hash, the hash of the text in the file tells them apart.
     fn undo_file(&self) -> Option<PathBuf> {
         let dir = self.undo_dir.as_ref()?;
-        let path = self.path.as_ref()?;
-        let abs = fs::canonicalize(path).ok()?;
-        let name = abs.to_string_lossy().replace('/', "%");
-        if name.len() <= NAME_MAX {
-            return Some(dir.join(name));
-        }
-        Some(dir.join(format!("long-{:016x}", hash_bytes(name.as_bytes()))))
+        let abs = fs::canonicalize(self.path.as_ref()?).ok()?;
+        Some(dir.join(undo_name(&abs)))
     }
 
     pub(crate) fn disk_stamp(&self) -> Option<crate::fsutil::Stamp> {
@@ -354,6 +405,12 @@ impl Document {
     /// The file is to be written under a new name: nothing is known of it.
     pub fn forget_disk(&mut self) {
         self.disk = None;
+    }
+
+    /// The file was deleted while this has changes: whatever is undone, it is unsaved.
+    pub(crate) fn file_gone(&mut self) {
+        self.disk = None;
+        self.saved_node = None;
     }
 
     /// Takes back a new name the file could not be written under. `disk` is
@@ -401,12 +458,42 @@ impl Document {
         Ok(Saved {
             lines: self.len_lines(),
             bytes: out.len(),
-            undo_error: self.write_undo(hash_bytes(out.as_bytes())).err(),
+            undo_error: self.write_undo(self.undo_hash(&out)).err(),
         })
     }
 
     fn with_line_ends(&self, text: String) -> String {
-        if self.crlf { text.replace('\n', "\r\n") } else { text }
+        if !self.crlf {
+            return text;
+        }
+        // Undoing can bring back lines that have theirs.
+        text.replace("\r\n", "\n").replace('\n', "\r\n")
+    }
+
+    /// Whether a line ends in a `\r` of its own.
+    fn ends_with_cr(&self) -> bool {
+        let mut after = '\n';
+        let mut chars = self.text.chars_at(self.text.len_chars()).reversed();
+        chars.any(|c| {
+            c == '\r' && std::mem::replace(&mut after, c) == '\n' || {
+                after = c;
+                false
+            }
+        })
+    }
+
+    /// What the undo history is found by when `out`, what was written, is read again. The
+    /// steps only fit the text they were made in, so it has to be the same then.
+    fn undo_hash(&self, out: &str) -> u64 {
+        let hash = hash_bytes(out.as_bytes());
+        if !self.crlf && is_crlf(out) {
+            hash ^ KEEPS_CR
+        } else if self.crlf && self.ends_with_cr() {
+            // Not what is read then: no history rather than a wrong one.
+            !hash
+        } else {
+            hash
+        }
     }
 
     /// Writes lines `l1..=l2` to `path`, leaving this document as it is.

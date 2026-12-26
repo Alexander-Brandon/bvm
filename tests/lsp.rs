@@ -736,3 +736,125 @@ fn a_partly_made_edit_is_not_applied() {
     assert!(why.starts_with("left out 1 file operation:"), "{got}");
     assert_eq!(s.ed.doc.text.to_string(), "Afn main() {}");
 }
+
+/// The open picker's rows: label and detail.
+fn menu_rows(ed: &Editor) -> Vec<String> {
+    let m = ed.ide.menu.as_ref().expect("a menu");
+    m.shown
+        .iter()
+        .map(|(i, _)| format!("{} | {}", m.items[*i].0, m.items[*i].1))
+        .collect()
+}
+
+#[test]
+fn symbols_in_the_file() {
+    let text = "struct Dog;\n    fn bark() {}\n    fn béep() {}\n";
+    let Some(mut s) = Session::start("symbols", text, "utf-16") else {
+        return;
+    };
+    s.action("lsp.symbols");
+    s.wait("the symbols", |ed| ed.ide.menu.is_some());
+    assert_eq!(
+        menu_rows(&s.ed),
+        ["Dog | struct  :1", "bark | fn in Dog  :2", "béep | fn in Dog  :3"]
+    );
+    s.keys("bép");
+    assert_eq!(menu_rows(&s.ed), ["béep | fn in Dog  :3"]);
+    s.keys("<CR>");
+    assert_eq!((s.ed.line(), s.ed.col()), (2, 7));
+    s.keys("<C-o>");
+    assert_eq!(s.ed.line(), 0);
+}
+
+#[test]
+fn symbols_in_the_project() {
+    let Some(mut s) = Session::start("project-symbols", TEXT, "utf-16") else {
+        return;
+    };
+    let other = s.dir.join("another.rs");
+    s.ed.run_ex(&format!("e {}", other.display()));
+    s.in_step();
+    s.action("lsp.project_symbols");
+    s.wait("all symbols", |ed| menu_rows(ed).len() == 3);
+    s.keys("targ");
+    s.ed.send_picker_query(true);
+    s.wait("one symbol", |ed| menu_rows(ed).len() == 1);
+    let row = menu_rows(&s.ed).remove(0);
+    assert!(row.starts_with("target | fn  ") && row.ends_with("main.rs:1"), "{row}");
+
+    // The answer to `slow` comes after the one to `main`, and is dropped.
+    s.keys("<C-u>slow");
+    s.ed.send_picker_query(true);
+    s.keys("<C-u>main");
+    s.ed.send_picker_query(true);
+    s.wait("the later query's", |ed| menu_rows(ed)[0].starts_with("main"));
+    for _ in 0..5 {
+        if let Ok(m) = s.rx.recv_timeout(Duration::from_millis(50)) {
+            s.ed.handle_lsp(m);
+        }
+    }
+    assert_eq!(menu_rows(&s.ed).len(), 1);
+    s.keys("<CR>");
+    assert!(s.ed.doc.path.as_ref().unwrap().ends_with("main.rs"));
+    assert_eq!((s.ed.line(), s.ed.col()), (2, 3));
+}
+
+#[test]
+fn no_symbols_from_a_server_without_them() {
+    let Some(mut s) = Session::start("no-symbols", TEXT, "utf-8") else {
+        return;
+    };
+    for (action, what) in [("lsp.symbols", "symbols"), ("lsp.project_symbols", "project symbols")] {
+        s.action(action);
+        let m = s.ed.message.as_ref().unwrap();
+        assert!(
+            m.error && m.text.ends_with(&format!("doesn't offer {what}")),
+            "{}",
+            m.text
+        );
+        assert!(s.ed.ide.menu.is_none());
+    }
+}
+
+#[test]
+fn a_renamed_file_is_opened_again() {
+    let Some(mut s) = Session::start("renamed", "fn bad() {}\n", "utf-16") else {
+        return;
+    };
+    s.in_step();
+    s.keys("ix<Esc>");
+    let dir = s.dir.display().to_string();
+    s.ed.run_ex(&format!("Rename {dir}/main.rs {dir}/new.rs"));
+    assert!(s.ed.doc.diagnostics.is_empty());
+    s.in_step();
+    s.keys("ofn more() {}<Esc>");
+    s.in_step();
+    assert!(s.ed.doc.path.as_ref().unwrap().ends_with("new.rs"));
+    let log = fs::read_to_string(s.dir.join("logs/rust.log")).unwrap();
+    assert_eq!(log.matches("closed main.rs").count(), 1, "{log}");
+}
+
+#[test]
+fn another_servers_exit_changes_nothing_here() {
+    let Some(mut s) = Session::start("two-servers", "fn a() {}\n", "utf-8") else {
+        return;
+    };
+    let fake = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake_lsp.py");
+    let one = |lang: &str| {
+        format!(
+            "[[language]]\nname = \"{lang}\"\nserver = {{ command = \"python3\", args = [\"-I\", \"{fake}\", \"utf-8\"] }}\n"
+        )
+    };
+    fs::write(s.dir.join("languages.toml"), one("rust") + &one("lua")).unwrap();
+    s.ed.apply_config(&bvm::config::Config::load(&s.dir));
+    s.in_step();
+    let rust = s.ed.ide.server.unwrap();
+    fs::write(s.dir.join("b.lua"), "local b = 1\n").unwrap();
+    s.keys(&format!(":e {}<CR>", s.dir.join("b.lua").display()));
+    s.in_step();
+    assert_ne!(s.ed.ide.server, Some(rust));
+    s.ed.handle_lsp(bvm::lsp::Incoming::Exited { server: rust });
+    s.keys("x");
+    s.in_step();
+    assert_eq!(mirror(&s.ed).unwrap(), "ocal b = 1\n");
+}

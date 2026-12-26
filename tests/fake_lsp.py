@@ -16,6 +16,9 @@ step. Its first argument picks the position encoding: utf-8 or utf-16 (default).
   rename           every occurrence, through a workspace edit
   completion       alpha, alphabet (adds an import, in two edits at one place), beta (replaces the word)
   formatting       trailing white space removed
+  documentSymbol   every `struct` and `fn`; a function is inside the struct above it
+  workspace/symbol the same as a flat list for every open file, by part of the name, and
+                   `slow` first waits for the next two messages
   codeAction       "Add semicolon" at the end of the line
   signatureHelp    for f(a, b) while the cursor is inside the parentheses
 """
@@ -134,6 +137,8 @@ def handle(msg):
             "typeDefinitionProvider": True,
             "implementationProvider": True,
             "renameProvider": True,
+            "documentSymbolProvider": ENC == "utf-16",
+            "workspaceSymbolProvider": ENC == "utf-16",
             "documentFormattingProvider": True,
             "codeActionProvider": True,
             "completionProvider": {"triggerCharacters": ["."]},
@@ -153,6 +158,10 @@ def handle(msg):
             a, b = offset(t, c["range"]["start"]), offset(t, c["range"]["end"])
             docs[uri] = t[:a] + c["text"] + t[b:]
         publish(uri)
+    elif method == "textDocument/didClose":
+        del docs[p["textDocument"]["uri"]]
+        sys.stderr.write("closed %s\n" % p["textDocument"]["uri"].rsplit("/", 1)[1])
+        sys.stderr.flush()
     elif method == "textDocument/didSave":
         # To the log, for tests to read.
         sys.stderr.write("saved %s\n" % p["textDocument"]["uri"].rsplit("/", 1)[1])
@@ -186,6 +195,25 @@ def handle(msg):
         kw = "struct" if method.endswith("typeDefinition") else "impl"
         reply([{"uri": uri, "range": rng(text, m.start(1), m.end(1))}
                for m in re.finditer(r"^%s (%s)\b" % (kw, re.escape(word)), text, re.M)])
+    elif method == "textDocument/documentSymbol":
+        text = docs[p["textDocument"]["uri"]]
+        out = []
+        for m in re.finditer(r"^\s*(struct|fn) (\w+)", text, re.M):
+            s = {"name": m.group(2), "kind": 23 if m.group(1) == "struct" else 12,
+                 "range": rng(text, m.start(), m.end()), "selectionRange": rng(text, m.start(2), m.end(2))}
+            if m.group(1) == "fn" and out:
+                out[-1].setdefault("children", []).append(s)
+            else:
+                out.append(s)
+        reply(out)
+    elif method == "workspace/symbol":
+        if p["query"] == "slow":
+            # Answered late, after its cancelling and the next query.
+            handle(read())
+            handle(read())
+        reply([{"name": m.group(1), "kind": 12, "location": {"uri": uri, "range": rng(text, m.start(1), m.end(1))}}
+               for uri, text in docs.items() for m in re.finditer(r"^\s*fn (\w+)", text, re.M)
+               if p["query"] in m.group(1) or p["query"] == "slow"])
     elif method == "textDocument/completion":
         uri = p["textDocument"]["uri"]
         text = docs[uri]

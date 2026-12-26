@@ -76,6 +76,21 @@ pub fn changed_since(path: &Path, then: Option<Stamp>) -> bool {
     }
 }
 
+/// Whether there is a file at `path` that its permissions keep from being changed.
+/// Replacing it, as [`write_file`] does, would work all the same.
+pub fn read_only(path: &Path) -> bool {
+    let Ok(m) = fs::metadata(path) else { return false };
+    if m.permissions().mode() & 0o222 == 0 {
+        // Also for root, who may write to it.
+        return true;
+    }
+    let Ok(name) = std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str())) else {
+        return false;
+    };
+    // SAFETY: `name` ends in a NUL and lives through the call.
+    unsafe { libc::access(name.as_ptr(), libc::W_OK) != 0 }
+}
+
 /// Writes `bytes` to `path` so that a crash, a full disk or a killed process
 /// leaves either the old file or the new one, never half of one: into a new
 /// file beside it, flushed to disk, then renamed over it.

@@ -433,6 +433,7 @@ impl Editor {
             }
             '\0' => self.insert_key(c),
             c if (c.is_control() && c != keys::TAB) || keys::is_special(c) => {}
+            c if self.wrap_selection(c) => {}
             c => {
                 let after_blank = self.cursor > 0 && self.doc.text.char(self.cursor - 1).is_whitespace();
                 let typed = self.insert.as_ref().is_some_and(|s| !s.keys.is_empty());
@@ -498,13 +499,23 @@ impl Editor {
             keys::RIGHT if !extend && selected.is_some() => self.set_cursor(selected.map_or(0, |s| s.1)),
             keys::LEFT => self.set_cursor(self.cursor.saturating_sub(1)),
             keys::RIGHT => self.set_cursor(self.cursor + 1),
-            keys::UP if line == 0 => self.set_cursor(0),
-            keys::DOWN if line == self.last_line() => self.set_cursor(len),
-            keys::UP => self.goto_line(line - 1),
-            keys::DOWN => self.goto_line(line + 1),
+            keys::UP | keys::DOWN => {
+                let at = self.place_of(self.cursor);
+                match self.step(at, if key == keys::UP { -1 } else { 1 }) {
+                    to if to != at => self.goto_place(to),
+                    _ => self.set_cursor(if key == keys::UP { 0 } else { len }),
+                }
+            }
             keys::PAGE_UP | keys::PAGE_DOWN if self.page_diff(key == keys::PAGE_DOWN, page) => {}
-            keys::PAGE_UP => self.goto_line(line.saturating_sub(page)),
-            keys::PAGE_DOWN => self.goto_line(line + page),
+            keys::PAGE_UP | keys::PAGE_DOWN => {
+                let by = page as isize;
+                let to = self.step(self.place_of(self.cursor), if key == keys::PAGE_UP { -by } else { by });
+                self.goto_place(to);
+            }
+            // Of the row first, when lines wrap, then of the line.
+            keys::HOME | keys::END if self.row_edge(key == keys::END).is_some_and(|p| p != self.cursor) => {
+                self.set_cursor(self.row_edge(key == keys::END).unwrap_or(self.cursor))
+            }
             keys::HOME => {
                 // The first char of the text, then of the line.
                 let start = self.doc.line_start(line);

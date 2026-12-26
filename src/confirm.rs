@@ -59,9 +59,9 @@ impl Editor {
             saved_cursor: self.cursor,
         });
         if !self.confirm_next() {
-            self.confirm = None;
+            let done = self.confirm.take().map_or(Ok(()), |st| st.re.finished());
             self.doc.commit();
-            self.error(format!("E486: Pattern not found: {pattern}"));
+            self.error(done.err().unwrap_or(format!("E486: Pattern not found: {pattern}")));
         }
     }
 
@@ -87,6 +87,9 @@ impl Editor {
             }
             let text = self.sub_line_text(st.line);
             let Some(m) = st.re.find_at(&text, st.col.min(text.len())) else {
+                if st.re.gave_up() {
+                    return false;
+                }
                 next_line(st);
                 continue;
             };
@@ -208,6 +211,9 @@ impl Editor {
         if st.subs > 2 {
             let ln = if st.changed_lines == 1 { "line" } else { "lines" };
             self.info(format!("{} substitutions on {} {ln}", st.subs, st.changed_lines));
+        }
+        if let Err(e) = st.re.finished() {
+            self.error(e);
         }
     }
 }

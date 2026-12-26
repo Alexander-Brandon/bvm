@@ -99,6 +99,11 @@ fn sync(cfg: &Config) -> Result<(), String> {
             eprintln!("bvm: {e}");
         }
     }
+    // Grammars not listed are removed below, so the list has to be the one that was meant.
+    let doubtful = |e: &String| e.starts_with("languages.toml:") || e.starts_with("config.toml: languages");
+    if cfg.unreadable || cfg.errors.iter().any(doubtful) {
+        return Err("grammars left as they were: fix the languages list first".into());
+    }
     let want = wanted(cfg);
     let mut fetcher = Fetcher::new(cfg)?;
     let mut failed = 0;
@@ -481,6 +486,40 @@ pub fn health(cfg: &Config) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sync_removes_nothing_when_the_list_is_in_doubt() {
+        let dir = std::env::temp_dir().join(format!("bvm-install-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("grammars")).unwrap();
+        fs::create_dir_all(dir.join("queries/json")).unwrap();
+        let installed = ["grammars/json.so", "grammars/json.rev", "queries/json/highlights.scm"];
+        for f in installed {
+            fs::write(dir.join(f), "x").unwrap();
+        }
+        let sync = || grammar_command(&["sync".into()], &Config::load(&dir));
+        let left = || installed.iter().filter(|f| dir.join(f).exists()).count();
+
+        let configs: [&[u8]; 4] = [
+            b"languages = [\"json\"",
+            b"languages = \"json\"",
+            b"languages = [\"jsonn\"]",
+            b"languages = [\"json\"] # \xff",
+        ];
+        for text in configs {
+            fs::write(dir.join("config.toml"), text).unwrap();
+            assert_eq!((sync(), left()), (1, 3), "{}", String::from_utf8_lossy(text));
+        }
+        fs::write(dir.join("config.toml"), "languages = []").unwrap();
+        fs::write(dir.join("languages.toml"), "[[language]").unwrap();
+        assert_eq!((sync(), left()), (1, 3));
+
+        // An empty list that can be read still removes it, whatever else is wrong.
+        fs::remove_file(dir.join("languages.toml")).unwrap();
+        fs::write(dir.join("config.toml"), "languages = []\ntheme = 1").unwrap();
+        assert_eq!((sync(), left()), (0, 0));
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn git_fetch_steps() {

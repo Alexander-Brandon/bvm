@@ -261,6 +261,7 @@ fn mouse_rounds(rounds: usize, style: &str) {
         ed.regs.use_clipboard = false;
         ed.plugins = bvm::plugins::Plugins::new(bvm::plugins::BUILT_IN);
         ed.run_ex(&format!("set mouse showtabline=2 editorstyle={style}"));
+        ed.opts.wrap = round / TEXTS.len() % 2 == 1;
         ed.settle_style();
         let mut log = Vec::new();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -387,6 +388,7 @@ fn key_rounds(rounds: usize, cursors: bool) {
         ed.runtime = Some(rt.clone());
         ed.attach_language();
         ed.view.height = 5;
+        ed.opts.wrap = round / TEXTS.len() % 2 == 1;
         ed.regs.use_clipboard = false;
         let mut log = Vec::new();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

@@ -3,7 +3,8 @@
 //!
 //! Both show one folder at a time: its sub-folders first, then its files.
 //! Enter opens the folder or file under the cursor; `-`, `J`, or Enter on the
-//! `../` line at the top goes up a level.
+//! `../` line at the top goes up a level. `a`, `r` and `d` make, rename and delete
+//! (see [`crate::file_ops`]).
 
 use std::path::{Path, PathBuf};
 
@@ -331,6 +332,9 @@ impl Editor {
             return self.open_from_listing(&path);
         }
         if used {
+            return;
+        }
+        if self.file_key(c) {
             return;
         }
         match c {

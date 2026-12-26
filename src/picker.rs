@@ -222,6 +222,7 @@ impl Editor {
                 self.plugin_picker_event(index, id, msg);
             }
             MenuAction::Grep { .. } => self.grep_query(),
+            MenuAction::Symbols { .. } => self.symbol_query(),
             _ => {}
         }
     }

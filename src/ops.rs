@@ -18,6 +18,8 @@ pub(crate) struct Dest {
     pub keep_col: bool,
     /// `$`: remember "end of line" as the column.
     pub to_end: bool,
+    /// `gj`: the column on screen to remember.
+    pub x: Option<usize>,
 }
 
 impl Dest {
@@ -29,6 +31,7 @@ impl Dest {
             jump: false,
             keep_col: false,
             to_end: false,
+            x: None,
         }
     }
     fn incl(pos: usize) -> Self {
@@ -137,8 +140,16 @@ impl Editor {
                 }
                 Dest::at(p)
             }
-            Motion::Down | Motion::Up => {
-                let target = if *m == Motion::Down {
+            Motion::RowDown | Motion::RowUp if self.wraps() => {
+                let rows = isize::try_from(n).unwrap_or(isize::MAX);
+                let (pos, x) = self.row_dest(if *m == Motion::RowDown { rows } else { -rows })?;
+                Dest {
+                    x: Some(x),
+                    ..Dest::at(pos)
+                }
+            }
+            Motion::Down | Motion::Up | Motion::RowDown | Motion::RowUp => {
+                let target = if matches!(m, Motion::Down | Motion::RowDown) {
                     if line >= last {
                         return None;
                     }
@@ -347,10 +358,11 @@ impl Editor {
                             b
                         }
                     }
-                    _ => top + (bottom - top) / 2,
+                    _ => self.wrapped_middle().map_or(top + (bottom - top) / 2, |p| p.line),
                 }
                 .clamp(top, bottom);
-                Dest::line(motion::first_non_blank(doc, target)).jump()
+                let pos = motion::first_non_blank(doc, target);
+                Dest::line(self.wrapped_in_view(pos, off, m).unwrap_or(pos)).jump()
             }
             Motion::SearchNext | Motion::SearchPrevious => {
                 let Some((pattern, forward)) = self.search.clone() else {
@@ -584,7 +596,11 @@ impl Editor {
         count: usize,
         smart: bool,
     ) -> Result<Option<(usize, usize)>, String> {
-        let re = self.compile(pattern, smart)?;
+        let mut re = self.compile(pattern, smart)?;
+        if matches!(self.mode, Mode::CmdLine { .. }) {
+            // Searching while it is typed.
+            re = re.quick();
+        }
         let lines = self.doc.len_lines();
         let mut pos = from;
         let mut found = None;
@@ -610,6 +626,7 @@ impl Editor {
                 }
                 let chars = self.line_chars(l);
                 let matches = re.find_all(&chars);
+                re.finished()?;
                 let ls = self.doc.line_start(l);
                 let limit = self.doc.line_len(l);
                 let pick = if step == 0 {
@@ -688,6 +705,7 @@ impl Editor {
         if d.to_end {
             self.want_col = usize::MAX;
         }
+        self.want_x = d.x.map(|x| (self.cursor, x));
     }
 
     // ---- Normal mode commands --------------------------------------------------
@@ -759,7 +777,7 @@ impl Editor {
                 let text: String = self.doc.text.slice(self.cursor..end).chars().map(toggle_case).collect();
                 let at = self.cursor;
                 self.doc.replace(at, end, &text);
-                self.set_cursor(end);
+                self.set_cursor(at + text.chars().count());
             }
             Act::SetMark(c) => {
                 let name = if *c == '`' { '\'' } else { *c };
@@ -785,23 +803,24 @@ impl Editor {
                 self.doc.begin(self.cursor);
                 self.increment(count, *subtract);
             }
+            Act::Wrap(target, around) => self.wrap_target(target, cmd.count, around),
+            Act::Unwrap(what) => self.replace_pair(*what, count, None),
+            Act::Rewrap(what, around) => self.replace_pair(*what, count, Some(around)),
             Act::Page { down } => {
                 let h = self.view.height.max(3) - 2;
-                let last = self.last_line();
+                let off = self.opts.scrolloff.min(h / 2);
                 let rows = isize::try_from(h.saturating_mul(count)).unwrap_or(isize::MAX);
                 if self.scroll_diff_lines(if *down { rows } else { -rows }) {
                     // In rows, as filler takes some of them.
                 } else if *down {
-                    self.view.top = (self.view.top + h * count).min(last);
-                    self.goto_line(
-                        self.line()
-                            .max(self.view.top + self.opts.scrolloff.min(h / 2))
-                            .min(last),
-                    );
+                    let at = self.place_of(self.cursor);
+                    self.set_top(self.step(self.top(), rows));
+                    self.goto_place(at.max(self.step(self.top(), off as isize)));
                 } else {
-                    self.view.top = self.view.top.saturating_sub(h * count);
-                    let bottom = self.view.top + self.view.height.saturating_sub(1);
-                    self.goto_line(self.line().min(bottom.saturating_sub(self.opts.scrolloff.min(h / 2))));
+                    let at = self.place_of(self.cursor);
+                    self.set_top(self.step(self.top(), -rows));
+                    let bottom = self.view.height.saturating_sub(1).saturating_sub(off);
+                    self.goto_place(at.min(self.step(self.top(), bottom as isize)));
                 }
             }
             _ => {}
@@ -811,21 +830,17 @@ impl Editor {
     fn scroll_half(&mut self, down: bool, count: Option<usize>) {
         let half = count.unwrap_or((self.view.height / 2).max(1));
         let rows = isize::try_from(half).unwrap_or(isize::MAX);
-        if self.half_diff(if down { rows } else { -rows }) {
+        let by = if down { rows } else { -rows };
+        if self.half_diff(by) {
             return;
         }
-        let line = self.line();
-        let last = self.last_line();
-        if (down && line == last) || (!down && line == 0) {
+        let at = self.place_of(self.cursor);
+        let to = self.step(at, by);
+        if to == at {
             return self.fail();
         }
-        if down {
-            self.view.top = (self.view.top + half).min(last);
-            self.goto_line((line + half).min(last));
-        } else {
-            self.view.top = self.view.top.saturating_sub(half);
-            self.goto_line(line.saturating_sub(half));
-        }
+        self.set_top(self.step(self.top(), by));
+        self.goto_place(to);
     }
 
     fn replace_chars(&mut self, c: char, count: usize) {
@@ -909,7 +924,7 @@ impl Editor {
         }
     }
 
-    fn object_region(&mut self, obj: Object, count: usize) -> Option<Region> {
+    pub(crate) fn object_region(&mut self, obj: Object, count: usize) -> Option<Region> {
         let r = self.select_object(self.cursor, obj, count)?;
         if r.linewise {
             let first = self.doc.line_of(r.start);
@@ -982,7 +997,7 @@ impl Editor {
     }
 
     /// Char range of a block on one line, and spaces needed to pad it to full width.
-    fn block_cols(&self, line: usize, r: Region) -> (usize, usize, usize) {
+    pub(crate) fn block_cols(&self, line: usize, r: Region) -> (usize, usize, usize) {
         let Region::Block {
             left, right, to_end, ..
         } = r
@@ -1115,11 +1130,12 @@ impl Editor {
                 self.goto_first_non_blank(first);
             }
             Op::Lower | Op::Upper | Op::ToggleCase | Op::Rot13 => {
-                let f: fn(char) -> char = match op {
-                    Op::Lower => |c| c.to_lowercase().next().unwrap_or(c),
-                    Op::Upper => |c| c.to_uppercase().next().unwrap_or(c),
+                // One char can become two.
+                let f: fn(char) -> String = match op {
+                    Op::Lower => |c| c.to_lowercase().collect(),
+                    Op::Upper => |c| c.to_uppercase().collect(),
                     Op::ToggleCase => toggle_case,
-                    _ => rot13,
+                    _ => |c| rot13(c).into(),
                 };
                 self.map_region(region, f);
                 match region {
@@ -1176,7 +1192,7 @@ impl Editor {
         }
     }
 
-    fn map_region(&mut self, region: Region, f: fn(char) -> char) {
+    fn map_region(&mut self, region: Region, f: fn(char) -> String) {
         let ranges: Vec<(usize, usize)> = match region {
             Region::Chars(s, e) => vec![(s, e)],
             Region::Lines(a, b) => vec![(self.doc.line_start(a), self.line_end(b))],
@@ -1878,6 +1894,10 @@ impl Editor {
                 };
                 self.apply_op(op, region, reg, 1, false, Some(span));
             }
+            Act::VisualWrap(around) => {
+                self.exit_visual(kind);
+                self.wrap_region(region, around);
+            }
             Act::VisualReplace(c) => {
                 self.exit_visual(kind);
                 let c = *c;
@@ -2076,13 +2096,13 @@ fn comment_body(line: &str, open: &str, close: &str) -> Option<String> {
     Some(format!("{}{rest}", &line[..start]))
 }
 
-pub(crate) fn toggle_case(c: char) -> char {
+pub(crate) fn toggle_case(c: char) -> String {
     if c.is_lowercase() {
-        c.to_uppercase().next().unwrap_or(c)
+        c.to_uppercase().collect()
     } else if c.is_uppercase() {
-        c.to_lowercase().next().unwrap_or(c)
+        c.to_lowercase().collect()
     } else {
-        c
+        c.into()
     }
 }
 

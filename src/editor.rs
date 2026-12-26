@@ -59,6 +59,8 @@ pub struct Message {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct View {
     pub top: usize,
+    /// How many rows of that line are above the window, when lines wrap.
+    pub(crate) skip: usize,
     /// Leftmost display column shown.
     pub left: usize,
     pub height: usize,
@@ -133,6 +135,9 @@ pub struct Editor {
     pub cursor: usize,
     /// Display column `j` and `k` aim for; `usize::MAX` after `$`.
     pub(crate) want_col: usize,
+    /// The column on screen that moving by rows of wrapped lines keeps to, while the
+    /// cursor is at this place.
+    pub(crate) want_x: Option<(usize, usize)>,
     pub opts: Options,
     /// What the terminal said it can do at startup.
     pub caps: crate::termcaps::Caps,
@@ -186,6 +191,8 @@ pub struct Editor {
     pub global_marks: HashMap<char, GlobalMark>,
     pub(crate) state_dir: Option<PathBuf>,
     pub(crate) undo_dir: Option<PathBuf>,
+    /// Moves a file or folder to the Trash, its path added at the end.
+    pub trash_command: Vec<String>,
     pub message: Option<Message>,
     pub view: View,
     pub mouse: crate::mouse::Mouse,
@@ -241,6 +248,8 @@ pub struct Editor {
     pub reload_requested: bool,
     /// `:restart`: run the binary again once the main loop ends.
     pub restart_requested: bool,
+    /// `:wqa!` quit with text that has no file name: it stays in the session.
+    pub(crate) quit_keeps: bool,
     pub lsp: crate::lsp::Client,
     pub ide: crate::ide::Ide,
     /// Files open in the background (see [`crate::buffers`]).
@@ -255,7 +264,7 @@ pub struct Editor {
     /// The plugins compiled into this binary (see [`crate::plugins`]).
     pub plugins: crate::plugins::Plugins,
     /// Each file's buffer number, less one: numbers are never reused.
-    pub(crate) buffer_numbers: Vec<PathBuf>,
+    pub(crate) numbered: Vec<crate::buffers::Numbered>,
     /// What is kept for next time (see [`crate::session`]).
     pub(crate) session: Option<crate::session::Session>,
     /// The tab line's order and names, worked out again when the open files change.
@@ -291,6 +300,7 @@ impl Editor {
             mode: Mode::Normal,
             cursor: 0,
             want_col: 0,
+            want_x: None,
             opts: Options::default(),
             caps: Default::default(),
             regs,
@@ -325,6 +335,7 @@ impl Editor {
             global_marks: HashMap::new(),
             state_dir: None,
             undo_dir: None,
+            trash_command: crate::file_ops::trash_command(),
             message: None,
             windows: Default::default(),
             resizing: false,
@@ -359,6 +370,7 @@ impl Editor {
             noremap: 0,
             reload_requested: false,
             restart_requested: false,
+            quit_keeps: false,
             lsp: Default::default(),
             ide: Default::default(),
             parked: Vec::new(),
@@ -368,14 +380,14 @@ impl Editor {
             explore: None,
             focus: crate::explorer::Focus::Editor,
             plugins: Default::default(),
-            buffer_numbers: Vec::new(),
+            numbered: Vec::new(),
             session: None,
             tab_cache: Default::default(),
         };
         ed.want_col = ed.cursor_display_col();
         // The first file is buffer 1.
         if let Some(p) = ed.doc.path.clone() {
-            ed.buffer_number(&p);
+            ed.number_of(ed.doc.id, Some(&p));
         }
         ed
     }
@@ -475,6 +487,11 @@ impl Editor {
             language: None,
             syntax: None,
         };
+        if !a.opts.wrap_chosen {
+            let end = self.doc.path.as_ref().and_then(|p| p.extension());
+            let end = end.map(|e| e.to_string_lossy().to_lowercase());
+            a.opts.wrap = matches!(end.as_deref(), Some("md" | "markdown" | "txt" | "text"));
+        }
         let Some(rt) = self.runtime.clone() else {
             return (a, None);
         };
@@ -594,6 +611,7 @@ impl Editor {
         let start = self.doc.line_start(line);
         self.cursor = start + (pos - start).min(self.max_col(line));
         self.want_col = self.cursor_display_col();
+        self.want_x = None;
     }
 
     /// Display column the cursor shows at. Outside Insert mode a tab shows the
@@ -619,6 +637,7 @@ impl Editor {
             self.col_for_display(line, self.want_col, max)
         };
         self.cursor = self.doc.line_start(line) + col;
+        self.want_x = None;
     }
 
     pub(crate) fn goto_first_non_blank(&mut self, line: usize) {
@@ -1482,7 +1501,7 @@ impl Editor {
             c => {
                 if self.mode == Mode::Replace {
                     self.replace_char(c);
-                } else {
+                } else if !self.type_pair(c) {
                     self.smart_outdent(c);
                     self.type_text(&c.to_string());
                 }
@@ -1601,6 +1620,9 @@ impl Editor {
                 }
                 None => self.cursor -= 1,
             }
+            return;
+        }
+        if self.delete_pair() {
             return;
         }
         if self.cursor > 0 {
@@ -2048,7 +2070,6 @@ impl Editor {
         if height == 0 || width == 0 {
             return;
         }
-        let line = self.line();
         let off = if self.mouse.hold {
             0
         } else {
@@ -2058,24 +2079,36 @@ impl Editor {
         let diff = self.scroll_diff(height, off);
         if self.is_adrift() {
             self.view.top = self.view.top.min(last);
+            self.set_top(self.top());
             return;
         }
         if diff {
             // Filler counts too, so that has seen to it.
-        } else if line < self.view.top + off {
-            self.view.top = line.saturating_sub(off);
-        } else if line + off >= self.view.top + height {
-            self.view.top = (line + off + 1).saturating_sub(height).min(last);
+        } else {
+            let at = self.place_of(self.cursor);
+            let top = self.top();
+            let down = self.rows_between(top, at, height);
+            if down.is_none_or(|d| d < off) {
+                self.set_top(self.step(at, -(off as isize)));
+            } else if down.is_some_and(|d| d + off >= height) {
+                self.set_top(self.step(at, -((height - 1 - off) as isize)));
+            } else {
+                self.set_top(top);
+            }
         }
-        if !diff {
-            self.view.top = self.view.top.min(line);
+        if self.wraps() {
+            self.view.left = 0;
+            return;
         }
 
         let col = self.cursor_display_col();
         if col < self.view.left {
             self.view.left = col;
-        } else if col >= self.view.left + width {
-            self.view.left = col + 1 - width;
+        } else {
+            // All of a wide char, where there is room for it. A tab's cursor is on its end.
+            let c = self.doc.char_at(self.cursor).filter(|c| *c != '\t');
+            let cells = c.map_or(1, |c| char_width(c, col, 1)).clamp(1, width);
+            self.view.left = self.view.left.max((col + cells).saturating_sub(width));
         }
     }
 }
@@ -2088,7 +2121,10 @@ fn is_change(act: &Act) -> bool {
         Act::Operate(op, _) if *op != Op::Yank
     ) || matches!(
         act,
-        Act::DeleteChar
+        Act::Wrap(..)
+            | Act::Unwrap(_)
+            | Act::Rewrap(..)
+            | Act::DeleteChar
             | Act::DeleteCharBefore
             | Act::DeleteToEnd
             | Act::Put { .. }

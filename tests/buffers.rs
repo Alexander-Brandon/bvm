@@ -281,3 +281,138 @@ fn writing_all_goes_on_after_a_failure() {
         ("my a.txt\n".into(), "my d.txt\n".into())
     );
 }
+
+fn labels(ed: &mut Editor) -> Vec<String> {
+    ed.tabs().into_iter().map(|t| t.label).collect()
+}
+
+/// A note without a file name, then files a and b; b is shown.
+fn note_and_files(name: &str) -> (Editor, PathBuf) {
+    let (_, dir) = three_files(name);
+    let mut ed = Editor::new(Document::empty());
+    ed.regs.use_clipboard = false;
+    ed.type_keys("inote<Esc>");
+    for f in ["a.txt", "b.txt"] {
+        ed.run_ex(&format!("e {}", dir.join(f).display()));
+    }
+    (ed, dir)
+}
+
+#[test]
+fn text_without_a_name_can_be_gone_back_to() {
+    let (mut ed, dir) = note_and_files("unnamed");
+    let on_note = |ed: &Editor| ed.doc.path.is_none() && ed.doc.text == "note";
+    assert_eq!(labels(&mut ed), ["[No Name]", "a.txt", "b.txt"]);
+    assert_eq!(rows(&mut ed, 60, 8)[0], " 1 [No Name] +  2 a.txt  3 b.txt");
+    for command in ["bn", "bp 2", "b 1", "b [No Name]"] {
+        ed.run_ex(command);
+        assert!(on_note(&ed), "{command}");
+        assert_eq!(message(&ed), "\"[No Name]\" [Modified] 1L");
+        ed.run_ex("b b.txt");
+    }
+    ed.run_action(bvm::keymap::Action::Named("buffer.1"));
+    assert!(on_note(&ed));
+    ed.run_ex("b b.txt");
+    ed.type_keys(":ls<CR>");
+    let menu = ed.ide.menu.as_ref().unwrap();
+    assert_eq!((menu.items[0].0.as_str(), menu.selected), ("  1   [No Name] [+]", 0));
+    ed.type_keys("<CR>");
+    assert!(on_note(&ed));
+
+    // With a name it stays where it was, also if the file had a number before.
+    ed.run_ex("b a.txt");
+    ed.run_ex("bd");
+    ed.run_ex("b 1");
+    ed.run_ex(&format!("w! {}", dir.join("a.txt").display()));
+    assert_eq!(labels(&mut ed), ["a.txt", "b.txt"]);
+    assert_eq!(ed.buffers().iter().map(|b| b.number).collect::<Vec<_>>(), [1, 3]);
+    assert_eq!(fs::read_to_string(dir.join("a.txt")).unwrap(), "note\n");
+    ed.run_ex("q");
+    assert!(ed.quit);
+}
+
+#[test]
+fn closing_text_without_a_name() {
+    let (mut ed, _) = note_and_files("unnamed-close");
+    ed.run_ex("bd 1");
+    assert!(message(&ed).starts_with("E89"), "{}", message(&ed));
+    ed.run_ex("b 1");
+    ed.run_ex("bd");
+    assert!(message(&ed).starts_with("E89"), "{}", message(&ed));
+    // b was shown before it.
+    ed.run_ex("bd!");
+    assert_eq!(shown(&ed), "b.txt");
+    assert_eq!(labels(&mut ed), ["a.txt", "b.txt"]);
+
+    // From the background, and as the one that is gone back to.
+    let (mut ed, _) = note_and_files("unnamed-close-2");
+    ed.run_ex("bd! 1");
+    assert_eq!(labels(&mut ed), ["a.txt", "b.txt"]);
+    let (mut ed, _) = note_and_files("unnamed-close-3");
+    ed.run_ex("bd");
+    ed.run_ex("bd");
+    assert_eq!(ed.doc.text, "note");
+}
+
+#[test]
+fn an_empty_buffer_without_a_name_goes() {
+    let (_, dir) = three_files("blank");
+    let mut ed = Editor::new(Document::empty());
+    assert_eq!(labels(&mut ed), ["[No Name]"]);
+    ed.run_ex(&format!("e {}", dir.join("a.txt").display()));
+    assert_eq!(labels(&mut ed), ["a.txt"]);
+    assert_eq!(ed.buffers()[0].number, 1);
+}
+
+#[test]
+fn jumps_in_text_without_a_name() {
+    let (_, dir) = three_files("unnamed-jumps");
+    let mut ed = Editor::new(Document::empty());
+    ed.regs.use_clipboard = false;
+    ed.type_keys("ione<CR>two<CR>three<Esc>ggG");
+    ed.type_keys("mA");
+    ed.run_ex(&format!("e {}", dir.join("a.txt").display()));
+    ed.type_keys("<C-o>");
+    assert_eq!((ed.doc.path.is_none(), ed.line()), (true, 0));
+    // Once it is closed its places are left out.
+    ed.run_ex("b a.txt");
+    ed.run_ex("bd! 1");
+    ed.type_keys("<C-o>");
+    assert_eq!(shown(&ed), "a.txt");
+}
+
+#[test]
+fn writing_over_a_file_that_is_open() {
+    let (mut ed, dir) = three_files("write-over");
+    let path = |f: &str| dir.join(f).display().to_string();
+    // c is shown, a and b are in the background.
+    ed.type_keys("x");
+    ed.run_ex(&format!("w! {}", path("b.txt")));
+    assert_eq!(fs::read_to_string(dir.join("b.txt")).unwrap(), ".txt\n");
+    assert_eq!(labels(&mut ed), ["a.txt", "b.txt"]);
+    assert_eq!(ed.doc.text.to_string(), ".txt");
+    ed.type_keys("u");
+    assert_eq!(ed.doc.text.to_string(), "c.txt");
+    ed.run_ex("w");
+    assert_eq!(fs::read_to_string(dir.join("b.txt")).unwrap(), "c.txt\n");
+
+    // Not over changes that are nowhere else.
+    ed.run_ex(&format!("e {}", path("a.txt")));
+    ed.type_keys("x");
+    ed.run_ex(&format!("e {}", path("b.txt")));
+    ed.run_ex(&format!("w! {}", path("a.txt")));
+    assert!(message(&ed).contains("unsaved changes"), "{}", message(&ed));
+    assert_eq!(fs::read_to_string(dir.join("a.txt")).unwrap(), "a.txt\n");
+    assert_eq!(shown(&ed), "b.txt");
+    ed.run_ex("bn");
+    ed.run_ex("bp");
+    assert_eq!(ed.buffers().len(), 2);
+
+    // Nor when that file was never saved.
+    ed.run_ex(&format!("e {}", path("new.txt")));
+    ed.type_keys("ihi<Esc>");
+    ed.run_ex(&format!("e {}", path("b.txt")));
+    ed.run_ex(&format!("w {}", path("new.txt")));
+    assert!(message(&ed).contains("unsaved changes"), "{}", message(&ed));
+    assert!(!dir.join("new.txt").exists());
+}

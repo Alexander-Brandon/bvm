@@ -256,6 +256,9 @@ fn random_window_commands() {
             15 => ed.type_keys("dG"),
             16 => ed.type_keys("u"),
             17 => ed.type_keys("onew<CR>line<Esc>"),
+            // Rows of wrapped lines, taller than some windows.
+            23 => ed.type_keys("oa long line of words <Esc>yy20pgJgJgJ3gj<C-e>"),
+            24 => ed.run_ex("set wrap!"),
             18 => ed.type_keys("G"),
             19 => ed.type_keys("gg"),
             20 => ed.type_keys(":%s/new/older"),

@@ -124,7 +124,7 @@ pub struct Config {
     pub plugin_config: BTreeMap<String, toml::Table>,
     pub build: Build,
     pub errors: Vec<String>,
-    /// config.toml or languages.toml isn't valid TOML at all. A running editor
+    /// config.toml or languages.toml can't be read, or isn't valid TOML at all. A running editor
     /// keeps its last good config rather than fall back to defaults mid-edit.
     pub unreadable: bool,
 }
@@ -169,13 +169,18 @@ impl Config {
         };
 
         let path = dir.join("languages.toml");
-        if let Ok(text) = std::fs::read_to_string(&path) {
-            match Languages::load(Some(&text)) {
+        match std::fs::read_to_string(&path) {
+            Ok(text) => match Languages::load(Some(&text)) {
                 Ok(l) => cfg.languages = l,
                 Err(e) => {
                     cfg.unreadable |= text.parse::<toml::Table>().is_err();
                     errors.push(format!("languages.toml: {}", one_line(&e)));
                 }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                cfg.unreadable = true;
+                errors.push(format!("languages.toml: {e}"));
             }
         }
 
@@ -194,7 +199,13 @@ impl Config {
                     toml::Table::new()
                 }
             },
-            Err(_) => toml::Table::new(),
+            Err(e) => {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    cfg.unreadable = true;
+                    errors.push(format!("config.toml: {e}"));
+                }
+                toml::Table::new()
+            }
         };
         // Read first: key bindings may use the listed plugins' actions.
         errors.extend(crate::plugins::check_specs(specs));

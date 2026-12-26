@@ -6,7 +6,7 @@ a language server client, TOML config and themes, and a small dependency tree.
 ## Features
 
 - **Vim motions:** operators × motions × text objects, counts, registers, `.`, macros,
-  marks, Visual modes, search, ex commands with ranges and `:s`. Checked by 581 golden
+  marks, Visual modes, search, ex commands with ranges and `:s`. Checked by over 600 golden
   tests, each with the text and cursor its keys must give.
 - **Highlighting:** tree-sitter grammars loaded at runtime, one syntax tree per buffer
   updated incrementally on each edit, the visible lines highlighted with the grammar's
@@ -19,6 +19,7 @@ a language server client, TOML config and themes, and a small dependency tree.
 - **Language servers:** set up per language in `languages.toml`, started for the
   first file of a project, on plain threads (no async runtime). Diagnostics with
   signs, underlines and counts, and a list of the project's problems (`diagnostic.list`);
+  go to a symbol of the file or the project by name;
   go to definition, declaration, type definition and implementation; hover; completion
   as you type with a docs pane (LSP, file paths and words in the file); formatting
   through the language's formatter or the server; references, rename, code actions
@@ -31,6 +32,11 @@ a language server client, TOML config and themes, and a small dependency tree.
   `gg`/`G` and `Ctrl-d`/`Ctrl-u` move, Enter opens a folder or a file, `J`, `-` or
   Enter on `../` goes up a level, `R` reads the folder again, and Esc or `q` hides
   it.
+  `a` makes a file, or a folder when the name ends in `/`; `r` renames or moves; `d` moves to
+  the Trash, after asking. `:Explore` has them too. Nothing is overwritten. Open files follow a
+  rename with their unsaved changes and undo history, but text that names the file elsewhere,
+  such as imports, stays as it is. As commands they are `:New NAME` and `:Rename OLD NEW`, from the
+  listed folder, with `\` before a space in a name for `:Rename`. On Linux the Trash needs `gio`.
 - **Control panel and dock:** the panel is a column that shows one view at a time: the
   file tree, the search, the Git page, the plugins page, the theme page, the sessions or a page of a plugin. `panelside` puts it on the `right` (the default) or
   `left`, and `filetreewidth` sets its width. The dock is a strip with an icon for each view, off
@@ -135,6 +141,24 @@ a language server client, TOML config and themes, and a small dependency tree.
 - **Files changed elsewhere:** when another program changes an open file, bvm reads it
   again, as a change `u` takes back. A file with unsaved changes is left alone, with
   a warning. `:set noautoread` turns this off.
+- **Read-only files:** `:w` refuses one, and `:w!` overwrites it.
+- **Files that are open:** `:w! NAME` over one closes its old tab, and refuses while that has unsaved changes.
+- **Hard searches:** a pattern such as `\(a\+\)\+b` can take too long on a very long line. The search
+  then stops with an error, and `:s` changes nothing.
+- **Long lines:** Markdown and `.txt` files wrap them between words, and the other files scroll
+  sideways. `:set wrap` and `:set nowrap` are for the file you are in; `wrap = true` or `false` in
+  config.toml is for all of them. `gj` and `gk` move by rows on screen, while `j` and `k` still move by
+  lines. In the mouse style the arrows, Home and End go by rows. Scrolling counts rows too, so a
+  line taller than the window can be read. The side-by-side view doesn't wrap.
+- **Brackets and quotes:** typing `(`, `[`, `{` or a quote types the closing one too, in both
+  styles. Typing the closing one yourself steps over it, and Backspace in an empty pair takes
+  both. With text selected in the mouse style, it goes around that. `autopairs = false` in config.toml, or
+  `:set noautopairs`, turns this off.
+  - `ys` with a motion or text object and a char puts that around the text: `ysiw)`, `ys$"`.
+    `yss)` is for the line, and `S)` in Visual mode for the selection.
+  - `cs"'` changes the quotes around the cursor, and `ds"` deletes them; the same for brackets.
+  - `(`, `[` and `{` have a space inside, `)`, `]` and `}` don't, and `b` and `B` are `)` and `}`.
+    `t` or `<` is a tag: type its name, then Enter or `>`; `dst` and `cst` are for the tag around.
 - **Comments:** `gc` with a motion or in Visual mode, and `gcc`, comment lines or
   uncomment them. `comment` in languages.toml sets a language's marks.
 - **Finders:** `find.files` lists the folder's files (with `rg --files`, so
@@ -149,6 +173,8 @@ a language server client, TOML config and themes, and a small dependency tree.
 - **Buffer list:** each file gets a number when first opened. `:ls` opens a picker of
   the open files on the one shown before; `:b` takes a number or part of a name;
   `:bn` and `:bp` step through them; `:bd` closes one (`!` drops its changes).
+  Text without a file name is in the list as `[No Name]`, and keeps its number when `:w NAME`
+  gives it one.
   Actions `buffer.list`, `buffer.next`, `buffer.prev` and `buffer.delete` bind them.
 - **Whole frames:** when the terminal supports synchronized output, it shows each
   frame at once, never half drawn. bvm asks it at startup; `:set termsync=no` turns
@@ -256,7 +282,7 @@ a language server client, TOML config and themes, and a small dependency tree.
   Enter. `:set nosubpreview` turns it off.
 
 Differences from Vim, on purpose: `Y` is `y$`, 'startofline' is off,
-`=` copies the indent of the line above, and `gq` wraps at 'textwidth'.
+`S` in Visual mode puts something around the text (`C` and `R` change whole lines), `=` copies the indent of the line above, and `gq` wraps at 'textwidth'.
 
 ## Getting started
 
@@ -264,6 +290,10 @@ Differences from Vim, on purpose: `Y` is `y$`, 'startofline' is off,
 cargo install --path . --locked
 bvm path/to/file        # the first start writes ~/.config/bvm/config.toml
 ```
+
+Optional: [ripgrep](https://github.com/BurntSushi/ripgrep) (`rg`), for searching a folder and
+listing its files. Without it bvm searches with `grep -r` and lists the files itself, neither of
+which reads `.gitignore`.
 
 The first time bvm starts without a `config.toml`, it writes its default one there:
 leader on Space, finders under `<leader>f`, language server keys under `<leader>e`,
@@ -280,7 +310,8 @@ over HTTPS at the commit pinned in [runtime/grammars.toml](runtime/grammars.toml
 checks every file against that commit's hash, so what's built is what was pinned), compiles
 it into `~/.config/bvm/grammars/`, copies its queries to `~/.config/bvm/queries/`, and
 removes grammars no longer listed. It checks that each grammar loads and its queries
-compile before replacing an installed one.
+compile before replacing an installed one. If config.toml or languages.toml can't be
+read, or the `languages` list has a mistake, it says so and changes nothing.
 
 | Command | What it does |
 | --- | --- |
@@ -347,6 +378,7 @@ Unsaved changes are copied every few seconds to `~/.local/state/bvm/sessions`, w
 you can read, so a crash or a closed window costs a moment's typing. They come back as
 unsaved changes: `u` shows the file as it is on disk, and `:w` still refuses to replace what
 another program wrote since. Dropping changes on purpose (`:q!`, "Don't save") drops the copy.
+`:wqa` and `:xa` stop at text without a file name; `:wqa!` quits, and the session keeps that text.
 Texts over 64 MB are not copied. `bvm FILE` leaves the folder's session alone, but its
 unsaved changes are kept too, and come back with the same `bvm FILE`. The last 20 sessions of a
 folder are kept, besides those with a name or unsaved changes. `session = false` under
@@ -380,6 +412,8 @@ format_on_save = true
 | `lsp.type_definition`, `lsp.implementation` | Go there; a list when there are several |
 | `diagnostic.list` | Problems in every file the servers reported on, open or not, errors first; type to filter |
 | `lsp.references`, `lsp.code_action` | A list: `j`/`k`, Enter, Esc |
+| `lsp.symbols` (`<leader>es`) | The file's functions, types and so on; type to filter, Enter goes there |
+| `lsp.project_symbols` (`<leader>eS`) | The same for the project, asking the server as you type |
 | `lsp.rename` | Opens `:rename <word>` to edit |
 | `lsp.format` | The formatter command, else the server's formatting |
 | `lsp.signature_help` | Also shown by itself after `(` and `,` |
@@ -575,6 +609,7 @@ Undo history and global marks live in `$XDG_STATE_HOME/bvm` (default `~/.local/s
 | `src/main.rs` | The stock binary: `bvm::run(&[])`, no plugins |
 | `src/app.rs` | Terminal setup, subcommands, the main loop, config file watching |
 | `src/picker.rs`, `src/fuzzy.rs` | Pickers: keys, filtering, previews; the fuzzy matcher |
+| `src/file_ops.rs` | Making, renaming and deleting files |
 | `src/finder.rs` | `find.files`, `find.buffers`, `find.grep` |
 | `src/theme_view.rs` | The control panel's theme page and its temporary theme |
 | `src/plugin_view.rs` | The control panel's plugins page |
@@ -612,6 +647,8 @@ Undo history and global marks live in `$XDG_STATE_HOME/bvm` (default `~/.local/s
 | `src/diff.rs` | Two versions of a file side by side |
 | `src/git_view.rs` | The control panel's Git page |
 | `src/page_view.rs` | The control panel's pages that belong to plugins |
+| `src/wrap.rs` | Rows on screen: where long lines break, and what is on which row |
+| `src/pairs.rs` | Closing brackets as they are typed, and `ys`, `cs`, `ds` |
 | `src/panel.rs` | The control panel and the dock: where they go, positions kept from dragging |
 | `src/gui.rs` | The mouse editing style: its keys, selection and clipboard |
 | `src/cursors.rs` | More than one cursor: running each key for all of them |
@@ -630,6 +667,9 @@ Undo history and global marks live in `$XDG_STATE_HOME/bvm` (default `~/.local/s
 | `tests/theme.rs` | The theme page |
 | `tests/plugins.rs` | Plugins through the editor: commands, actions, events, panics, pickers |
 | `tests/buffers.rs` | The buffer list |
+| `tests/file_ops.rs` | Making, renaming and deleting files from the file tree |
+| `tests/pairs.rs` | Brackets and quotes closed as they are typed |
+| `tests/wrap.rs` | Long lines over several rows: drawing, moving, scrolling, clicking |
 | `tests/finder.rs` | The finders; grep with both rg and grep |
 | `tests/gui.rs` | The mouse editing style |
 | `tests/search.rs` | The control panel's search |

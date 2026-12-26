@@ -909,6 +909,7 @@ impl Editor {
             jump: j.jump,
             keep_col: false,
             to_end: false,
+            x: None,
         })
     }
 

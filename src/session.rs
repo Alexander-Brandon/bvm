@@ -21,7 +21,7 @@ use std::time::{Duration, SystemTime};
 
 use serde_json::{Value, json};
 
-use crate::buffers::Parked;
+use crate::buffers::{Numbered, Parked};
 use crate::document::Document;
 use crate::editor::Editor;
 use crate::explorer::Focus;
@@ -355,13 +355,14 @@ impl Editor {
     }
 
     /// The last save, when bvm ends. Quitting has asked about unsaved changes, so
-    /// those still there are not wanted; when it restarts or ends in another way they are.
+    /// those still there are not wanted; when it restarts or ends in another way they are,
+    /// and so is what `:wqa!` had no file name for.
     pub fn end_session(&mut self) {
         if let Some(s) = &mut self.session {
             // Written even without a change, as the last used comes first.
             s.saved = None;
         }
-        self.save_session_with(!self.quit || self.restart_requested);
+        self.save_session_with(!self.quit || self.restart_requested || self.quit_keeps);
         self.session = None;
     }
 
@@ -630,9 +631,8 @@ impl Editor {
                         copies.insert(doc.id, (name.to_string(), doc.version));
                     }
                 }
-                if let Some(p) = &doc.path {
-                    tabs.push((number(f, "tab"), p.clone()));
-                }
+                let numbered = doc.path.clone().map_or(Numbered::Unnamed(doc.id), Numbered::File);
+                tabs.push((number(f, "tab"), numbered));
                 let cursor = position(&doc, number(f, "line"), number(f, "col"));
                 (doc, cursor)
             }));
@@ -660,7 +660,7 @@ impl Editor {
 
         self.clear_files();
         self.plugins.load(kept);
-        self.buffer_numbers = tabs.into_iter().map(|(_, p)| p).collect();
+        self.numbered = tabs.into_iter().map(|(_, n)| n).collect();
         self.parked = docs
             .into_iter()
             .flatten()
@@ -669,6 +669,7 @@ impl Editor {
         self.doc = doc;
         self.regs.file_name = self.doc.path.as_ref().map(|p| p.display().to_string());
         self.view.top = top;
+        self.view.skip = 0;
         self.set_cursor(cursor);
         if let Some(layout) = layout.filter(|_| focused.is_some()) {
             self.restore_windows(layout);

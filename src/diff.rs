@@ -272,7 +272,7 @@ pub struct Diff {
     /// The window it is in, and the document that had when it was opened. That is
     /// the newer side, unless `new` is there.
     window: u32,
-    doc: u64,
+    pub(crate) doc: u64,
     pub(crate) old: Side,
     pub(crate) new: Option<Side>,
     pub(crate) titles: [String; 2],
@@ -356,7 +356,7 @@ fn compare(old: &Side, new: &Document, missing: bool) -> Rows {
 
 impl Editor {
     /// The side-by-side view of the current window's file, when it has one.
-    fn live_diff(&self) -> Option<&Diff> {
+    pub(crate) fn live_diff(&self) -> Option<&Diff> {
         self.diff
             .as_ref()
             .filter(|d| d.new.is_none() && d.shown && d.window == self.windows.current() && d.doc == self.doc.id)
@@ -387,6 +387,7 @@ impl Editor {
     pub(crate) fn line_at_row(&self, row: usize) -> Option<usize> {
         match self.live_diff() {
             Some(d) => d.rows.rows.get(d.first + row)?.1,
+            None if self.wraps() => self.wrapped_line_at_row(row),
             None => Some(self.view.top + row).filter(|l| *l <= self.last_line()),
         }
     }
@@ -562,6 +563,9 @@ impl Editor {
     pub(crate) fn lines_in_view(&self) -> (usize, usize) {
         let last = self.last_line();
         let height = self.view.height.max(1);
+        if let Some(lines) = self.wrapped_lines_in_view() {
+            return lines;
+        }
         let Some(d) = self.live_diff() else {
             let top = self.view.top.min(last);
             return (top, (top + height - 1).min(last));

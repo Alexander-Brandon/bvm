@@ -20,6 +20,64 @@ const PUNCT: &str = "foo.bar(baz, qux) -> x_y;\nend";
 /// Name, text, keys, the text after them, and the cursor.
 fn cases() -> Vec<Case> {
     vec![
+        // ---- around text
+        (
+            "ysiw)",
+            LINES,
+            "wysiw)",
+            "one (two) three\nfour five six\n    seven eight\n\nnine ten",
+            (0, 4),
+        ),
+        ("ysiw(", "one two", "ysiw(", "( one ) two", (0, 0)),
+        ("ysw-blank", "one two", "ysw]", "[one] two", (0, 0)),
+        ("ysaw", "one two", "ysawB", "{one} two", (0, 0)),
+        ("ys$", "one two", "wys$\"", "one \"two\"", (0, 4)),
+        ("ys2w", "one two three", "ys2w*", "*one two* three", (0, 0)),
+        ("2ysw", "one two three", "2ysw*", "*one two* three", (0, 0)),
+        ("ysf", "one two", "ysftb", "(one t)wo", (0, 0)),
+        ("yss", "  one two  ", "yssb", "  (one two)  ", (0, 2)),
+        ("ysip", "a\n  b\n\nc", "ysip{", "{\n\ta\n\t  b\n}\n\nc", (0, 0)),
+        ("yst", "one two", "ysiwtb<CR>", "<b>one</b> two", (0, 0)),
+        (
+            "ys<",
+            "one two",
+            "ysiw<a href=\"x\">",
+            "<a href=\"x\">one</a> two",
+            (0, 0),
+        ),
+        ("yst-bs", "one", "ysiwtbx<BS><CR>", "<b>one</b>", (0, 0)),
+        ("ys-letter", "one two", "ysiwx", "one two", (0, 0)),
+        ("ds(", "f( a, b )", "fads(", "fa, b", (0, 1)),
+        ("ds)", "f( a, b )", "fads)", "f a, b ", (0, 1)),
+        ("2ds", "((a))", "fa2dsb", "(a)", (0, 0)),
+        ("ds-quote", "x = \"a b\" y", "fads\"", "x = a b y", (0, 4)),
+        ("ds-star", "a *b* c", "fbds*", "a b c", (0, 2)),
+        ("ds-angle", "Vec<u8>", "fuds>", "Vecu8", (0, 3)),
+        ("ds-empty", "f()", "f(ds)", "f", (0, 0)),
+        ("ds-none", "abc", "ds)", "abc", (0, 0)),
+        ("dst", HTML, "fbdst", "<div><p>Hello big world</p></div>", (0, 14)),
+        ("cs-quote", "\"a b\"", "wcs\"'", "'a b'", (0, 0)),
+        ("cs(", "( a )", "lcs(]", "[a]", (0, 0)),
+        ("cs)", "(a)", "lcs)[", "[ a ]", (0, 0)),
+        (
+            "cst",
+            HTML,
+            "fbcsttem<CR>",
+            "<div><p>Hello <em>big</em> world</p></div>",
+            (0, 14),
+        ),
+        ("cs-to-tag", "(a)", "lcsb<i>", "<i>a</i>", (0, 0)),
+        ("cs-lines", "f(\n  a\n)", "jcsb]", "f[\n  a\n]", (0, 1)),
+        ("ys-dot", "one two", "ysiw)3w.", "(one) (two)", (0, 6)),
+        ("ds-dot", "(a) (b)", "lds)fb.", "a b", (0, 2)),
+        ("cs-dot", "(a) (b)", "lcs)]f(.", "[a] [b]", (0, 4)),
+        ("ys-undo", "one two", "ysiw)u", "one two", (0, 0)),
+        ("v-S", "one two", "wveS)", "one (two)", (0, 4)),
+        ("v-S-to-end", "one\ntwo", "v$S)", "(one)\ntwo", (0, 0)),
+        ("V-S", "a\nb", "VjS}", "{\n\ta\n\tb\n}", (0, 0)),
+        ("block-S", "abc\nabc", "l<C-v>jS)", "a(b)c\na(b)c", (0, 1)),
+        ("v-S-dot", "one two", "veS)3w.", "(one) (two)", (0, 6)),
+        ("V-C", "a\nb", "VCx<Esc>", "x\nb", (0, 0)),
         // ---- motions
         ("w", LINES, "w", LINES, (0, 4)),
         ("3w", LINES, "3w", LINES, (1, 0)),
@@ -2660,6 +2718,8 @@ fn editor(text: &str) -> Editor {
     let mut ed = Editor::new(doc);
     // The completion menu would change what Enter and Tab do.
     ed.opts.autocomplete = false;
+    // Each case types what it says; tests/pairs.rs has closing brackets by themselves.
+    ed.opts.autopairs = false;
     ed
 }
 

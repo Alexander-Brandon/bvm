@@ -20,6 +20,8 @@ pub struct Parked {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Jump {
     pub path: Option<PathBuf>,
+    /// The document's id, to find one without a name.
+    pub doc: u64,
     pub line: usize,
     pub col: usize,
 }
@@ -28,6 +30,11 @@ pub struct Jump {
 const MAX_JUMPS: usize = 100;
 /// Unchanged files kept in the background; changed ones are always kept.
 const MAX_PARKED: usize = 30;
+
+/// Text without a file name that something was typed in.
+fn is_unnamed(doc: &Document) -> bool {
+    doc.path.is_none() && doc.is_modified()
+}
 
 pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
     match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
@@ -40,6 +47,7 @@ impl Editor {
     fn here(&self) -> Jump {
         Jump {
             path: self.doc.path.clone(),
+            doc: self.doc.id,
             line: self.line(),
             col: self.col(),
         }
@@ -49,7 +57,7 @@ impl Editor {
         a.line == b.line
             && match (&a.path, &b.path) {
                 (Some(x), Some(y)) => same_file(x, y),
-                (None, None) => true,
+                (None, None) => a.doc == b.doc,
                 _ => false,
             }
     }
@@ -65,7 +73,7 @@ impl Editor {
     }
 
     /// Drops entries for a line that has a later entry too, so `Ctrl-o` visits
-    /// each place once. This is done as `Ctrl-o` or `Ctrl-i` starts, not when
+    /// each place once, and those in text without a name that was closed. This is done as `Ctrl-o` or `Ctrl-i` starts, not when
     /// jumping.
     fn clean_jumps(&mut self) {
         let mut kept = Vec::with_capacity(self.jumps.len());
@@ -78,7 +86,9 @@ impl Editor {
             let later = self.jumps[from + 1..]
                 .iter()
                 .any(|j| Self::same_place(j, &self.jumps[from]));
-            if !later {
+            let j = &self.jumps[from];
+            let gone = j.path.is_none() && !self.is_open(j.doc);
+            if !later && !gone {
                 kept.push(self.jumps[from].clone());
             }
         }
@@ -129,6 +139,8 @@ impl Editor {
             if elsewhere && !self.switch_file(&p.display().to_string(), false) {
                 return;
             }
+        } else if !self.switch_buffer(j.doc, false) {
+            return;
         }
         self.jump_idx = target;
         let line = j.line.min(self.last_line());
@@ -144,9 +156,7 @@ impl Editor {
             self.leave_versions();
             return true;
         }
-        let modified = self.doc.is_modified();
-        if modified && !force && !self.opts.hidden {
-            self.error("E37: No write since last change (add ! to override)");
+        if !self.can_leave(force) {
             return false;
         }
         let found = self
@@ -166,6 +176,46 @@ impl Editor {
                 }
             },
         };
+        self.show_doc(doc, cursor, Some(path), force);
+        true
+    }
+
+    /// Shows an open buffer by its document's id, which one without a name has too.
+    /// `force` is as for [`Editor::switch_file`].
+    pub(crate) fn switch_buffer(&mut self, id: u64, force: bool) -> bool {
+        if self.doc.id == id {
+            self.leave_versions();
+            return true;
+        }
+        let Some(i) = self.parked.iter().position(|p| p.doc.id == id) else {
+            return false;
+        };
+        if !self.can_leave(force) {
+            return false;
+        }
+        let Parked { doc, cursor } = self.parked.remove(i);
+        let name = doc.path.as_ref().map(|p| p.to_string_lossy().into_owned());
+        self.show_doc(doc, cursor, name.as_deref(), force);
+        true
+    }
+
+    fn is_open(&self, id: u64) -> bool {
+        self.doc.id == id || self.parked.iter().any(|p| p.doc.id == id)
+    }
+
+    /// Whether another file may be shown, and if not says why.
+    fn can_leave(&mut self, force: bool) -> bool {
+        let stay = self.doc.is_modified() && !force && !self.opts.hidden;
+        if stay {
+            self.error("E37: No write since last change (add ! to override)");
+        }
+        !stay
+    }
+
+    /// Puts `doc` in place of the current document, which is parked, or with `force`
+    /// dropped if it has changes.
+    fn show_doc(&mut self, doc: Document, cursor: usize, name: Option<&str>, force: bool) {
+        let modified = self.doc.is_modified();
         self.save_global_marks();
         self.explore = None;
         if self.gui() {
@@ -174,6 +224,10 @@ impl Editor {
         let old = std::mem::replace(&mut self.doc, doc);
         // Changes another window shows are not dropped.
         if !(modified && force) || self.windows.shows(old.id) {
+            if modified {
+                // Before the file shown next gets its number.
+                self.number_of(old.id, old.path.as_deref());
+            }
             self.parked.insert(
                 0,
                 Parked {
@@ -195,7 +249,7 @@ impl Editor {
                 }
             }
         }
-        self.regs.file_name = Some(path.to_string());
+        self.regs.file_name = name.map(str::to_string);
         self.mode = self.rest_mode();
         self.close_popups();
         self.cursor = cursor.min(self.doc.text.len_chars());
@@ -204,12 +258,11 @@ impl Editor {
         self.sync_doc_global_marks();
         let lines = self.doc.len_lines();
         let changed = if self.doc.is_modified() { " [Modified]" } else { "" };
-        self.info(format!("\"{path}\"{changed} {lines}L"));
+        self.info(format!("\"{}\"{changed} {lines}L", name.unwrap_or("[No Name]")));
         self.attach_language();
         if let Some(p) = self.doc.path.clone() {
-            self.buffer_number(&p);
+            self.number_of(self.doc.id, Some(&p));
         }
-        true
     }
 
     /// Looks for open files another program changed: reads them again, or says
@@ -300,6 +353,7 @@ impl Editor {
                         "W12: \"{name}\" changed on disk since it was read (:wa! overwrites it)"
                     ));
                 }
+                ed.may_write(force, "wa!")?;
                 let w = ed.write_with_hooks()?;
                 ed.plugin_write_event(false);
                 Ok(w.notes
@@ -391,10 +445,22 @@ impl Editor {
 pub struct Buffer {
     /// Given when the file is first opened and never reused.
     pub number: usize,
-    pub path: PathBuf,
+    /// The document's id.
+    pub id: u64,
+    pub path: Option<PathBuf>,
     pub modified: bool,
     /// Shown now; the others are parked.
     pub current: bool,
+}
+
+/// What a buffer number was given to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Numbered {
+    File(PathBuf),
+    /// Text without a file name, by its document's id.
+    Unnamed(u64),
+    /// Nothing any more.
+    Gone,
 }
 
 /// One file on the tab line.
@@ -406,11 +472,11 @@ pub struct Tab {
     pub current: bool,
 }
 
-/// The open files the tabs were worked out for, and each tab's document and
-/// label. Numbering files looks at the disk, too slow for every frame.
+/// The open files the tabs were worked out for, with whether each has changes and no
+/// name, and each tab's document and label. Numbering files looks at the disk, too slow for every frame.
 #[derive(Default)]
 pub(crate) struct TabCache {
-    files: Vec<(u64, Option<PathBuf>)>,
+    files: Vec<(u64, Option<PathBuf>, bool)>,
     tabs: Vec<(u64, String)>,
 }
 
@@ -438,25 +504,26 @@ fn tab_labels(paths: &[&Path]) -> Vec<String> {
 
 impl Editor {
     /// The tab line: open files in the order of [`Editor::buffers`], then the
-    /// shown file when it has no name.
+    /// shown one when it is empty and has no name.
     pub fn tabs(&mut self) -> Vec<Tab> {
         let docs = || std::iter::once(&self.doc).chain(self.parked.iter().map(|p| &p.doc));
         let same = docs().count() == self.tab_cache.files.len()
             && docs()
                 .zip(&self.tab_cache.files)
-                .all(|(d, (id, path))| d.id == *id && d.path == *path);
+                .all(|(d, (id, path, unnamed))| d.id == *id && d.path == *path && is_unnamed(d) == *unnamed);
         if !same {
-            let files: Vec<(u64, Option<PathBuf>)> = docs().map(|d| (d.id, d.path.clone())).collect();
-            let mut named: Vec<(usize, u64, PathBuf)> = Vec::new();
-            for (id, path) in &files {
-                if let Some(p) = path {
-                    named.push((self.buffer_number(p), *id, p.clone()));
-                }
-            }
-            named.sort_by_key(|(n, _, _)| *n);
-            let labels = tab_labels(&named.iter().map(|(_, _, p)| p.as_path()).collect::<Vec<_>>());
-            let mut tabs: Vec<(u64, String)> = named.iter().map(|(_, id, _)| *id).zip(labels).collect();
-            if self.doc.path.is_none() {
+            let files = docs().map(|d| (d.id, d.path.clone(), is_unnamed(d))).collect();
+            let list = self.buffers();
+            let paths: Vec<&Path> = list.iter().filter_map(|b| b.path.as_deref()).collect();
+            let mut labels = tab_labels(&paths).into_iter();
+            let mut tabs: Vec<(u64, String)> = list
+                .iter()
+                .map(|b| {
+                    let label = b.path.as_ref().and_then(|_| labels.next());
+                    (b.id, label.unwrap_or_else(|| "[No Name]".into()))
+                })
+                .collect();
+            if !list.iter().any(|b| b.current) {
                 tabs.push((self.doc.id, "[No Name]".into()));
             }
             self.tab_cache = TabCache { files, tabs };
@@ -488,49 +555,56 @@ impl Editor {
         match self.buffers().get(n - 1) {
             Some(b) if b.current => self.leave_versions(),
             Some(b) => {
-                self.switch_file(&b.path.to_string_lossy(), false);
+                self.switch_buffer(b.id, false);
             }
             None => self.error(format!("no buffer at place {n}")),
         }
     }
 
-    /// The buffer number of `path`, giving it the next one if it has none.
-    pub(crate) fn buffer_number(&mut self, path: &Path) -> usize {
-        match self.buffer_numbers.iter().position(|p| same_file(p, path)) {
-            Some(i) => i + 1,
-            None => {
-                self.buffer_numbers.push(path.to_path_buf());
-                self.buffer_numbers.len()
+    /// The buffer number of a document, giving it the next one if it has none. Text that
+    /// got a file name since keeps its number.
+    pub(crate) fn number_of(&mut self, id: u64, path: Option<&Path>) -> usize {
+        let unnamed = self.numbered.iter().position(|n| *n == Numbered::Unnamed(id));
+        let is_file = |n: &Numbered| matches!((n, path), (Numbered::File(p), Some(q)) if same_file(p, q));
+        let known = match (unnamed, path) {
+            (Some(i), Some(p)) => {
+                // Any number the file had from before is not used again.
+                for n in self.numbered.iter_mut().filter(|n| is_file(n)) {
+                    *n = Numbered::Gone;
+                }
+                self.numbered[i] = Numbered::File(p.to_path_buf());
+                Some(i)
             }
-        }
+            (_, None) => unnamed,
+            (None, Some(_)) => self.numbered.iter().position(is_file),
+        };
+        let i = known.unwrap_or_else(|| {
+            self.numbered
+                .push(path.map_or(Numbered::Unnamed(id), |p| Numbered::File(p.to_path_buf())));
+            self.numbered.len() - 1
+        });
+        i + 1
     }
 
-    /// The files open now, shown and parked, by buffer number. Unnamed ones
-    /// are left out: nothing can switch back to them.
+    /// The files open now, shown and parked, by buffer number. Text without a file name is
+    /// among them while it has changes; an empty buffer nobody typed in isn't.
     pub fn buffers(&mut self) -> Vec<Buffer> {
+        let docs = std::iter::once(&self.doc).chain(self.parked.iter().map(|p| &p.doc));
+        let open: Vec<(u64, Option<PathBuf>, bool)> = docs.map(|d| (d.id, d.path.clone(), d.is_modified())).collect();
         let mut list = Vec::new();
-        if let Some(p) = self.doc.path.clone() {
-            let number = self.buffer_number(&p);
-            list.push(Buffer {
-                number,
-                path: p,
-                modified: self.doc.is_modified(),
-                current: true,
-            });
-        }
-        let parked: Vec<(PathBuf, bool)> = self
-            .parked
-            .iter()
-            .filter_map(|p| Some((p.doc.path.clone()?, p.doc.is_modified())))
-            .collect();
-        for (path, modified) in parked {
-            let number = self.buffer_number(&path);
-            list.push(Buffer {
-                number,
-                path,
-                modified,
-                current: false,
-            });
+        for (id, path, modified) in open {
+            let current = id == self.doc.id;
+            // The shown one keeps its place when all its changes are undone.
+            let kept = current && self.numbered.contains(&Numbered::Unnamed(id));
+            if path.is_some() || modified || kept {
+                list.push(Buffer {
+                    number: self.number_of(id, path.as_deref()),
+                    id,
+                    path,
+                    modified,
+                    current,
+                });
+            }
         }
         list.sort_by_key(|b| b.number);
         list
@@ -562,19 +636,15 @@ impl Editor {
         if list.is_empty() {
             return self.info("no files open");
         }
-        let alternate = self.parked.iter().find_map(|p| p.doc.path.clone());
-        let selected = alternate
-            .and_then(|a| list.iter().position(|b| same_file(&b.path, &a)))
-            .unwrap_or(0);
+        let place = |p: &Parked| list.iter().position(|b| b.id == p.doc.id);
+        let selected = self.parked.iter().find_map(place).unwrap_or(0);
         let items = list
             .iter()
             .map(|b| {
                 let mark = if b.current { "%" } else { " " };
                 let changed = if b.modified { " [+]" } else { "" };
-                (
-                    format!("{:>3} {mark} {}{changed}", b.number, crate::ide::rel_path(&b.path)),
-                    String::new(),
-                )
+                let name = b.path.as_deref().map_or("[No Name]".into(), crate::ide::rel_path);
+                (format!("{:>3} {mark} {name}{changed}", b.number), String::new())
             })
             .collect();
         let title = match filter {
@@ -585,7 +655,7 @@ impl Editor {
             title,
             items,
             crate::ide::MenuAction::Buffers {
-                paths: list.into_iter().map(|b| b.path).collect(),
+                ids: list.into_iter().map(|b| b.id).collect(),
             },
         );
         menu.filter = filter;
@@ -594,7 +664,8 @@ impl Editor {
         self.open_menu(menu);
     }
 
-    /// The buffer `arg` names: its number, or a unique part of its path.
+    /// The buffer `arg` names: its number, or a unique part of its path. One without a
+    /// name goes by `[No Name]`, or the start of that.
     fn find_buffer(&mut self, arg: &str) -> Result<Buffer, String> {
         let list = self.buffers();
         if let Ok(n) = arg.parse::<usize>() {
@@ -605,13 +676,19 @@ impl Editor {
         }
         let mut hits: Vec<Buffer> = list
             .into_iter()
-            .filter(|b| b.path.to_string_lossy().contains(arg))
+            .filter(|b| match &b.path {
+                Some(p) => p.to_string_lossy().contains(arg),
+                None => "[No Name]".starts_with(arg),
+            })
             .collect();
         // A whole file name wins over files that only contain it.
         if hits.len() > 1 {
             let exact: Vec<Buffer> = hits
                 .iter()
-                .filter(|b| b.path.file_name().is_some_and(|f| f.to_string_lossy() == arg))
+                .filter(|b| {
+                    let name = b.path.as_deref().and_then(Path::file_name);
+                    name.is_some_and(|f| f.to_string_lossy() == arg)
+                })
                 .cloned()
                 .collect();
             if exact.len() == 1 {
@@ -629,7 +706,7 @@ impl Editor {
     pub(crate) fn goto_buffer(&mut self, arg: &str, force: bool) {
         match self.find_buffer(arg) {
             Ok(b) => {
-                self.switch_file(&b.path.to_string_lossy(), force);
+                self.switch_buffer(b.id, force);
             }
             Err(e) => self.error(e),
         }
@@ -646,70 +723,54 @@ impl Editor {
         let target = match (at, forward) {
             (Some(i), true) => (i + count) % n,
             (Some(i), false) => (i + n - count % n) % n,
-            // The shown file has no name: start from either end.
+            // The shown one is empty and has no name: start from either end.
             (None, true) => (count - 1) % n,
             (None, false) => n - 1 - (count - 1) % n,
         };
         if Some(target) != at {
-            self.switch_file(&list[target].path.to_string_lossy(), force);
+            self.switch_buffer(list[target].id, force);
         }
     }
 
     /// `:bd[!] [N | name]`: closes a buffer. The shown one gives way to the
     /// file shown before it, or an empty buffer when it was the last.
     pub(crate) fn delete_buffer(&mut self, arg: &str, force: bool) {
-        let target = if arg.is_empty() {
-            match self.doc.path.clone() {
-                Some(p) => p,
-                None if self.doc.is_modified() && !force => {
-                    return self.error("E89: No write since last change (add ! to override)");
-                }
-                None => return self.show_empty(),
-            }
+        let list = self.buffers();
+        let (id, number, modified) = if arg.is_empty() {
+            // An empty one without a name has no number.
+            let number = list.iter().find(|b| b.current).map_or(0, |b| b.number);
+            (self.doc.id, number, self.doc.is_modified())
         } else {
             match self.find_buffer(arg) {
-                Ok(b) => b.path,
+                Ok(b) => (b.id, b.number, b.modified),
                 Err(e) => return self.error(e),
             }
-        };
-        let number = self.buffer_number(&target);
-        let shown = self.doc.path.as_deref().is_some_and(|p| same_file(p, &target));
-        let modified = if shown {
-            self.doc.is_modified()
-        } else {
-            self.parked
-                .iter()
-                .any(|p| p.doc.is_modified() && p.doc.path.as_deref().is_some_and(|q| same_file(q, &target)))
         };
         if modified && !force {
             return self.error(format!(
                 "E89: No write since last change for buffer {number} (add ! to override)"
             ));
         }
+        self.close_buffer(id);
+    }
+
+    /// Closes the document `id`, unsaved changes and all.
+    pub(crate) fn close_buffer(&mut self, id: u64) {
+        let list = self.buffers();
         // Other windows on it close; this one shows another file.
-        let id = if shown {
-            Some(self.doc.id)
-        } else {
-            let same = |p: &&Parked| p.doc.path.as_deref().is_some_and(|q| same_file(q, &target));
-            self.parked.iter().find(same).map(|p| p.doc.id)
-        };
-        if let Some(id) = id {
-            self.close_windows_on(id);
-        }
-        if !shown {
-            self.parked
-                .retain(|p| !p.doc.path.as_deref().is_some_and(|q| same_file(q, &target)));
-            return;
+        self.close_windows_on(id);
+        if id != self.doc.id {
+            return self.parked.retain(|p| p.doc.id != id);
         }
         // One not already on screen, if there is one.
         let unseen = self.parked.iter().filter(|p| !self.windows.shows(p.doc.id));
-        match unseen.chain(&self.parked).find_map(|p| p.doc.path.clone()) {
+        let listed = |p: &Parked| list.iter().any(|b| b.id == p.doc.id).then_some(p.doc.id);
+        match unseen.chain(&self.parked).find_map(listed) {
             Some(next) => {
                 // Forced, as the changes were checked above; then the old file,
                 // parked by the switch, goes.
-                if self.switch_file(&next.to_string_lossy(), true) {
-                    self.parked
-                        .retain(|p| !p.doc.path.as_deref().is_some_and(|q| same_file(q, &target)));
+                if self.switch_buffer(next, true) {
+                    self.parked.retain(|p| p.doc.id != id);
                 }
             }
             None => self.show_empty(),

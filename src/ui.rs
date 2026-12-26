@@ -25,6 +25,7 @@ use crate::search;
 use crate::shell::Pane;
 use crate::syntax::Highlights;
 use crate::theme::Theme;
+use crate::wrap::Piece;
 use bvm_api::Filter;
 
 pub fn draw(frame: &mut Frame, ed: &mut Editor) {
@@ -253,9 +254,7 @@ pub fn draw(frame: &mut Frame, ed: &mut Editor) {
 
     // The mouse style can scroll the cursor out of view.
     let (text_pos, in_view) = {
-        let line = ed.line();
-        let col = ed.cursor_display_col().saturating_sub(ed.view.left);
-        let at = ed.row_of_line(line);
+        let (at, col) = ed.on_screen(ed.cursor, ed.cursor_display_col());
         let row = at.unwrap_or(0);
         let (rows, cols) = (pane.height as usize, pane.width.saturating_sub(gutter) as usize);
         let away = at.is_none() || row >= rows;
@@ -632,7 +631,11 @@ fn draw_side(buf: &mut Buffer, ed: &mut Editor, side: &mut diff::Side, area: Rec
         };
         ed.view.top = rows.iter().find_map(|r| r.0).unwrap_or(0);
         let highlights = ed.highlights(ed.view.top, area.height as usize);
-        let shown = Shown { rows, cursor: false };
+        let shown = Shown {
+            rows,
+            pieces: &[],
+            cursor: false,
+        };
         draw_text(
             buf,
             ed,
@@ -664,9 +667,10 @@ fn draw_window_text(buf: &mut Buffer, ed: &mut Editor, area: Rect) -> u16 {
     let body_width = area.width.saturating_sub(gutter);
     ed.scroll_to_cursor(area.height as usize, body_width as usize);
     let highlights = ed.highlights(ed.view.top, area.height as usize);
-    let rows = ed.rows_shown(area.height as usize);
+    let (rows, pieces) = ed.pieces_shown(area.height as usize);
     let shown = Shown {
         rows: &rows,
+        pieces: &pieces,
         cursor: true,
     };
     draw_text(
@@ -1808,7 +1812,7 @@ fn draw_completion(buf: &mut Buffer, ed: &mut Editor, area: Rect, gutter: u16, c
     let width = (1 + label_w + 2 + kind_w + if detail_w > 0 { 2 + detail_w } else { 0 } + 1) as u16;
     let width = width.min(area.width);
     let start_col = ed.display_col(ed.doc.line_of(m.start), ed.col_of(m.start));
-    let x = (area.x + gutter + start_col.saturating_sub(ed.view.left) as u16)
+    let x = (area.x + gutter + ed.on_screen(m.start, start_col).1 as u16)
         .saturating_sub(1)
         .min(area.right().saturating_sub(width));
     let below = area.bottom().saturating_sub(cursor.y + 1);
@@ -1948,9 +1952,14 @@ fn plugin_spans(ed: &Editor, rows: usize) -> (Vec<(usize, usize, Style)>, LineSi
     (spans, virt)
 }
 
+/// Char ranges in a line.
+type Matches = Vec<(usize, usize)>;
+
 /// Which line goes on each row, and whether one of them has the cursor.
 struct Shown<'a> {
     rows: &'a [RowLine],
+    /// The part of the line on each row, when lines wrap.
+    pieces: &'a [Piece],
     cursor: bool,
 }
 
@@ -1996,11 +2005,15 @@ fn draw_text(
         .unwrap_or(Style::new().add_modifier(Modifier::REVERSED));
     // While a `:s` is previewed, only what it changes is marked.
     let search = match (&ed.search, ed.hl_search && ed.opts.hlsearch && ed.sub_spans.is_empty()) {
-        (Some((p, _)), true) => ed.compile(p, true).ok(),
+        (Some((p, _)), true) => ed.compile(p, true).ok().map(|re| re.quick()),
         _ => None,
     };
 
-    for (y, (line, kind)) in (area.top()..area.bottom()).zip(shown.rows) {
+    // The rows of a wrapped line have the same matches.
+    let mut read: Option<(usize, Vec<char>, Matches)> = None;
+    for (i, (y, (line, kind))) in (area.top()..area.bottom()).zip(shown.rows).enumerate() {
+        let piece = shown.pieces.get(i);
+        let first = piece.is_none_or(|p| p.start == 0);
         let Some(line) = *line else {
             if *kind == Kind::Filler {
                 let none = "╱".repeat(area.width as usize);
@@ -2034,7 +2047,7 @@ fn draw_text(
                 (s, e, d.severity)
             })
             .collect();
-        if signs > 0 {
+        if signs > 0 && first {
             // The diagnostic's sign first, then plugins' in order, two columns each.
             let mut x = area.x;
             if let Some(worst) = diags.iter().map(|d| d.severity).min() {
@@ -2056,7 +2069,7 @@ fn draw_text(
             }
         }
         let line_spans: Vec<&(usize, usize, Style)> = spans.iter().filter(|(f, to, _)| *f <= le && *to > ls).collect();
-        if gutter > signs {
+        if gutter > signs && first {
             // Absolute number on the cursor line, relative elsewhere (number + relativenumber).
             let (n, style) = if line == current || !ed.opts.relativenumber {
                 (line + 1, if line == current { current_number } else { number })
@@ -2077,10 +2090,13 @@ fn draw_text(
             let color = s.underline_color.or(s.fg)?;
             Some(Style::new().add_modifier(Modifier::UNDERLINED).underline_color(color))
         };
-        let chars = ed.line_chars(line);
-        let matches: Vec<(usize, usize)> = match &search {
-            Some(re) => re.find_all(&chars),
-            None => Vec::new(),
+        let (_, chars, matches) = match read.take().filter(|r| r.0 == line) {
+            Some(same) => read.insert(same),
+            None => {
+                let chars = ed.line_chars(line);
+                let matches = search.as_ref().map(|re| re.find_all(&chars)).unwrap_or_default();
+                read.insert((line, chars, matches))
+            }
         };
         let in_match = |c: usize| matches.iter().any(|(s, e)| c >= *s && c < (*e).max(s + 1));
         let in_inc = |c: usize| ed.inc_match.is_some_and(|(s, e)| ls + c >= s && ls + c < e.max(s + 1));
@@ -2106,11 +2122,20 @@ fn draw_text(
         } else {
             t.base.patch(differs.unwrap_or_default())
         };
-        let (left, right) = (ed.view.left, ed.view.left + width);
-        let mut col = 0;
+        // The columns of the line that are shown, and where on screen they start.
+        let (left, right, x0) = match piece {
+            Some(p) => (p.from, p.from + width - p.indent, area.x + gutter + p.indent as u16),
+            None => (ed.view.left, ed.view.left + width, area.x + gutter),
+        };
+        let part = match piece {
+            Some(p) if p.last => p.start..chars.len(),
+            Some(p) => p.start..p.end,
+            None => 0..chars.len(),
+        };
+        let mut col = piece.map_or(0, |p| p.from);
         let mut text_end = 0;
         let mut cut = false;
-        for (i, c) in chars.iter().copied().enumerate() {
+        for (i, c) in part.clone().zip(chars[part.clone()].iter().copied()) {
             if col >= right {
                 cut = true;
                 break;
@@ -2160,7 +2185,7 @@ fn draw_text(
                 };
                 // The end-of-line cell only shows when selected or matched.
                 if c != '\n' || marked {
-                    let x = area.x + gutter + (col.max(left) - left) as u16;
+                    let x = x0 + (col.max(left) - left) as u16;
                     buf.set_stringn(x, y, text, right - col.max(left), style);
                 }
             }
@@ -2168,21 +2193,23 @@ fn draw_text(
         }
         for p in carets.iter().filter(|p| (ls..=le).contains(*p)) {
             let at = ed.display_col(line, p - ls);
-            if (left..right).contains(&at) {
-                let x = area.x + gutter + (at - left) as u16;
+            let here = piece.is_none_or(|q| q.last || p - ls < q.end);
+            if here && (left..right).contains(&at) {
+                let x = x0 + (at - left) as u16;
                 buf.set_style(Rect::new(x, y, 1, 1), caret);
             }
         }
         // Virtual text: two columns past the line's end, cut at the edge.
-        if let (false, Some(pieces)) = (cut, virtual_text.get(&line)) {
+        let ends = piece.is_none_or(|p| p.last);
+        if let (false, true, Some(pieces)) = (cut, ends, virtual_text.get(&line)) {
             let mut at = text_end + 2;
             for (text, style) in pieces {
                 if at < left || at >= right {
                     break;
                 }
-                let x = area.x + gutter + (at - left) as u16;
+                let x = x0 + (at - left) as u16;
                 let next = buf.set_stringn(x, y, text, right - at, line_base.patch(*style)).0;
-                at = (next - area.x - gutter) as usize + left + 2;
+                at = (next - x0) as usize + left + 2;
             }
         }
     }

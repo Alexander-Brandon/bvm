@@ -48,6 +48,13 @@ pub enum MenuAction {
         places: Vec<Location>,
         beside: bool,
     },
+    /// `lsp.symbols` and `lsp.project_symbols`: where each is. `live` ones come from
+    /// asking the server for each query.
+    Symbols {
+        server: usize,
+        places: Vec<Location>,
+        live: bool,
+    },
     CodeActions {
         server: usize,
         actions: Vec<Value>,
@@ -65,9 +72,9 @@ pub enum MenuAction {
     Problems {
         places: Vec<(usize, Location)>,
     },
-    /// The buffer list: the file each item opens.
+    /// The buffer list: the document each item shows.
     Buffers {
-        paths: Vec<std::path::PathBuf>,
+        ids: Vec<u64>,
     },
     /// Quitting would end what runs in a pane.
     Running {
@@ -80,6 +87,10 @@ pub enum MenuAction {
     /// Keep the session or delete it.
     DeleteSession {
         info: crate::session::Info,
+    },
+    /// Move this file or folder to the Trash, or keep it.
+    Trash {
+        path: PathBuf,
     },
     Discard {
         change: crate::git::Change,
@@ -108,6 +119,7 @@ impl MenuAction {
             MenuAction::Unsaved { .. }
                 | MenuAction::Running { .. }
                 | MenuAction::DeleteSession { .. }
+                | MenuAction::Trash { .. }
                 | MenuAction::Discard { .. }
         )
     }
@@ -535,6 +547,9 @@ pub fn run_formatter(cmd: &Command, text: &str, file: Option<&Path>, tool_path: 
     use std::process::Stdio;
     let program = crate::languages::find_program(&cmd.command, tool_path)
         .ok_or_else(|| format!("{}: not found on PATH", cmd.command))?;
+    // It runs in the file's folder, where a path from bvm's leads nowhere.
+    let file = file.map(|f| std::path::absolute(f).unwrap_or_else(|_| f.to_path_buf()));
+    let file = file.as_deref();
     let file_str = file.map(|f| f.display().to_string()).unwrap_or_default();
     let args: Vec<String> = cmd.args.iter().map(|a| a.replace("{file}", &file_str)).collect();
     let dir = file
@@ -840,6 +855,29 @@ impl Editor {
         }
     }
 
+    /// The open document `id` is no longer the file it was: servers forget it, and
+    /// what they said of it goes.
+    pub(crate) fn lsp_close(&mut self, id: u64) {
+        for server in self.lsp.servers.iter_mut().flatten() {
+            let uris: Vec<String> = server
+                .open
+                .iter()
+                .filter(|(_, (doc, _))| *doc == id)
+                .map(|(uri, _)| uri.clone())
+                .collect();
+            for uri in uris {
+                server.open.remove(&uri);
+                server.notify("textDocument/didClose", json!({"textDocument": {"uri": uri}}));
+            }
+        }
+        let docs = std::iter::once(&mut self.doc).chain(self.parked.iter_mut().map(|p| &mut p.doc));
+        for doc in docs.filter(|d| d.id == id) {
+            doc.take_lsp_changes();
+            doc.lsp_encoding = None;
+            doc.diagnostics.clear();
+        }
+    }
+
     pub(crate) fn lsp_did_save(&mut self) {
         self.search_again();
         if let Some(uri) = self.current_uri() {
@@ -908,9 +946,12 @@ impl Editor {
                     name,
                     language,
                     early,
+                    docs,
                 } => {
                     self.ide.problems.remove_server(server);
-                    for doc in std::iter::once(&mut self.doc).chain(self.parked.iter_mut().map(|p| &mut p.doc)) {
+                    let all = std::iter::once(&mut self.doc).chain(self.parked.iter_mut().map(|p| &mut p.doc));
+                    // The other servers still need what changes in theirs.
+                    for doc in all.filter(|d| docs.contains(&d.id)) {
                         doc.lsp_encoding = None;
                     }
                     if self.ide.server == Some(server) {
@@ -1085,6 +1126,16 @@ impl Editor {
                     Pending::References,
                 );
             }
+            "lsp.symbols" => {
+                self.request(
+                    "documentSymbolProvider",
+                    "symbols",
+                    "textDocument/documentSymbol",
+                    json!({}),
+                    Pending::Symbols { doc_id: self.doc.id },
+                );
+            }
+            "lsp.project_symbols" => self.project_symbols(),
             "lsp.rename" => {
                 let word = self.word_at_cursor().unwrap_or_default();
                 self.open_cmdline(':', format!("rename {word}"), None, None);
@@ -1098,6 +1149,63 @@ impl Editor {
             "diagnostic.list" => self.problem_list(),
             _ => self.error(format!("no action called {name}")),
         }
+    }
+
+    /// Opens the picker for the project's symbols; the server gets each query.
+    fn project_symbols(&mut self) {
+        self.lsp_sync();
+        let server = match self.ready_server("workspaceSymbolProvider", "project symbols") {
+            Ok(id) => id,
+            Err(e) => return self.error(e),
+        };
+        let action = MenuAction::Symbols {
+            server,
+            places: Vec::new(),
+            live: true,
+        };
+        let mut menu = Menu::new("Project Symbols", Vec::new(), action);
+        menu.filter = bvm_api::Filter::Live;
+        menu.preview = true;
+        self.open_menu(menu);
+        self.symbol_query();
+    }
+
+    /// Asks for the symbols that match what is typed; the old ones stay until then.
+    pub(crate) fn symbol_query(&mut self) {
+        let Some(menu) = &self.ide.menu else { return };
+        let MenuAction::Symbols { server, live: true, .. } = menu.action else {
+            return;
+        };
+        let query = menu.query.clone();
+        if let Some(s) = self.lsp.get(server) {
+            // An answer to an older query is dropped.
+            s.cancel_like(|p| *p == Pending::ProjectSymbols);
+            s.request("workspace/symbol", json!({"query": query}), Pending::ProjectSymbols);
+        }
+    }
+
+    /// The picker rows for `found`, with where each is and its preview.
+    #[allow(clippy::type_complexity)]
+    fn symbol_items(
+        found: Vec<lsp::Symbol>,
+        with_file: bool,
+    ) -> (Vec<(String, String)>, Vec<Location>, Vec<Option<bvm_api::Preview>>) {
+        let mut items = Vec::new();
+        let mut places = Vec::new();
+        let mut previews = Vec::new();
+        for s in found {
+            let path = lsp::uri_to_path(&s.place.uri);
+            let line = s.place.start.0;
+            let mut detail = s.kind.to_string();
+            if !s.inside.is_empty() {
+                detail += &format!(" in {}", s.inside);
+            }
+            let file = path.as_deref().filter(|_| with_file).map(rel_path).unwrap_or_default();
+            items.push((s.name, format!("{detail}  {file}:{}", line + 1)));
+            places.push(s.place);
+            previews.push(path.map(|path| bvm_api::Preview::File { path, line }));
+        }
+        (items, places, previews)
     }
 
     fn word_at_cursor(&self) -> Option<String> {
@@ -1390,6 +1498,12 @@ impl Editor {
         lines
     }
 
+    /// The project symbols picker is open.
+    fn wants_symbols(&self) -> bool {
+        let action = self.ide.menu.as_ref().map(|m| &m.action);
+        matches!(action, Some(MenuAction::Symbols { live: true, .. }))
+    }
+
     // ---- replies --------------------------------------------------------------
 
     fn on_reply(&mut self, server: usize, pending: Pending, result: Result<Value, String>) {
@@ -1419,6 +1533,10 @@ impl Editor {
                         let typed = self.doc.char_at(self.cursor.saturating_sub(1)).unwrap_or(',');
                         self.signature_request(Some(typed));
                     }
+                    return;
+                }
+                // The picker was closed.
+                if pending == Pending::ProjectSymbols && !self.wants_symbols() {
                     return;
                 }
                 // Only say so when something asked for directly failed.
@@ -1451,6 +1569,38 @@ impl Editor {
                     self.info("no references found");
                 } else {
                     self.location_menu("References", server, places, false);
+                }
+            }
+            Pending::Symbols { doc_id } => {
+                let uri = self.current_uri().filter(|_| doc_id == self.doc.id);
+                let Some(uri) = uri else { return };
+                let mut found = lsp::symbols(&value, &uri);
+                if found.is_empty() {
+                    return self.info("no symbols in this file");
+                }
+                found.sort_by_key(|s| s.place.start);
+                let title = format!("Symbols ({})", found.len());
+                let (items, places, previews) = Self::symbol_items(found, false);
+                let action = MenuAction::Symbols {
+                    server,
+                    places,
+                    live: false,
+                };
+                let mut menu = Menu::new(title, Vec::new(), action);
+                menu.filter = bvm_api::Filter::Fuzzy;
+                menu.preview = true;
+                menu.set_items(items, previews, false);
+                self.open_menu(menu);
+            }
+            Pending::ProjectSymbols => {
+                if !self.wants_symbols() {
+                    return;
+                }
+                let (items, found, previews) = Self::symbol_items(lsp::symbols(&value, ""), true);
+                let Some(menu) = &mut self.ide.menu else { return };
+                if let MenuAction::Symbols { places, .. } = &mut menu.action {
+                    *places = found;
+                    menu.set_items(items, previews, false);
                 }
             }
             Pending::Hover => {
@@ -1890,10 +2040,12 @@ impl Editor {
             MenuAction::Sessions { list } => self.switch_session(&list[i]),
             MenuAction::DeleteSession { info } if i == 1 => self.delete_session(&info, true),
             MenuAction::DeleteSession { .. } => {}
+            MenuAction::Trash { path } if i == 1 => self.trash(&path),
+            MenuAction::Trash { .. } => {}
             MenuAction::Discard { change } if i == 1 => self.discard(change),
             MenuAction::Discard { .. } => {}
-            MenuAction::Buffers { paths } => {
-                self.switch_file(&paths[i].to_string_lossy(), false);
+            MenuAction::Buffers { ids } => {
+                self.switch_buffer(ids[i], false);
             }
             MenuAction::Files { paths } => {
                 self.open_files(chosen.into_iter().map(|c| paths[c].clone()).collect());
@@ -1909,6 +2061,10 @@ impl Editor {
                 } else {
                     self.jump_to(&places[i], enc);
                 }
+            }
+            MenuAction::Symbols { server, places, .. } => {
+                let enc = self.lsp.get(server).map_or(PosEncoding::Utf16, |s| s.encoding);
+                self.jump_to(&places[i], enc);
             }
             MenuAction::Problems { places } => {
                 let (server, place) = &places[i];

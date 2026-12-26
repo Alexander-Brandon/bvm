@@ -96,6 +96,11 @@ impl Problems {
         self.files.get(path).map_or(&[], |(_, l)| l)
     }
 
+    /// The files with problems that `is` holds for.
+    pub fn under(&self, is: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
+        self.files.keys().filter(|p| is(p)).cloned().collect()
+    }
+
     pub fn remove_server(&mut self, server: usize) {
         self.files.retain(|_, (s, _)| *s != server);
         self.kept = self.files.values().map(|(_, l)| l.len()).sum();

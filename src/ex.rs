@@ -44,6 +44,8 @@ const COMMANDS: &[(&str, usize)] = &[
     ("Git", 3),
     ("Diff", 4),
     ("Commit", 6),
+    ("New", 3),
+    ("Rename", 6),
     ("Session", 7),
     ("Session_Delete", 14),
     ("terminal", 3),
@@ -153,7 +155,7 @@ pub(crate) struct SubPreview {
     last_search: Option<String>,
     hl_search: bool,
     message: Option<crate::editor::Message>,
-    view: (usize, usize),
+    view: crate::editor::View,
     /// Whether the document had unsaved changes before the preview.
     pub(crate) modified: bool,
 }
@@ -380,6 +382,17 @@ impl Editor {
                     if !self.write_all(bang) {
                         return;
                     }
+                    // All that is left is text without a file name.
+                    if self.doc.is_modified() || !self.modified_parked().is_empty() {
+                        let kept = self.save_session();
+                        if !bang {
+                            let then = if kept { "keeps it in the session" } else { "loses it" };
+                            return self.error(format!(
+                                "E32: Some text has no file name (:w NAME saves it, :{full}! {then})"
+                            ));
+                        }
+                        self.quit_keeps = true;
+                    }
                 } else {
                     let must = full.starts_with('w') || self.doc.is_modified() || arg.is_some();
                     if must && !self.write_as(arg, bang) {
@@ -420,6 +433,8 @@ impl Editor {
             "Git" => self.toggle_git(),
             "Diff" => self.diff_action("diff.toggle"),
             "Commit" => self.commit(c.rest().trim()),
+            "New" => self.new_file(c.rest().trim()),
+            "Rename" => self.rename_file(&c.rest()),
             "Session" => self.go_to_session(c.rest().trim()),
             "Session_Delete" => self.delete_named_session(c.rest().trim(), bang),
             "terminal" => match c.rest().trim() {
@@ -548,6 +563,14 @@ impl Editor {
             self.error("E13: File exists (add ! to override)");
             return false;
         }
+        // Also with `force`: that is for the file on disk, not for text only bvm has.
+        if other && self.also_open(p).iter().any(|(_, modified)| *modified) {
+            let name = p.display();
+            self.error(format!(
+                "E139: \"{name}\" is open with unsaved changes; save or close it first"
+            ));
+            return false;
+        }
         let (id, old, disk) = (self.doc.id, self.doc.path.clone(), self.doc.disk_stamp());
         let old_name = self.regs.file_name.clone();
         if other {
@@ -558,11 +581,65 @@ impl Editor {
         self.regs.file_name = Some(p.display().to_string());
         let ok = self.write_current(force);
         // Unless a plugin asked about the write switched files.
-        if !ok && self.doc.id == id {
-            self.doc.restore_name(old, disk);
-            self.regs.file_name = old_name;
+        if self.doc.id == id {
+            if !ok {
+                self.doc.restore_name(old, disk);
+                self.regs.file_name = old_name;
+            } else if other {
+                // What was open of the file is what it said before.
+                for (other, modified) in self.also_open(p) {
+                    if !modified {
+                        self.close_buffer(other);
+                    }
+                }
+                self.named();
+            }
         }
         ok
+    }
+
+    /// The documents in the background that are the file at `path`, and whether they have
+    /// unsaved changes.
+    fn also_open(&self, path: &std::path::Path) -> Vec<(u64, bool)> {
+        let at = crate::file_ops::place(path);
+        let is = |p: &std::path::Path| same_file(p, path) || crate::file_ops::place(p) == at;
+        let docs = self.parked.iter().map(|p| &p.doc);
+        docs.filter(|d| d.path.as_deref().is_some_and(is))
+            .map(|d| (d.id, d.is_modified()))
+            .collect()
+    }
+
+    /// The current document was written under a new name: the language, options and
+    /// server that go with it.
+    fn named(&mut self) {
+        let new = self.attach_options().0;
+        let (wrap, chosen) = (self.opts.wrap, self.opts.wrap_chosen);
+        if new.language != self.language {
+            let written = self.message.take();
+            self.lsp_close(self.doc.id);
+            self.attach_language();
+            // That it was written matters more than how highlighting went.
+            if !self.message.as_ref().is_some_and(|m| m.error) {
+                self.message = written;
+            }
+        }
+        if chosen {
+            // `:set wrap` was for this text.
+            (self.opts.wrap, self.opts.wrap_chosen) = (wrap, chosen);
+        } else {
+            self.opts.wrap = new.opts.wrap;
+        }
+    }
+
+    /// Refuses a read-only file, unless `force`; `how` is the command that writes it.
+    pub(crate) fn may_write(&self, force: bool, how: &str) -> Result<(), String> {
+        match &self.doc.path {
+            Some(p) if !force && crate::fsutil::read_only(p) => Err(format!(
+                "E45: \"{}\" is read-only (:{how} overwrites it)",
+                self.doc.display_name()
+            )),
+            _ => Ok(()),
+        }
     }
 
     /// Writes the current file under its own name.
@@ -576,6 +653,10 @@ impl Editor {
                 "W12: \"{}\" changed on disk since it was read (:w! overwrites it, :e! loads it)",
                 self.doc.display_name()
             ));
+            return false;
+        }
+        if let Err(e) = self.may_write(force, "w!") {
+            self.error(e);
             return false;
         }
         match self.write_with_hooks() {
@@ -818,6 +899,7 @@ impl Editor {
                     let chars = self.line_chars(l as usize);
                     re.find_at(&chars, 0).filter(|m| m.start < chars.len()).map(|_| l)
                 });
+                re.finished()?;
                 self.search = Some((pat.clone(), d == '/'));
                 Some(found.ok_or(format!("E486: Pattern not found: {pat}"))?)
             }
@@ -893,6 +975,9 @@ impl Editor {
                 hit != invert
             })
             .collect();
+        if let Err(e) = re.finished() {
+            return self.error(e);
+        }
         if lines.is_empty() {
             let msg = if invert {
                 "Pattern found in every line"
@@ -903,6 +988,7 @@ impl Editor {
         }
         self.doc.begin(self.cursor);
         self.doc.hold += 1;
+        let id = self.doc.id;
         self.doc.tracked = lines.iter().map(|&l| Some(self.doc.line_start(l))).collect();
         self.global = Some((0, 0));
         self.message = None;
@@ -913,15 +999,13 @@ impl Editor {
             self.cursor = pos.min(self.doc.text.len_chars());
             self.want_col = 0;
             self.run_ex(&cmd);
-            // An error stops it.
-            if self.quit || self.message.as_ref().is_some_and(|m| m.error) {
+            // An error stops it, and so does going to another file: these are lines of this one.
+            if self.quit || self.doc.id != id || self.message.as_ref().is_some_and(|m| m.error) {
                 break;
             }
         }
         let (subs, sub_lines) = self.global.take().unwrap_or_default();
-        self.doc.tracked.clear();
-        self.doc.hold -= 1;
-        self.doc.commit();
+        self.end_hold(id, Some(Vec::new()));
         if subs > 2 {
             let ln = if sub_lines == 1 { "line" } else { "lines" };
             self.info(format!("{subs} substitutions on {sub_lines} {ln}"));
@@ -933,10 +1017,13 @@ impl Editor {
     fn normal_command(&mut self, range: Option<(usize, usize)>, keys: &str, bang: bool) {
         // The undo step starts with the first change, and keeps the cursor from then.
         self.doc.hold += 1;
+        let id = self.doc.id;
+        // Of a `:g` that this runs under.
+        let mut outer = None;
         match range {
             None => self.normal_keys(keys, bang),
             Some((a, b)) => {
-                let saved = std::mem::take(&mut self.doc.tracked);
+                outer = Some(std::mem::take(&mut self.doc.tracked));
                 self.doc.tracked = (a..=b).map(|l| Some(self.doc.line_start(l))).collect();
                 for i in 0..=b - a {
                     let Some(pos) = self.doc.tracked.get(i).copied().flatten() else {
@@ -945,12 +1032,32 @@ impl Editor {
                     self.cursor = pos.min(self.doc.text.len_chars());
                     self.want_col = 0;
                     self.normal_keys(keys, bang);
+                    if self.doc.id != id {
+                        // The other lines are of the file it left.
+                        break;
+                    }
                 }
-                self.doc.tracked = saved;
             }
         }
-        self.doc.hold -= 1;
-        self.doc.commit();
+        self.end_hold(id, outer);
+    }
+
+    fn doc_mut(&mut self, id: u64) -> Option<&mut crate::document::Document> {
+        let docs = std::iter::once(&mut self.doc).chain(self.parked.iter_mut().map(|p| &mut p.doc));
+        docs.into_iter().find(|d| d.id == id)
+    }
+
+    /// Ends an undo step held open for a whole command, in the document it was held in:
+    /// the command may have gone to another file, or closed that one. `tracked` are the
+    /// lines to follow from here on, when they are others.
+    fn end_hold(&mut self, id: u64, tracked: Option<Vec<Option<usize>>>) {
+        if let Some(doc) = self.doc_mut(id) {
+            if let Some(tracked) = tracked {
+                doc.tracked = tracked;
+            }
+            doc.hold -= 1;
+            doc.commit();
+        }
     }
 
     // ---- :substitute preview ------------------------------------------------------
@@ -977,7 +1084,7 @@ impl Editor {
             last_search: self.regs.last_search.clone(),
             hl_search: self.hl_search,
             message: self.message.clone(),
-            view: (self.view.top, self.view.left),
+            view: self.view,
             modified: self.doc.is_modified(),
         });
         self.sub_record = Some(Vec::new());
@@ -1013,7 +1120,7 @@ impl Editor {
         self.regs.last_search = p.last_search;
         self.hl_search = p.hl_search;
         self.message = p.message;
-        (self.view.top, self.view.left) = p.view;
+        self.view = p.view;
     }
 
     /// Runs the typed line if it is a `:s` with a pattern.
@@ -1144,6 +1251,8 @@ impl Editor {
             ic = false;
         }
         let re = match crate::regex::Regex::new(&pattern, ic, smart) {
+            // A preview is made again for every key.
+            Ok(r) if self.sub_record.is_some() => r.quick(),
             Ok(r) => r,
             Err(e) => return self.error(e),
         };
@@ -1156,6 +1265,7 @@ impl Editor {
             return self.start_confirm(re, replacement, global, l1, l2, &pattern);
         }
 
+        let before = self.doc.checkpoint();
         self.doc.begin(self.cursor);
         let mut subs = 0;
         let mut changed_lines = 0;
@@ -1274,6 +1384,13 @@ impl Editor {
             }
             l += new_lines;
         }
+        if let Err(e) = re.finished() {
+            // Not only some of what it matches.
+            if self.sub_record.is_none() {
+                self.doc.rollback(before);
+            }
+            return self.error(e);
+        }
         // A preview stays an open step, which [`Document::rollback`] takes back.
         if self.sub_record.is_none() {
             self.doc.commit();
@@ -1351,16 +1468,11 @@ pub(crate) fn expand_replacement(rep: &str, m: &Match, text: &[char]) -> String 
     let mut all = Case::None;
     let push = |out: &mut String, s: &str, one: &mut Option<Case>, all: Case| {
         for ch in s.chars() {
-            let ch = match one.take() {
-                Some(Case::Upper) => ch.to_uppercase().next().unwrap_or(ch),
-                Some(Case::Lower) => ch.to_lowercase().next().unwrap_or(ch),
-                _ => match all {
-                    Case::Upper => ch.to_uppercase().next().unwrap_or(ch),
-                    Case::Lower => ch.to_lowercase().next().unwrap_or(ch),
-                    Case::None => ch,
-                },
-            };
-            out.push(ch);
+            match one.take().unwrap_or(all) {
+                Case::Upper => out.extend(ch.to_uppercase()),
+                Case::Lower => out.extend(ch.to_lowercase()),
+                Case::None => out.push(ch),
+            }
         }
     };
     let group = |g: usize| -> String {

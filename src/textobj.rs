@@ -268,7 +268,7 @@ fn bracket(doc: &Document, pos: usize, open: char, close: char, inner: bool, cou
     chr(s.min(e), e)
 }
 
-fn quote(doc: &Document, pos: usize, q: char, inner: bool) -> Option<Range> {
+pub(crate) fn quote(doc: &Document, pos: usize, q: char, inner: bool) -> Option<Range> {
     let line = doc.line_of(pos);
     let ls = doc.line_start(line);
     let chars: Vec<char> = doc.text.line(line).chars().take(doc.line_len(line)).collect();

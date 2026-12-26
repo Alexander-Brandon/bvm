@@ -229,6 +229,73 @@ fn a_buffer_without_a_name() {
 }
 
 #[test]
+fn writing_all_and_quitting_keeps_text_without_a_name() {
+    for command in ["wqa", "xa"] {
+        let (work, state) = folders(&format!("noname-{command}"));
+        let mut ed = start(&work, &state, Start::Last);
+        ed.type_keys("ijust a note<Esc>");
+        // The same with the note in the background.
+        open(&mut ed, &work, "a");
+        ed.type_keys("ccmine<Esc>");
+        ed.run_ex(command);
+        assert!(!ed.quit);
+        let said = message(&ed);
+        assert!(
+            said.starts_with("E32: ") && said.ends_with("keeps it in the session)"),
+            "{said}"
+        );
+        assert!(
+            std::fs::read_to_string(work.join("a"))
+                .unwrap()
+                .starts_with("mine\na2\n")
+        );
+
+        ed.run_ex(&format!("{command}!"));
+        assert!(ed.quit);
+        ed.end_session();
+        drop(ed);
+        let mut ed = start(&work, &state, Start::Last);
+        assert_eq!(name(&ed), "a");
+        assert!(!ed.doc.is_modified());
+        assert_eq!(ed.modified_parked(), ["[No Name]"]);
+        // In its old place, and it can be shown.
+        assert_eq!(labels(&mut ed), ["[No Name]", "a"]);
+        ed.run_ex("bn");
+        assert_eq!(text(&ed), "just a note");
+        // Dropped on purpose, it is gone.
+        ed.run_ex("qa!");
+        ed.end_session();
+        drop(ed);
+        assert!(start(&work, &state, Start::Last).modified_parked().is_empty());
+    }
+    // The note is the only thing open.
+    let (work, state) = folders("noname-only");
+    let mut ed = start(&work, &state, Start::Last);
+    ed.type_keys("ijust a note<Esc>");
+    ed.run_ex("wqa");
+    assert!(!ed.quit);
+    ed.run_ex("wqa!");
+    ed.end_session();
+    drop(ed);
+    let ed = start(&work, &state, Start::Last);
+    assert_eq!(text(&ed), "just a note");
+    assert!(ed.doc.is_modified());
+}
+
+#[test]
+fn writing_all_without_a_session_says_what_is_lost() {
+    let mut ed = Editor::new(Document::empty());
+    ed.type_keys("ijust a note<Esc>:wqa<CR>");
+    assert!(!ed.quit);
+    assert_eq!(
+        message(&ed),
+        "E32: Some text has no file name (:w NAME saves it, :wqall! loses it)"
+    );
+    ed.run_ex("wqa!");
+    assert!(ed.quit);
+}
+
+#[test]
 fn a_new_one_and_a_named_one() {
     let (work, state) = folders("named");
     let mut ed = start(&work, &state, Start::Last);
