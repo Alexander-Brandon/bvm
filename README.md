@@ -84,15 +84,26 @@ a language server client, TOML config and themes, and a small dependency tree.
   panel across from it. Dragging needs `mouse = true`.
   `Shift-Enter` is a new line in the prompt. The pane closes when its shell or command ends, and
   quitting bvm ends what runs in it, asking first as for the terminal.
-- **Theme page:** `:Theme`, `theme.toggle` (`<leader>T`) or the dock's `#` opens a
-  temporary copy of the theme in use, shown only on the file that was current then, and
-  only until the page closes. Every value is there: the palette, then each editor and
+- **Choosing a theme:** `:Themes`, `theme.pick`, `t` on the theme page or a click on that
+  page's title lists every theme: those that come with bvm, those in `~/.config/bvm/themes/`
+  and those of your plugins. The choice is written to `theme` in
+  config.toml, the one bvm starts with; nothing else there changes. `:colorscheme <name>`
+  only tries one, until bvm quits or reads config.toml again.
+- **Theme page:** `:Theme`, `theme.toggle` (`<leader>T`) or the dock's `#` opens the theme
+  in use for changing. Every value is there: the palette, then each editor and
   syntax key, which Enter or a click folds out into its text and background colours and
   bold, italic and the rest. On a colour, Enter or a click and then six hex digits change
   it, live from the sixth; Enter keeps it, Esc puts the old one back, and nothing at all
   (`Ctrl-u`, Enter) takes the colour out. A palette colour changes everything that uses
-  it. `u` undoes, Esc goes back to the text with the page still up, `q` closes it and
-  drops the copy.
+  it. `u` undoes, Esc goes back to the text with the page still up, `q` closes it.
+
+  Until you save, only the file that was current when the page opened shows the changes,
+  and closing the page or choosing another theme drops them. `s` (`:Theme_Save`,
+  `theme.save`) saves the theme in place. `c` (`:Theme_Copy NAME`, `theme.copy`) goes on
+  with a copy under a new name, which has no file until it is saved;
+  `:Theme_Save NAME` does both. All are saved to `~/.config/bvm/themes/`, with a file's
+  comments kept, and the saved theme becomes `theme` in config.toml. Saving one of bvm's own or a plugin's in place makes a file there that is
+  used instead; delete the file to have the original back.
 - **Sessions page:** `:Session`, `sessions.toggle` (`<leader>S`) or the dock's `S` lists the
   folder's sessions, `+` marking those with unsaved changes. `j` and `k` move, Enter or a
   double click goes to one and leaves the page up, `n` makes one, `d` deletes one after
@@ -349,7 +360,7 @@ The default config.toml is [runtime/config.toml](runtime/config.toml);
 
 | Key | Meaning |
 | --- | --- |
-| `theme` | A file in `themes/` or a built-in theme name |
+| `theme` | A file in `themes/`, or the name of a built-in theme or a plugin's |
 | `languages` | Grammars `bvm grammar sync` installs |
 | `[options]` | Any `:set` option; underscores are allowed (`relative_number = true`) |
 | `[keys]` `leader` | The `<leader>` key, such as `"space"` |
@@ -407,7 +418,7 @@ also the start of a longer binding waits 'timeoutlen' ms for the next key.
 More options: `cursorline`, `smartindent` (indent after `{ ( [`, outdent
 a typed closing bracket), `timeoutlen`, `undofile`, and `clipboard` (`unnamedplus` makes
 yanks and puts use the system clipboard; `osc52` copies through the terminal).
-`:colorscheme <name>` switches theme while running.
+`:Themes` chooses the theme and sets it here; `:colorscheme <name>` tries one while running.
 
 **Language servers.** A `[[language]]` entry in languages.toml names its server and
 formatter. bvm never downloads servers: they come from PATH, or from the folders in
@@ -546,6 +557,19 @@ waits for the next key with no timeout: Enter runs the shorter one, and a key
 that continues nothing runs it and then itself. `bvm plugin check` and `bvm health` warn about each
 overlap.
 
+A plugin can bring themes, which are there to choose while it is on. One that has nothing
+else needs only this:
+
+```rust
+pub static PLUGIN: PluginSpec = PluginSpec {
+    name: "mine",
+    about: "my themes",
+    themes: &[("dawn", include_str!("dawn.toml"))],
+    new: bvm_api::themes_only,
+    ..PluginSpec::NONE
+};
+```
+
 Every spec ends with `..PluginSpec::NONE`, so fields added to `PluginSpec` later
 come with a default instead of breaking the plugin.
 
@@ -628,7 +652,8 @@ Undo history and global marks live in `$XDG_STATE_HOME/bvm` (default `~/.local/s
 | `src/picker.rs`, `src/fuzzy.rs` | Pickers: keys, filtering, previews; the fuzzy matcher |
 | `src/file_ops.rs` | Making, renaming and deleting files |
 | `src/finder.rs` | `find.files`, `find.buffers`, `find.grep` |
-| `src/theme_view.rs` | The control panel's theme page and its temporary theme |
+| `src/theme_view.rs` | The control panel's theme page |
+| `src/theme_files.rs` | Choosing, copying and saving themes |
 | `src/plugin_view.rs` | The control panel's plugins page |
 | `src/plugins.rs` | Plugins built into the binary: calls, events, panics, the `Host` they see |
 | `src/sync.rs` | `bvm plugin sync`, `list` and `check` |
@@ -681,7 +706,7 @@ Undo history and global marks live in `$XDG_STATE_HOME/bvm` (default `~/.local/s
 | `tests/syntax.rs` | Highlighting, injections, incremental parsing against fresh parses |
 | `tests/editor.rs` | Files, persistent undo, global marks, config, key bindings |
 | `tests/lsp.rs` | The client against `tests/fake_lsp.py`, a scripted server (needs python3) |
-| `tests/theme.rs` | The theme page |
+| `tests/theme.rs` | The theme page, choosing and saving themes |
 | `tests/plugins.rs` | Plugins through the editor: commands, actions, events, panics, pickers |
 | `tests/buffers.rs` | The buffer list |
 | `tests/file_ops.rs` | Making, renaming and deleting files from the file tree |

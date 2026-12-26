@@ -41,6 +41,9 @@ const COMMANDS: &[(&str, usize)] = &[
     ("Explore", 1),
     ("Plugins", 7),
     ("Theme", 5),
+    ("Themes", 6),
+    ("Theme_Copy", 10),
+    ("Theme_Save", 10),
     ("Git", 3),
     ("Diff", 4),
     ("Commit", 6),
@@ -433,6 +436,9 @@ impl Editor {
             "Explore" => self.explore(c.rest().trim()),
             "Plugins" => self.toggle_plugins(),
             "Theme" => self.toggle_theme(),
+            "Themes" => self.pick_theme(),
+            "Theme_Copy" => self.copy_theme(c.rest().trim()),
+            "Theme_Save" => self.save_theme(c.rest().trim(), bang),
             "Git" => self.toggle_git(),
             "Diff" => self.diff_action("diff.toggle"),
             "Commit" => self.commit(c.rest().trim()),
@@ -533,17 +539,8 @@ impl Editor {
                 if name.is_empty() {
                     return self.info(self.theme.name.clone());
                 }
-                let dir = self
-                    .runtime
-                    .as_ref()
-                    .and_then(|rt| rt.grammar_dir.parent().map(crate::config::Config::themes_dir));
-                match crate::theme::Theme::load(name, dir.as_deref()) {
-                    Ok(t) => {
-                        self.theme = t;
-                        self.theme_gen += 1;
-                    }
-                    Err(e) => self.error(format!("E185: {e}")),
-                }
+                let name = name.to_string();
+                self.use_theme(&name);
             }
             _ => self.error(format!("E492: Not an editor command: {line}")),
         }

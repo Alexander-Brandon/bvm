@@ -54,6 +54,10 @@ pub struct PluginSpec {
     pub page: Option<Page>,
     /// Clicks on signs and line numbers go to [`Plugin::gutter_click`].
     pub gutter: bool,
+    /// Themes, by name, each the text of a theme file: `("dawn", include_str!("dawn.toml"))`.
+    /// They are there to choose while the plugin is on. A file of that name in the
+    /// user's themes folder wins.
+    pub themes: &'static [(&'static str, &'static str)],
 }
 
 /// A plugin's page in the control panel, and its icon in the dock.
@@ -112,11 +116,19 @@ impl PluginSpec {
         objects: &[],
         page: None,
         gutter: false,
+        themes: &[],
     };
 }
 
 fn no_new(_: &toml::Table) -> Result<Box<dyn Plugin>, String> {
     Err("the plugin's spec has no `new`".into())
+}
+
+/// [`PluginSpec::new`] for a plugin that only has themes.
+pub fn themes_only(_: &toml::Table) -> Result<Box<dyn Plugin>, String> {
+    struct Themes;
+    impl Plugin for Themes {}
+    Ok(Box::new(Themes))
 }
 
 /// Where a motion goes.
@@ -628,6 +640,14 @@ pub fn check_spec(spec: &PluginSpec) -> Vec<String> {
         }
         if spec.objects[..i].contains(c) {
             errors.push(format!("{n}: text object {c:?} is listed twice"));
+        }
+    }
+    for (i, (t, _)) in spec.themes.iter().enumerate() {
+        if t.is_empty() || !t.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+            errors.push(format!("{n}: theme name {t:?} must be letters, digits, - and _"));
+        }
+        if spec.themes[..i].iter().any(|(o, _)| o == t) {
+            errors.push(format!("{n}: theme {t:?} is listed twice"));
         }
     }
     errors

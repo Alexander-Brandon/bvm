@@ -196,6 +196,9 @@ impl Editor {
             for c in i.objects {
                 add(Part::About, format!("Text object: i{c} a{c}"), true);
             }
+            if !i.themes.is_empty() {
+                add(Part::About, format!("Themes: {}", i.themes.join(" ")), true);
+            }
             if !i.settings.is_empty() {
                 add(Part::About, format!("Settings: {}", i.settings), true);
             }

@@ -84,6 +84,10 @@ pub enum MenuAction {
     Sessions {
         list: Vec<crate::session::Info>,
     },
+    /// The theme each item is.
+    Themes {
+        names: Vec<String>,
+    },
     /// Keep the session or delete it.
     DeleteSession {
         info: crate::session::Info,
@@ -2043,6 +2047,7 @@ impl Editor {
             MenuAction::Running { restart } if i == 1 => self.quit_editor(restart),
             MenuAction::Running { .. } => {}
             MenuAction::Sessions { list } => self.switch_session(&list[i]),
+            MenuAction::Themes { names } => self.choose_theme(&names[i]),
             MenuAction::DeleteSession { info } if i == 1 => self.delete_session(&info, true),
             MenuAction::DeleteSession { .. } => {}
             MenuAction::Trash { path } if i == 1 => self.trash(&path),

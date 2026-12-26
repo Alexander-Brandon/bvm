@@ -256,22 +256,8 @@ impl Editor {
             "Explore" => complete_path(&word, true),
             "set" => complete_option(&word),
             "colorscheme" => {
-                let mut names: Vec<String> = crate::theme::Theme::builtin_names().map(str::to_string).collect();
-                if let Some(dir) = crate::config::config_dir().map(|d| crate::config::Config::themes_dir(&d)) {
-                    if let Ok(rd) = std::fs::read_dir(dir) {
-                        for e in rd.flatten() {
-                            let p = e.path();
-                            if p.extension().is_some_and(|x| x == "toml") {
-                                if let Some(stem) = p.file_stem() {
-                                    names.push(stem.to_string_lossy().to_string());
-                                }
-                            }
-                        }
-                    }
-                }
+                let mut names: Vec<String> = self.themes().into_iter().map(|(n, _)| n).collect();
                 names.retain(|n| n.starts_with(&word));
-                names.sort();
-                names.dedup();
                 names
             }
             "session" => ["name", "new"]

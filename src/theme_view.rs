@@ -1,6 +1,7 @@
-//! The control panel's theme page: a temporary copy of the theme in use, with
-//! every value open to change. Only the file that was current when the page
-//! opened is drawn with it, and closing the page drops it.
+//! The control panel's theme page: the theme in use, with every value open to
+//! change. The changes are to a copy, which only the file that was current when the
+//! page opened is drawn with. Saving it (see [`crate::theme_files`]) has all of bvm
+//! use it; closing the page without that drops it.
 //!
 //! Colours are typed as six hex digits and show as soon as the sixth is there.
 //! A change to a palette colour reaches everything that uses it.
@@ -15,7 +16,7 @@ use crate::editor::Editor;
 use crate::explorer::Focus;
 use crate::keys::{self, ctrl};
 use crate::mouse::WHEEL_LINES;
-use crate::theme::{Theme, color_text};
+use crate::theme::{Origin, Theme, color_text};
 
 /// Rows above the list: the title, and the selected value's full name.
 pub(crate) const HEAD: u16 = 2;
@@ -102,6 +103,8 @@ pub struct ThemeView {
     pub(crate) follow: bool,
     edit: Option<Edit>,
     history: Vec<toml::Table>,
+    /// The theme as its file has it.
+    on_disk: toml::Table,
     pub(crate) problem: Option<&'static str>,
 }
 
@@ -249,7 +252,9 @@ impl ThemeView {
 
     /// Makes `table` the temporary theme.
     fn apply(&mut self, table: toml::Table) {
-        if let Ok(theme) = Theme::from_table(&self.draft.name, table) {
+        if let Ok(mut theme) = Theme::from_table(&self.draft.name, table) {
+            theme.text = std::mem::take(&mut self.draft.text);
+            theme.origin = self.draft.origin;
             self.draft = theme;
             self.draft_gen += 1;
         }
@@ -269,8 +274,16 @@ impl ThemeView {
         self.selected.as_ref()
     }
 
+    /// There is something that closing the page would drop.
     pub fn changed(&self) -> bool {
-        !self.history.is_empty()
+        self.draft.origin == Origin::New || self.draft.table != self.on_disk
+    }
+
+    /// The page's theme was written to a file, and is now `theme`.
+    pub(crate) fn saved(&mut self, theme: Theme) {
+        self.on_disk = theme.table.clone();
+        self.draft = theme;
+        self.draft_gen += 1;
     }
 
     fn start_edit(&mut self, item: Item) {
@@ -339,7 +352,7 @@ impl ThemeView {
     }
 
     /// Something else was clicked: keeps a whole colour, drops part of one.
-    fn leave_edit(&mut self) {
+    pub(crate) fn leave_edit(&mut self) {
         if self.edit.as_ref().is_some_and(|e| e.digits.len() == 6) {
             self.commit_edit();
         } else {
@@ -386,30 +399,45 @@ impl Editor {
         self.theme_view.open && !self.opts.filetree
     }
 
-    /// Opens the page on a fresh copy of the theme in use, for the current
-    /// file, or closes it and drops the copy.
+    /// Has the page start again from the theme in use, for the current file.
+    pub(crate) fn start_draft(&mut self) {
+        let of = |t: &Theme, sec: &str| -> BTreeSet<String> {
+            let keys = t.table.get(sec).and_then(|s| s.as_table());
+            keys.into_iter().flat_map(|s| s.keys().cloned()).collect()
+        };
+        let default = Theme::load("default", None).unwrap_or_default();
+        let mut all = Vec::new();
+        for sec in [UI, SYNTAX] {
+            let mut keys: Vec<String> = of(&self.theme, sec).union(&of(&default, sec)).cloned().collect();
+            // The two everything else is drawn on come first.
+            keys.sort_by_key(|k| !(sec == UI && matches!(k.as_str(), "background" | "foreground")));
+            all.extend(keys.into_iter().map(|k| (sec, k)));
+        }
+        let old = std::mem::take(&mut self.theme_view);
+        self.theme_view = ThemeView {
+            draft: self.theme.clone(),
+            on_disk: self.theme.table.clone(),
+            doc: self.doc.id,
+            path: self.doc.path.clone(),
+            draft_gen: old.draft_gen + 1,
+            keys: all,
+            open: old.open,
+            unfolded: old.unfolded,
+            selected: old.selected,
+            top: old.top,
+            height: old.height,
+            ..Default::default()
+        };
+    }
+
+    /// Opens the page on the theme in use, or closes it and drops what isn't saved.
     pub(crate) fn show_theme(&mut self, show: bool) {
         if show && !self.theme_view.open {
-            let of = |t: &Theme, sec: &str| -> BTreeSet<String> {
-                let keys = t.table.get(sec).and_then(|s| s.as_table());
-                keys.into_iter().flat_map(|s| s.keys().cloned()).collect()
-            };
-            let default = Theme::load("default", None).unwrap_or_default();
-            let mut all = Vec::new();
-            for sec in [UI, SYNTAX] {
-                let mut keys: Vec<String> = of(&self.theme, sec).union(&of(&default, sec)).cloned().collect();
-                // The two everything else is drawn on come first.
-                keys.sort_by_key(|k| !(sec == UI && matches!(k.as_str(), "background" | "foreground")));
-                all.extend(keys.into_iter().map(|k| (sec, k)));
-            }
             self.theme_view = ThemeView {
-                draft: self.theme.clone(),
-                doc: self.doc.id,
-                path: self.doc.path.clone(),
-                draft_gen: self.theme_view.draft_gen + 1,
-                keys: all,
+                draft_gen: self.theme_view.draft_gen,
                 ..Default::default()
             };
+            self.start_draft();
         }
         if show {
             self.hide_tree();
@@ -425,11 +453,22 @@ impl Editor {
                 self.focus = Focus::Editor;
             }
             if self.theme_view.open && self.theme_view.changed() {
-                self.info("Theme page closed: the temporary theme is gone");
+                let name = &self.theme_view.draft.name;
+                self.info(format!("Theme page closed: the unsaved changes to {name} are gone"));
             }
             self.theme_view.edit = None;
         }
         self.theme_view.open = show;
+    }
+
+    /// Runs `theme.toggle`, `theme.pick`, `theme.copy` or `theme.save`.
+    pub(crate) fn theme_action(&mut self, name: &str) {
+        match name {
+            "theme.pick" => self.pick_theme(),
+            "theme.copy" => self.open_cmdline(':', "Theme_Copy ".into(), None, None),
+            "theme.save" => self.save_theme("", false),
+            _ => self.toggle_theme(),
+        }
     }
 
     /// `theme.toggle` and `:Theme`: into the page, or closes it from there.
@@ -539,6 +578,9 @@ impl Editor {
             keys::ENTER | keys::TAB => return v.act(),
             'u' => return v.undo(),
             c if c == ctrl('z') => return v.undo(),
+            's' => return self.save_theme("", false),
+            'c' => return self.theme_action("theme.copy"),
+            't' => return self.pick_theme(),
             ':' => return self.command_key(c),
             keys::ESC => return self.focus = Focus::Editor,
             'q' => return self.show_theme(false),

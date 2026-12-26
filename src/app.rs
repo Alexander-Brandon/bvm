@@ -335,7 +335,7 @@ fn config_command(args: &[String], cfg_dir: &std::path::Path) -> i32 {
 }
 
 /// `path` with the home folder as `~`.
-fn home_relative(path: &std::path::Path) -> String {
+pub(crate) fn home_relative(path: &std::path::Path) -> String {
     match env::var_os("HOME").map(PathBuf::from) {
         Some(home) if path.starts_with(&home) => {
             format!("~/{}", path.strip_prefix(&home).unwrap_or(path).display())
@@ -533,9 +533,14 @@ fn main_loop(
         ed.plugin_tick();
         ed.sync_filetree();
         ed.git_tick();
-        if config_changed || ed.reload_requested {
+        let written = std::mem::take(&mut ed.config_written);
+        if config_changed || ed.reload_requested || written {
+            if config_changed || ed.reload_requested {
+                cfg = reload(ed, cfg, plugins);
+            } else {
+                cfg.theme = ed.theme.clone();
+            }
             ed.reload_requested = false;
-            cfg = reload(ed, cfg, plugins);
             // The old watcher stops when its receiver is dropped here.
             let (watch_tx, rx2) = mpsc::channel();
             watch_rx = rx2;

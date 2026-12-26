@@ -225,6 +225,9 @@ pub struct Editor {
     pub resizing: bool,
     pub quit: bool,
     pub theme: Theme,
+    /// bvm changed config.toml or the theme's file itself, and has that in effect
+    /// already: they needn't be read again.
+    pub(crate) config_written: bool,
     /// Goes up when the theme changes, so cached highlights are redrawn.
     pub theme_gen: u64,
     pub keymap: Keymap,
@@ -361,6 +364,7 @@ impl Editor {
             quit: false,
             theme: Theme::load("default", None).expect("built-in theme"),
             theme_gen: 0,
+            config_written: false,
             keymap: Keymap::default(),
             runtime: None,
             syntax: None,
@@ -403,6 +407,11 @@ impl Editor {
         self.load_positions();
         self.theme = cfg.theme.clone();
         self.theme_gen += 1;
+        let v = &self.theme_view;
+        let same = v.draft.name == self.theme.name && v.draft.text == self.theme.text;
+        if v.open && !v.changed() && !same {
+            self.start_draft();
+        }
         self.keymap = cfg.keymap.clone();
         self.lsp.tool_path = cfg.tool_path.clone();
         self.plugins.configure(cfg);
@@ -1100,7 +1109,7 @@ impl Editor {
                 Some(Builtin::Clipboard) => self.clipboard_action(name),
                 Some(Builtin::Search) => self.search_action(name),
                 Some(Builtin::Plugins) => self.toggle_plugins(),
-                Some(Builtin::Theme) => self.toggle_theme(),
+                Some(Builtin::Theme) => self.theme_action(name),
                 Some(Builtin::Sessions) => self.toggle_sessions(),
                 Some(Builtin::Git) => self.toggle_git(),
                 Some(Builtin::Diff) => self.diff_action(name),

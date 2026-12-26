@@ -322,7 +322,9 @@ impl Config {
             }
         }
 
-        match Theme::load(&theme_name, Some(&Config::themes_dir(dir))) {
+        let on = specs.iter().filter(|s| cfg.plugins.iter().any(|n| n == s.name));
+        let themes: Vec<_> = on.flat_map(|s| crate::plugins::themes_of(s)).collect();
+        match Theme::find(&theme_name, Some(&Config::themes_dir(dir)), &themes) {
             Ok(t) => cfg.theme = t,
             Err(e) => errors.push(format!("theme: {e}")),
         }

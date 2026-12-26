@@ -1061,7 +1061,8 @@ fn draw_theme(buf: &mut Buffer, ed: &mut Editor, rect: Rect, side: Rule) -> Opti
     if width < 4 || rows == 0 {
         return None;
     }
-    let name = format!("Theme: {} (temporary)", v.draft.name);
+    let unsaved = if v.changed() { " (not saved)" } else { "" };
+    let name = format!("Theme: {} ▾{unsaved}", v.draft.name);
     buf.set_stringn(x, rect.y, name, width, title);
     match (v.problem, &v.selected) {
         (Some(p), _) => buf.set_stringn(x, rect.y + 1, p, width, base.patch(t.ui("message.error"))),

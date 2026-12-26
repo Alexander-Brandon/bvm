@@ -1,12 +1,15 @@
-//! The theme page: a temporary theme on one file, every value open to change.
+//! The theme page: every value open to change, on one file until it is saved. And the
+//! themes to choose from.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use bvm::config::Config;
 use bvm::document::Document;
 use bvm::editor::{Editor, Mode};
 use bvm::explorer::Focus;
+use bvm::plugins::Plugins;
 use bvm::theme_view::Item;
+use bvm_api::PluginSpec;
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind as Kind};
 use ratatui::style::Color;
@@ -80,7 +83,7 @@ fn starts_as_the_theme_in_use_and_goes_when_closed() {
     ed.type_keys(":Theme<CR>");
     let buf = draw(&mut ed);
     assert_eq!(buf[(0, 0)], before[(0, 0)], "the same until something changes");
-    assert!(page(&mut ed)[0].contains("Theme: default (temporary)"));
+    assert!(page(&mut ed)[0].contains("Theme: default ▾ "));
     select(&mut ed, background());
     ed.type_keys("<CR>12345");
     assert_eq!(draw(&mut ed)[(0, 0)].bg, DUSK, "not before the sixth digit");
@@ -225,4 +228,151 @@ fn with_the_mouse_in_the_mouse_style() {
     // One view at a time.
     ed.focus_tree();
     assert!(!ed.theme_shown());
+}
+
+const MINE: &str = "# My own.\n[palette]\nyellow = \"#ffff00\" # sunny\n\n[ui]\nbackground = \"#101010\"\n\n\
+    [syntax]\nstring = \"yellow\"\n";
+
+static DAWN: PluginSpec = PluginSpec {
+    name: "dawn",
+    about: "a theme",
+    themes: &[("sunrise", "[ui]\nbackground = \"#abcdef\"\n"), ("mine", "[ui]\n")],
+    new: bvm_api::themes_only,
+    ..PluginSpec::NONE
+};
+
+/// An editor with a config folder of its own, which has the theme `mine`.
+fn with_themes(name: &str, config: &str) -> (Editor, PathBuf) {
+    let dir = std::env::temp_dir().join(format!("bvm-themes-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("themes")).unwrap();
+    std::fs::write(dir.join("themes/mine.toml"), MINE).unwrap();
+    std::fs::write(dir.join("config.toml"), config).unwrap();
+    let specs: &[&'static PluginSpec] = &[&DAWN];
+    let mut ed = editor("keyboard");
+    ed.plugins = Plugins::new(specs);
+    let mut cfg = Config::load_with(&dir, specs);
+    assert!(cfg.errors.is_empty(), "{:?}", cfg.errors);
+    for o in "showtabline=0 nonu nornu signcolumn=no nocursorline mouse ftw=34".split(' ') {
+        cfg.options.set(o).unwrap();
+    }
+    ed.apply_config(&cfg);
+    (ed, dir)
+}
+
+fn yellow() -> Item {
+    Item::Palette("yellow".into())
+}
+
+fn said(ed: &Editor) -> String {
+    ed.message.as_ref().map(|m| m.text.clone()).unwrap_or_default()
+}
+
+#[test]
+fn choosing_one() {
+    let (mut ed, dir) = with_themes("choose", "plugins = [\"dawn\"]\n");
+    let names: Vec<String> = ed.themes().into_iter().map(|(n, _)| n).collect();
+    assert_eq!(names, ["default", "mine", "sunrise", "terminal"]);
+    assert_eq!(ed.themes()[1].1, "themes folder (another plugin dawn)");
+    ed.type_keys(":Themes<CR>sunr<CR>");
+    assert_eq!(
+        (ed.theme.name.as_str(), ed.theme.base.bg),
+        ("sunrise", Some(Color::Rgb(0xab, 0xcd, 0xef)))
+    );
+    // From the page, which goes on with the one chosen.
+    ed.type_keys(":Theme<CR>tmine<CR>");
+    assert_eq!(ed.theme.name, "mine");
+    assert!(page(&mut ed)[0].contains("Theme: mine"));
+    assert_eq!(ed.theme_view.value(&yellow()), "#ffff00");
+    // It is what bvm starts with from now on, and all else in config.toml is as it was.
+    let config = || std::fs::read_to_string(dir.join("config.toml")).unwrap();
+    assert_eq!(config(), "theme = \"mine\"\nplugins = [\"dawn\"]\n");
+    assert_eq!(Config::load_with(&dir, &[&DAWN]).theme.name, "mine");
+    // `:colorscheme` only tries one.
+    ed.type_keys(":colorscheme terminal<CR>");
+    assert!(ed.theme.name == "terminal" && config().contains("mine"));
+    // And by a click on its title.
+    click(&mut ed, 62, 0);
+    assert!(ed.ide.menu.is_some());
+    ed.type_keys("defau<CR>");
+    assert_eq!(ed.theme.name, "default");
+    assert!(config().starts_with("theme = \"default\"\n"));
+    // Not when config.toml is being worked on and can't be read.
+    std::fs::write(dir.join("config.toml"), "theme = ").unwrap();
+    ed.type_keys(":Themes<CR>mine<CR>");
+    assert_eq!((ed.theme.name.as_str(), config().as_str()), ("mine", "theme = "));
+    assert!(said(&ed).contains("only on until bvm quits"));
+    // One of a plugin can be what bvm starts with, but only while the plugin is on.
+    std::fs::write(dir.join("config.toml"), "theme = \"sunrise\"\nplugins = [\"dawn\"]\n").unwrap();
+    assert_eq!(Config::load_with(&dir, &[&DAWN]).theme.name, "sunrise");
+    std::fs::write(dir.join("config.toml"), "theme = \"sunrise\"\n").unwrap();
+    assert_eq!(Config::load_with(&dir, &[&DAWN]).errors.len(), 1);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn changing_one_in_place() {
+    let (mut ed, dir) = with_themes("place", "theme = \"mine\"\n");
+    let file = dir.join("themes/mine.toml");
+    ed.type_keys(":Theme<CR>");
+    select(&mut ed, yellow());
+    ed.type_keys("<CR>ff0000<CR>");
+    assert!(page(&mut ed)[0].contains("(not saved)"));
+    // Only a save keeps it.
+    ed.type_keys("q");
+    assert!(said(&ed).contains("unsaved changes to mine are gone"));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), MINE);
+    ed.type_keys(":Theme<CR>");
+    select(&mut ed, yellow());
+    ed.type_keys("<CR>ff0000<CR>s");
+    assert!(said(&ed).starts_with("saved "), "{}", said(&ed));
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        MINE.replace("ffff00", "ff0000")
+    );
+    assert!(!page(&mut ed)[0].contains("(not saved)"));
+    assert_eq!(ed.theme.syntax("string").unwrap().fg, Some(Color::Rgb(255, 0, 0)));
+    // Undo reaches past the save, and is a change again.
+    ed.type_keys("u");
+    assert!(ed.theme_view.changed());
+    // Changed by something else since: not without being told to.
+    std::fs::write(&file, "[ui]\n").unwrap();
+    ed.type_keys("s");
+    assert!(said(&ed).contains("changed elsewhere"));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "[ui]\n");
+    ed.type_keys(":Theme_Save!<CR>");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), MINE);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn changing_a_copy() {
+    let (mut ed, dir) = with_themes("copy", "theme = \"mine\"\n");
+    let new = dir.join("themes/new.toml");
+    ed.type_keys(":Theme<CR>cMine<CR>");
+    assert!(said(&ed).contains("theme called mine already"));
+    ed.type_keys("c../x<CR>");
+    assert!(said(&ed).contains("letters, digits"));
+    ed.type_keys("cnew<CR>");
+    assert!(page(&mut ed)[0].contains("Theme: new ▾ (not saved)"));
+    select(&mut ed, yellow());
+    ed.type_keys("<CR>00ff00<CR>");
+    assert!(!new.exists() && ed.theme.name == "mine", "not before it is saved");
+    ed.type_keys("s");
+    assert_eq!(std::fs::read_to_string(&new).unwrap(), MINE.replace("ffff00", "00ff00"));
+    assert_eq!(std::fs::read_to_string(dir.join("themes/mine.toml")).unwrap(), MINE);
+    assert_eq!(ed.theme.name, "new");
+    assert_eq!(Config::load(&dir).theme.name, "new", "what bvm starts with now");
+    // In one go, and from one of bvm's own, which stays as it is.
+    ed.type_keys(":colorscheme default<CR>:Theme_Save other<CR>");
+    assert_eq!(ed.theme.name, "other");
+    assert!(dir.join("themes/other.toml").exists() && !dir.join("themes/default.toml").exists());
+    // Changed in place, one of bvm's own gets a file that is used from then on.
+    ed.type_keys(":colorscheme default<CR>");
+    select(&mut ed, background());
+    ed.type_keys("<CR>123456<CR>s");
+    assert_eq!(Config::load(&dir).errors, [""; 0]);
+    ed.type_keys("q:colorscheme default<CR>");
+    assert_eq!(ed.theme.base.bg, Some(NEW));
+    let _ = std::fs::remove_dir_all(dir);
 }

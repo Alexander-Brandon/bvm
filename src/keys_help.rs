@@ -29,12 +29,15 @@ const PLUGINS: Keys = &[
 ];
 const THEME: Keys = &[
     ("Enter", "change, fold out"),
+    ("s", "save"),
+    ("c", "copy to a new theme"),
+    ("t", "choose a theme"),
     ("u", "undo"),
     ("j k", "down, up"),
     ("g G", "top, bottom"),
     ("^d ^u", "half a page"),
     ("Esc", "back to the text"),
-    ("q", "close, drop the copy"),
+    ("q", "close, drop what isn't saved"),
 ];
 const SESSIONS: Keys = &[
     ("Enter", "go to it"),

@@ -24,7 +24,25 @@ pub struct Theme {
     pub base: Style,
     /// What it was read from, for the theme page to change.
     pub(crate) table: toml::Table,
+    /// The file's text, for saving to keep its comments.
+    pub(crate) text: String,
+    pub(crate) origin: Origin,
 }
+
+/// Where a theme was read from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Origin {
+    /// bvm itself, or a plugin.
+    #[default]
+    BuiltIn,
+    /// The themes folder.
+    File,
+    /// Nowhere: a copy that isn't saved.
+    New,
+}
+
+/// A plugin's theme: the plugin, the theme's name and its text.
+pub(crate) type PluginTheme = (&'static str, &'static str, &'static str);
 
 /// Older capture names some grammars' queries still use, and the names themes style.
 const CAPTURE_ALIASES: &[(&str, &str)] = &[
@@ -64,13 +82,24 @@ impl Theme {
 
     /// The theme called `name`: `themes_dir/<name>.toml` if it exists, else a built-in one.
     pub fn load(name: &str, themes_dir: Option<&Path>) -> Result<Theme, String> {
+        Theme::find(name, themes_dir, &[])
+    }
+
+    /// [`Theme::load`], then among the plugins' themes.
+    pub(crate) fn find(name: &str, themes_dir: Option<&Path>, plugins: &[PluginTheme]) -> Result<Theme, String> {
         if let Some(dir) = themes_dir {
             let path = dir.join(format!("{name}.toml"));
             if let Ok(text) = std::fs::read_to_string(&path) {
-                return Theme::parse(name, &text).map_err(|e| format!("{}: {e}", path.display()));
+                let mut theme = Theme::parse(name, &text).map_err(|e| format!("{}: {e}", path.display()))?;
+                theme.origin = Origin::File;
+                return Ok(theme);
             }
         }
-        match BUILTIN.iter().find(|(n, _)| *n == name) {
+        let mut all = BUILTIN
+            .iter()
+            .copied()
+            .chain(plugins.iter().map(|(_, n, text)| (*n, *text)));
+        match all.find(|(n, _)| *n == name) {
             Some((_, text)) => Theme::parse(name, text),
             None => Err(format!("no theme called {name:?}")),
         }
@@ -78,7 +107,9 @@ impl Theme {
 
     pub fn parse(name: &str, text: &str) -> Result<Theme, String> {
         let table: toml::Table = text.parse().map_err(|e: toml::de::Error| e.message().to_string())?;
-        Theme::from_table(name, table)
+        let mut theme = Theme::from_table(name, table)?;
+        theme.text = text.to_string();
+        Ok(theme)
     }
 
     pub(crate) fn from_table(name: &str, table: toml::Table) -> Result<Theme, String> {

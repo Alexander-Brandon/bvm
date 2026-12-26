@@ -24,6 +24,7 @@ use crate::document::Document;
 use crate::editor::{Editor, Mode};
 use crate::grammar::VisualKind;
 use crate::ide::{Menu, MenuAction, Popup, PopupKind};
+use crate::theme::{PluginTheme, Theme};
 
 /// Delivers a plugin's background value to the main loop: the plugin's index
 /// and the value. Returns false once the main loop has gone.
@@ -72,6 +73,7 @@ pub struct Info {
     pub actions: &'static [&'static str],
     pub motions: &'static [&'static str],
     pub objects: &'static [char],
+    pub themes: Vec<&'static str>,
     /// Its `[plugin.<name>]` table, on one line.
     pub settings: String,
     /// Keys it shares with bvm, config.toml or another plugin.
@@ -121,7 +123,7 @@ pub struct Plugins {
 
 /// A setting as config.toml would have it. The toml crate is built without its
 /// own way to write values.
-fn setting(v: &toml::Value) -> String {
+pub(crate) fn setting(v: &toml::Value) -> String {
     let all = |parts: Vec<String>| parts.join(", ");
     match v {
         toml::Value::String(s) => format!("{s:?}"),
@@ -135,6 +137,11 @@ fn setting(v: &toml::Value) -> String {
             format!("{{ {} }}", all(pairs.collect()))
         }
     }
+}
+
+/// A plugin's themes, with its name.
+pub(crate) fn themes_of(spec: &'static PluginSpec) -> impl Iterator<Item = PluginTheme> {
+    spec.themes.iter().map(|(name, text)| (spec.name, *name, *text))
 }
 
 impl Plugins {
@@ -248,6 +255,7 @@ impl Plugins {
                     actions: e.spec.actions,
                     motions: e.spec.motions,
                     objects: e.spec.objects,
+                    themes: e.spec.themes.iter().map(|(n, _)| *n).collect(),
                     settings: e
                         .config
                         .iter()
@@ -269,6 +277,7 @@ impl Plugins {
                 actions: &[],
                 motions: &[],
                 objects: &[],
+                themes: Vec::new(),
                 settings: String::new(),
                 warnings: Vec::new(),
                 origin,
@@ -338,6 +347,11 @@ impl Plugins {
             State::Live(p) => guarded(|| p.wants_hover()).unwrap_or(false),
             _ => false,
         })
+    }
+
+    /// The enabled plugins' themes.
+    pub(crate) fn themes(&self) -> impl Iterator<Item = PluginTheme> + '_ {
+        self.order.iter().flat_map(|&i| themes_of(self.entries[i].spec))
     }
 
     /// The enabled plugins' pages, with whose they are.
@@ -446,6 +460,9 @@ pub fn check_specs(specs: &[&PluginSpec]) -> Vec<String> {
             for c in a.commands.iter().filter(|c| b.commands.contains(c)) {
                 errors.push(format!("{} and {} both define :{c}", b.name, a.name));
             }
+            for (t, _) in a.themes.iter().filter(|(t, _)| b.themes.iter().any(|(o, _)| o == t)) {
+                errors.push(format!("{} and {} both have a theme called {t:?}", b.name, a.name));
+            }
         }
         for c in a
             .commands
@@ -453,6 +470,14 @@ pub fn check_specs(specs: &[&PluginSpec]) -> Vec<String> {
             .filter(|c| crate::ex::command_names().any(|b| b == **c))
         {
             errors.push(format!("{}: :{c} is a built-in command", a.name));
+        }
+        for (name, text) in a.themes {
+            if Theme::builtin_names().any(|b| b == *name) {
+                errors.push(format!("{}: theme {name:?} is one of bvm's", a.name));
+            }
+            if let Err(e) = Theme::parse(name, text) {
+                errors.push(format!("{}: theme {name:?}: {e}", a.name));
+            }
         }
     }
     errors

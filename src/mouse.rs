@@ -649,6 +649,15 @@ impl Editor {
         let drag = self.mouse.drag.take();
         if let Some(name) = self.mouse.moved.take() {
             self.save_position(name);
+        } else if matches!(drag, Some(Drag::Panel)) {
+            // A click on the theme page's title, which names the theme.
+            if self
+                .mouse
+                .spot_at(at)
+                .is_some_and(|(r, s)| s == Spot::Theme && r.y == at.y)
+            {
+                self.pick_theme();
+            }
         }
         if let Some(Drag::Dock(Some(view))) = drag {
             if self.mouse.spot_at(at).map(|(_, s)| s) == Some(Spot::Dock(Some(view))) {
