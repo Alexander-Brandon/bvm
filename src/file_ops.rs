@@ -347,7 +347,7 @@ impl Editor {
         let docs = self.docs_under(&at);
         let problems = self.ide.problems.under(|p| place(p).starts_with(&at));
         let Some((program, args)) = self.trash_command.split_first() else {
-            return;
+            return self.error("there is no Trash here");
         };
         let out = Command::new(program).args(args).arg(&at).stdin(Stdio::null()).output();
         let failed = match out {

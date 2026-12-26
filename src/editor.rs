@@ -191,7 +191,8 @@ pub struct Editor {
     pub global_marks: HashMap<char, GlobalMark>,
     pub(crate) state_dir: Option<PathBuf>,
     pub(crate) undo_dir: Option<PathBuf>,
-    /// Moves a file or folder to the Trash, its path added at the end.
+    /// Moves a file or folder to the Trash, its path added at the end. Empty, as in
+    /// tests, moves nothing: only the app itself sets the real one.
     pub trash_command: Vec<String>,
     pub message: Option<Message>,
     pub view: View,
@@ -341,7 +342,7 @@ impl Editor {
             global_marks: HashMap::new(),
             state_dir: None,
             undo_dir: None,
-            trash_command: crate::file_ops::trash_command(),
+            trash_command: Vec::new(),
             message: None,
             windows: Default::default(),
             resizing: false,

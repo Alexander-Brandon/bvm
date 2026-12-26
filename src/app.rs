@@ -162,6 +162,7 @@ pub fn run(plugins: &[&'static PluginSpec]) {
         crate::fsutil::secure_state_dir(&dir);
     }
     editor.set_state_dir(state_dir());
+    editor.trash_command = crate::file_ops::trash_command();
     // Language server messages wake the main loop like keys do.
     let lsp_tx = tx.clone();
     editor
