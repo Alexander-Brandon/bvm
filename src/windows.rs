@@ -832,6 +832,10 @@ impl Editor {
         for by in (1..=step).rev() {
             let mut layout = self.windows.layout.clone();
             if !layout.move_border(area, self.windows.focused, dy != 0, by * (dx + dy)) {
+                if dx != 0 {
+                    // No window beside this one, but the agent may be.
+                    self.resize_pane(Pane::Agent, (dx > 0) == self.agent_on_left());
+                }
                 return;
             }
             if self.windows.resize_to(layout) {
@@ -842,7 +846,7 @@ impl Editor {
 
     /// `window.resize` and the like.
     pub(crate) fn resize_action(&mut self, name: &str) {
-        if self.windows.count() == 1 {
+        if self.windows.count() == 1 && !self.agent.shown {
             return self.error("Only one window");
         }
         match name {

@@ -248,7 +248,7 @@ fn staging_by_key_and_by_mouse() {
     ] {
         ed.type_keys("g");
         ed.type_keys(&"j".repeat(row));
-        ed.type_keys("s");
+        ed.type_keys("a");
         assert_eq!(ed.git_view.wanted.take(), want, "row {row}");
         // The mark is in the last column but one; the row's name only selects.
         click(&mut ed, 60, row as u16 + 1);
@@ -268,7 +268,7 @@ fn a_conflict_is_only_staged_by_itself() {
     let (mut ed, dir) = page("conflict");
     let status = "# branch.head main\0u UU N... 1 1 1 1 a b c both.txt\0? new.txt\0";
     looked(&mut ed, &dir.0, status);
-    ed.type_keys("gs");
+    ed.type_keys("ga");
     let new = file("new.txt", State::Untracked, false);
     assert_eq!(ed.git_view.wanted.take(), Some(Do::Stage(vec![new])));
     ed.type_keys("jd");
@@ -279,7 +279,7 @@ fn a_conflict_is_only_staged_by_itself() {
 fn discarding_asks_first() {
     let (mut ed, dir) = page("discard");
     ed.type_keys("gjd");
-    assert_eq!(message(&ed), "staged: s unstages it first");
+    assert_eq!(message(&ed), "staged: a unstages it first");
     ed.type_keys("G");
     ed.type_keys("kk");
     ed.type_keys("d");
@@ -338,11 +338,93 @@ fn committing() {
     assert_eq!(message(&ed), ":Commit needs a message");
     looked(&mut ed, &dir.0, "# branch.head main\0? new.txt\0");
     ed.run_ex("Commit x");
-    assert_eq!(message(&ed), "nothing is staged (s stages a file)");
+    assert_eq!(message(&ed), "nothing is staged (a stages a file)");
     // Without the page it isn't clear to which repository.
     ed.run_action(Action::Named("plugins.toggle"));
     ed.run_ex("Commit x");
     assert!(message(&ed).starts_with("open the Git page first") && ed.git_view.wanted.is_none());
+}
+
+/// The page with one staged file and three commits, one of them not pushed.
+fn three_commits(name: &str) -> (Editor, Folder) {
+    let (mut ed, dir) = page(name);
+    let status = "# branch.oid c3full\0# branch.head main\0# branch.ab +1 -0\0\
+        1 M. N... 1 1 1 a b src/one.txt\0";
+    let log = b"c3\tThird | c\0c2\tSecond\0c1\tFirst\0";
+    let result = Ok(Status::parse(&dir.0, status.as_bytes(), log));
+    let folder = dir.0.clone();
+    ed.git_answered(Answer::Looked(Looked { folder, result }));
+    (ed, dir)
+}
+
+#[test]
+fn amending() {
+    let (mut ed, dir) = three_commits("amend");
+    let amend = |message: &str| Do::Amend {
+        head: "c3full".into(),
+        message: message.into(),
+    };
+    // It starts with the title there is, and Esc leaves all as it was.
+    ed.type_keys("A<Esc>");
+    assert!(ed.git_view.wanted.is_none());
+    ed.type_keys("A<CR>");
+    assert_eq!(ed.git_view.wanted.take(), Some(amend("Third | c")));
+    ed.type_keys("A!<CR>");
+    assert_eq!(ed.git_view.wanted.take(), Some(amend("Third | c!")));
+    ed.git_answered(Answer::Did(amend("New"), Ok(())));
+    assert_eq!(message(&ed), "amended: New");
+    ed.run_ex("Amend");
+    assert_eq!(message(&ed), ":Amend needs a message");
+    let (folder, result) = (dir.0.clone(), Ok(Status::parse(&dir.0, b"# branch.head main\0", b"")));
+    ed.git_answered(Answer::Looked(Looked { folder, result }));
+    ed.type_keys("A");
+    assert_eq!(message(&ed), "there is no commit to amend yet");
+}
+
+#[test]
+fn stashing() {
+    let (mut ed, dir) = page("stash");
+    ed.type_keys("s<Esc>");
+    assert!(ed.git_view.wanted.is_none());
+    ed.type_keys("sHalf | done<CR>");
+    assert_eq!(ed.git_view.wanted.take(), Some(Do::Stash("Half | done".into())));
+    ed.type_keys("s<CR>");
+    assert_eq!(ed.git_view.wanted.take(), Some(Do::Stash(String::new())));
+    looked(&mut ed, &dir.0, "# branch.head main\0? new.txt\0");
+    ed.type_keys("s");
+    assert!(message(&ed).starts_with("only new files"));
+    looked(&mut ed, &dir.0, "# branch.head main\0");
+    ed.type_keys("s");
+    assert_eq!(message(&ed), "no changes to stash");
+    // What isn't saved would be left behind.
+    ed.run_ex(&format!("e {}", dir.0.join("same.txt").display()));
+    ed.focus = Focus::Editor;
+    ed.type_keys("ox<Esc>");
+    looked(&mut ed, &dir.0, "# branch.head main\x001 .M N... 1 1 1 a b same.txt\0");
+    ed.run_ex("Stash x");
+    assert!(message(&ed).starts_with("same.txt has unsaved changes"));
+    assert!(ed.git_view.wanted.is_none());
+}
+
+#[test]
+fn squashing_asks_first() {
+    let (mut ed, _dir) = three_commits("squash");
+    ed.type_keys("gS");
+    assert!(message(&ed).starts_with("S on a commit"));
+    ed.type_keys("G");
+    ed.type_keys("kkS");
+    assert!(message(&ed).starts_with("nothing newer"));
+    ed.type_keys("GS");
+    let text: String = draw(&mut ed).content.iter().map(|c| c.symbol()).collect();
+    assert!(text.contains("Squash the last 3 commits into one? Already pushed: 2"));
+    // Enter takes the first, which keeps them; so does Esc.
+    ed.type_keys("<CR>");
+    ed.type_keys("S<Esc>");
+    assert!(ed.git_view.wanted.is_none());
+    ed.type_keys("S<Down><CR>");
+    let (head, oldest) = ("c3full".into(), "c1".into());
+    let want = Do::Squash { head, oldest, count: 3 };
+    assert_eq!(ed.git_view.wanted.take(), Some(want));
 }
 
 /// The first `n` rows of the main area, without what is only there to line up.

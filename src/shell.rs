@@ -825,7 +825,7 @@ impl Editor {
         }
     }
 
-    fn resize_pane(&mut self, pane: Pane, bigger: bool) {
+    pub(crate) fn resize_pane(&mut self, pane: Pane, bigger: bool) {
         let shell = self.pane_mut(pane);
         if !shell.shown {
             return;

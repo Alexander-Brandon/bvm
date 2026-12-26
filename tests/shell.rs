@@ -662,6 +662,44 @@ fn the_agent_resizes_from_the_code_and_near_its_line() {
     assert_eq!((ed.agent.shown, ed.opts.agentwidth), (false, width));
 }
 
+#[test]
+fn dragging_the_agents_title_moves_it_across() {
+    let mut ed = agent("cat");
+    cmd_option_b(&mut ed);
+    assert_eq!(rule(&mut ed), Some(23));
+    // A small slip leaves it there.
+    drag(&mut ed, (5, 0), (25, 0));
+    assert_eq!((rule(&mut ed), ed.opts.panelside.as_str()), (Some(23), "right"));
+    drag(&mut ed, (5, 0), (55, 0));
+    assert_eq!((rule(&mut ed), ed.opts.panelside.as_str()), (Some(36), "left"));
+    assert_eq!(ed.active_pane(), Some(Pane::Agent));
+    drag(&mut ed, (45, 0), (3, 0));
+    assert_eq!((rule(&mut ed), ed.opts.panelside.as_str()), (Some(23), "right"));
+}
+
+#[test]
+fn resizing_a_window_beside_the_agent() {
+    let action = |ed: &mut Editor, name| ed.run_action(bvm::keymap::Action::Named(name));
+    let mut ed = agent("cat");
+    screen(&mut ed);
+    action(&mut ed, "window.resize");
+    assert!(!ed.resizing, "there is nothing beside it");
+    cmd_option_b(&mut ed);
+    press(&mut ed, KeyCode::Right, Mods::SUPER);
+    action(&mut ed, "window.resize_right");
+    assert_eq!(rule(&mut ed), Some(27));
+    action(&mut ed, "window.resize");
+    press(&mut ed, KeyCode::Char('h'), Mods::NONE);
+    assert_eq!(rule(&mut ed), Some(23));
+    press(&mut ed, KeyCode::Esc, Mods::NONE);
+    assert!(!ed.resizing);
+    // On the right, the line still goes the way of the key.
+    ed.opts.set("panelside=left").unwrap();
+    assert_eq!(rule(&mut ed), Some(36));
+    action(&mut ed, "window.resize_left");
+    assert_eq!(rule(&mut ed), Some(32));
+}
+
 /// The default config's keys for moving between windows.
 fn window_keys() -> bvm::keymap::Keymap {
     let table = toml::from_str(

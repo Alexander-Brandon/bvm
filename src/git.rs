@@ -100,6 +100,8 @@ pub struct Status {
     pub branch: String,
     /// The last commit's full id, once there is one.
     pub commit: Option<String>,
+    /// The branch has a remote one to compare with.
+    pub upstream: bool,
     /// Commits the branch has that its remote one doesn't, and the other way.
     pub ahead: usize,
     pub behind: usize,
@@ -189,6 +191,7 @@ impl Status {
         } else if let Some(id) = line.strip_prefix("branch.oid ") {
             self.commit = Some(id.to_string()).filter(|id| id != "(initial)");
         } else if let Some(counts) = line.strip_prefix("branch.ab ") {
+            self.upstream = true;
             let mut counts = counts
                 .split(' ')
                 .map(|n| n.trim_start_matches(['+', '-']).parse().unwrap_or(0));
@@ -527,13 +530,29 @@ pub enum Do {
     Discard(Change),
     /// Commits what is staged, with this message.
     Commit(String),
+    /// Adds what is staged to the last commit, whose full id is `head`, and gives it
+    /// this title.
+    Amend {
+        head: String,
+        message: String,
+    },
+    /// Puts the changes in tracked files away, under a message unless it is empty.
+    Stash(String),
+    /// Makes one commit of the last `count`. They go from `head`, a full id, down to
+    /// `oldest`, which may be cut short.
+    Squash {
+        head: String,
+        oldest: String,
+        count: usize,
+    },
 }
 
 /// Files named in one command: there is a limit to how long that can be.
 const AT_ONCE: usize = 500;
 
 impl Do {
-    /// The git commands for it. A new file has none to discard it.
+    /// The git commands for it. A new file has none to discard it, and what rewrites
+    /// commits has to read them first (see [`amend`] and [`squash`]).
     pub fn commands(&self) -> Vec<Vec<String>> {
         let with = |args: &[&str], paths: &[&String]| -> Vec<String> {
             let args = args.iter().map(|a| a.to_string());
@@ -556,33 +575,132 @@ impl Do {
             // What is staged, or else committed. Runs no hooks, unlike `checkout`.
             Do::Discard(c) => vec![with(&["checkout-index", "--force", "--"], &[&c.path])],
             Do::Commit(message) => vec![with(&["commit", "--quiet", "-m"], &[message])],
+            Do::Stash(message) if message.is_empty() => vec![with(&["stash", "push", "--quiet"], &[])],
+            Do::Stash(message) => vec![with(&["stash", "push", "--quiet", "-m"], &[message])],
+            Do::Amend { .. } | Do::Squash { .. } => Vec::new(),
         }
     }
 }
 
 /// Changes the repository at `root`.
 pub fn carry_out(root: &Path, what: &Do) -> Result<(), Problem> {
-    if let Do::Discard(c) = what {
-        if c.state == State::Untracked {
+    match what {
+        Do::Discard(c) if c.state == State::Untracked => {
             return std::fs::remove_file(root.join(&c.path)).map_err(|e| Problem::Failed(e.to_string()));
         }
+        Do::Amend { head, message } => return amend(root, head, message),
+        Do::Squash { head, oldest, count } => return squash(root, head, oldest, *count),
+        _ => {}
     }
     for args in what.commands() {
-        let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        let mut c = command(root, &args);
-        // Hooks and filters run in the user's language, and may fetch.
-        for name in ["LC_ALL", "GIT_NO_LAZY_FETCH"] {
-            match std::env::var_os(name) {
-                Some(v) => c.env(name, v),
-                None => c.env_remove(name),
-            };
-        }
-        let ran = finish(c, root, LONG)?;
-        if ran.code != Some(0) {
-            return Err(refused(&ran));
-        }
+        change(root, &args, &[])?;
     }
     Ok(())
+}
+
+/// Runs a git command that changes something, and returns what it printed.
+fn change(root: &Path, args: &[String], env: &[(&str, &str)]) -> Result<Vec<u8>, Problem> {
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let mut c = command(root, &args);
+    // Hooks and filters run in the user's language, and may fetch.
+    for name in ["LC_ALL", "GIT_NO_LAZY_FETCH"] {
+        match std::env::var_os(name) {
+            Some(v) => c.env(name, v),
+            None => c.env_remove(name),
+        };
+    }
+    c.envs(env.iter().copied());
+    let ran = finish(c, root, LONG)?;
+    match ran.code {
+        Some(0) => Ok(ran.out),
+        _ => Err(refused(&ran)),
+    }
+}
+
+/// What git printed, as text without the line ends after it.
+fn text(root: &Path, args: &[&str]) -> Result<String, Problem> {
+    Ok(String::from_utf8_lossy(&git(root, args)?).trim_end().to_string())
+}
+
+fn amend(root: &Path, head: &str, message: &str) -> Result<(), Problem> {
+    if text(root, &["rev-parse", "HEAD"])? != head {
+        return Err(Problem::Failed("there is a newer commit".into()));
+    }
+    let said = text(root, &["log", "-1", "--format=%s%x00%b", head])?;
+    let (title, body) = said.split_once('\0').unwrap_or((&said, ""));
+    change(root, &amend_args(title, body, message), &[])?;
+    Ok(())
+}
+
+/// The command that amends a commit with this title and body: only the title changes.
+fn amend_args(title: &str, body: &str, message: &str) -> Vec<String> {
+    let mut args = vec!["commit", "--amend", "--quiet"];
+    if title == message {
+        args.push("--no-edit");
+    } else {
+        args.extend(["-m", message]);
+        if !body.trim().is_empty() {
+            args.extend(["-m", body]);
+        }
+    }
+    args.into_iter().map(str::to_string).collect()
+}
+
+/// Replaces the last commits with one that has the same files. What is staged and what
+/// is on disk stay as they are.
+fn squash(root: &Path, head: &str, oldest: &str, count: usize) -> Result<(), Problem> {
+    let n = format!("-n{count}");
+    let list = text(root, &["rev-list", "--parents", &n, "HEAD"])?;
+    let parent = before_all(&list, head, oldest, count).map_err(|e| Problem::Failed(e.into()))?;
+    if parent.is_none() && text(root, &["rev-parse", "--is-shallow-repository"])? != "false" {
+        // There are older commits, which it would be cut off from.
+        return Err(Problem::Failed("the commit before them isn't here".into()));
+    }
+    let messages = text(root, &["log", "-z", "--reverse", "--format=%B", &n, head])?;
+    let messages: Vec<&str> = messages.split('\0').map(str::trim).filter(|m| !m.is_empty()).collect();
+    let mut args = vec!["commit-tree".to_string(), format!("{head}^{{tree}}")];
+    if let Some(parent) = parent {
+        args.extend(["-p".to_string(), parent]);
+    }
+    // Unlike `commit`, this doesn't look at the setting itself.
+    if text(root, &["config", "--type=bool", "--get", "commit.gpgSign"]).is_ok_and(|v| v == "true") {
+        args.push("-S".into());
+    }
+    args.extend(["-m".to_string(), messages.join("\n\n")]);
+    // Whoever wrote the oldest one stays its author.
+    let author = text(root, &["log", "-1", "--format=%an%x00%ae%x00%aI", oldest])?;
+    let names = ["GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_AUTHOR_DATE"];
+    let env: Vec<(&str, &str)> = names.into_iter().zip(author.split('\0')).collect();
+    let new = change(root, &args, &env)?;
+    let new = String::from_utf8_lossy(&new).trim().to_string();
+    let log = format!("squash: {count} commits");
+    // Only if the branch is still at `head`.
+    let args = ["update-ref", "-m", &log, "HEAD", &new, head].map(str::to_string);
+    change(root, &args, &[])?;
+    Ok(())
+}
+
+/// The commit before the last `count`, if there is one. Reads `rev-list --parents`: a
+/// commit and its parents on each line. They have to follow each other from `head` down
+/// to `oldest`.
+fn before_all(list: &str, head: &str, oldest: &str, count: usize) -> Result<Option<String>, &'static str> {
+    let mut next = Some(head);
+    let mut last = "";
+    for line in list.lines() {
+        let mut ids = line.split(' ');
+        last = ids.next().unwrap_or("");
+        if next != Some(last) {
+            return Err("the commits changed since");
+        }
+        next = ids.next();
+        if ids.next().is_some() {
+            return Err("there is a merge among them");
+        }
+    }
+    if list.lines().count() != count || !last.starts_with(oldest) {
+        return Err("the commits changed since");
+    }
+    Ok(next.map(str::to_string))
 }
 
 /// Why a change wasn't made. Some reasons, such as nothing to commit, aren't
@@ -714,8 +832,31 @@ mod tests {
         // The message is one argument, whatever is in it.
         let commit = Do::Commit("Fix -a \"b\" | c".into()).commands();
         assert_eq!(commit, [["commit", "--quiet", "-m", "Fix -a \"b\" | c"]]);
+        let stash = |m: &str| Do::Stash(m.into()).commands();
+        assert_eq!(stash("-a | b"), [["stash", "push", "--quiet", "-m", "-a | b"]]);
+        assert_eq!(stash(""), [["stash", "push", "--quiet"]]);
         assert_eq!(Do::Stage(vec![a; 1200]).commands().len(), 3);
         assert!(Do::Stage(Vec::new()).commands().is_empty());
+    }
+
+    #[test]
+    fn amending_keeps_the_body() {
+        let args = |body, message| amend_args("Old", body, message)[3..].join("|");
+        assert_eq!(args("Why.", "Old"), "--no-edit");
+        assert_eq!(args("Why.", "New"), "-m|New|-m|Why.");
+        assert_eq!(args("", "New"), "-m|New");
+    }
+
+    #[test]
+    fn what_can_be_squashed() {
+        let changed = Err("the commits changed since");
+        assert_eq!(before_all("c3 c2\nc2 c1", "c3", "c2", 2), Ok(Some("c1".into())));
+        assert_eq!(before_all("c2 c1\nc1", "c2", "c", 2), Ok(None), "the first one too");
+        assert_eq!(before_all("c4 c3\nc3 c2", "c3", "c2", 2), changed, "a newer one");
+        assert_eq!(before_all("c3 c2\nc2 c1", "c3", "c1", 2), changed);
+        assert_eq!(before_all("c3 c2", "c3", "c3", 2), changed);
+        let merge = before_all("c3 c2\nc2 c1 x1", "c3", "c2", 2);
+        assert_eq!(merge, Err("there is a merge among them"));
     }
 
     #[test]

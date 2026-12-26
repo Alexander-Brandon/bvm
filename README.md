@@ -78,7 +78,10 @@ a language server client, TOML config and themes, and a small dependency tree.
   goes on, `Cmd-Up` or Cmd with the arrow towards the code goes back, `Shift-Cmd-K` and
   `Shift-Cmd-J` make it wider and narrower while it has the keys (`agent.wider`,
   `agent.narrower`, `agentwidth`). `Shift-Cmd-H` and `Shift-Cmd-L` move the line beside it
-  left and right from anywhere, the code included, and so does dragging that line.
+  left and right from anywhere, the code included, and so does dragging that line. So do
+  `window.resize`, `window.resize_left` and `window.resize_right` from a window with no other
+  beside it. Dragging the title row to the other side moves the agent there, and the control
+  panel across from it. Dragging needs `mouse = true`.
   `Shift-Enter` is a new line in the prompt. The pane closes when its shell or command ends, and
   quitting bvm ends what runs in it, asking first as for the terminal.
 - **Theme page:** `:Theme`, `theme.toggle` (`<leader>T`) or the dock's `#` opens a
@@ -103,9 +106,14 @@ a language server client, TOML config and themes, and a small dependency tree.
   on the commit folds it again. The file tree and `:Explore`
   colour changed files and put a letter beside them: `M` modified, `A` added, `D` deleted,
   `R` renamed, `U` in conflict, `?` not in git yet. A folder with changes inside has a `•`.
-  On the page, `s` or a click on `+` or `-` stages or unstages a file, or all of them on a
+  On the page, `a` or a click on `+` or `-` stages or unstages a file, or all of them on a
   section's title. `d` discards the changes in a file that aren't staged, and `c` opens
   `:Commit ` for a message. What is staged is the file as saved, without unsaved changes.
+  `A` opens `:Amend ` with the last commit's title: Enter adds what is staged to that commit,
+  under the title as you leave it. `s` opens `:Stash ` for a message, which may stay empty, and
+  puts the changes away; new files stay unless they are staged. `git stash pop` brings them back.
+  `S` on a commit makes one of it and all newer ones, with all their messages, after asking. It
+  runs no hooks, leaves what is staged alone, and refuses when there is a merge among them.
   `d` asks first, as there is no undo for it. A commit runs the repository's hooks as usual.
   This needs `git`. bvm runs it only while the page, a listing or a comparison is open, changes
   nothing but for these keys, and asks first when a repository's own settings would run other programs.

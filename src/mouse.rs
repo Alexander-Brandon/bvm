@@ -152,6 +152,8 @@ enum Drag {
     PanelWidth,
     /// Changes the terminal pane's height.
     TerminalHeight,
+    /// Moves the agent to the other side, so the control panel too.
+    Agent,
     /// Changes the agent's width.
     AgentWidth,
     /// Selects in a pane, from what was pressed.
@@ -410,7 +412,10 @@ impl Editor {
             }
             Spot::PaneBar(pane) => {
                 self.focus_pane(pane);
-                self.mouse.drag = (pane == Pane::Terminal).then_some(Drag::TerminalHeight);
+                self.mouse.drag = Some(match pane {
+                    Pane::Terminal => Drag::TerminalHeight,
+                    Pane::Agent => Drag::Agent,
+                });
             }
             Spot::AgentRule => self.mouse.drag = Some(Drag::AgentWidth),
             Spot::Dock(icon) => self.mouse.drag = Some(Drag::Dock(icon)),
@@ -664,17 +669,20 @@ impl Editor {
         let place =
             |ed: &Editor, wanted: fn(&Spot) -> bool| ed.mouse.spots.iter().find(|(_, s)| wanted(s)).map(|(r, _)| *r);
         match self.mouse.drag.clone() {
-            Some(Drag::Panel) => {
+            Some(drag @ (Drag::Panel | Drag::Agent)) => {
                 // Past two thirds of the way, so a small slip doesn't move it.
                 let screen = self.mouse.screen;
                 let third = screen.width / 3;
-                let side = if at.x < screen.x + third {
-                    "left"
+                let left = if at.x < screen.x + third {
+                    true
                 } else if at.x >= screen.right() - third {
-                    "right"
+                    false
                 } else {
                     return;
                 };
+                // The agent is always across from the panel.
+                let panel_left = left == matches!(drag, Drag::Panel);
+                let side = if panel_left { "left" } else { "right" };
                 self.drag_position("panelside", self.opts.panelside.clone(), side.into());
             }
             Some(Drag::PanelWidth) => {

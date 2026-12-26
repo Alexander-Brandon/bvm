@@ -92,6 +92,10 @@ pub enum MenuAction {
     Trash {
         path: PathBuf,
     },
+    /// Keep the last commits or make them one.
+    Squash {
+        what: crate::git::Do,
+    },
     Discard {
         change: crate::git::Change,
     },
@@ -121,6 +125,7 @@ impl MenuAction {
                 | MenuAction::DeleteSession { .. }
                 | MenuAction::Trash { .. }
                 | MenuAction::Discard { .. }
+                | MenuAction::Squash { .. }
         )
     }
 }
@@ -2044,6 +2049,8 @@ impl Editor {
             MenuAction::Trash { .. } => {}
             MenuAction::Discard { change } if i == 1 => self.discard(change),
             MenuAction::Discard { .. } => {}
+            MenuAction::Squash { what } if i == 1 => self.do_git(what),
+            MenuAction::Squash { .. } => {}
             MenuAction::Buffers { ids } => {
                 self.switch_buffer(ids[i], false);
             }

@@ -184,6 +184,15 @@ impl Config {
             }
         }
 
+        for name in ["config.toml", "languages.toml"] {
+            let path = dir.join(name);
+            // Not the same as having none: these are the user's settings, gone missing.
+            if path.is_symlink() && !path.exists() {
+                cfg.unreadable = true;
+                errors.push(format!("{name} is a link to a file that isn't there"));
+            }
+        }
+
         let mut theme_name = "default".to_string();
         let path = dir.join("config.toml");
         let text = match std::fs::read_to_string(&path) {
@@ -361,6 +370,20 @@ mod tests {
             std::fs::write(dir.join(name), text).unwrap();
         }
         dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_missing_config_is_reported() {
+        let dir = std::env::temp_dir().join(format!("bvm-config-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!Config::load_or_default(&dir, &[]).unreadable, "having none is fine");
+        std::os::unix::fs::symlink(dir.join("gone.toml"), dir.join("config.toml")).unwrap();
+        let cfg = Config::load_or_default(&dir, &[]);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(cfg.unreadable);
+        assert_eq!(cfg.errors, ["config.toml is a link to a file that isn't there"]);
     }
 
     #[test]

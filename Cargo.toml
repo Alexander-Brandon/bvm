@@ -6,7 +6,7 @@ name = "bvm"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.86"
-description = "A terminal editor"
+description = "A batteries loaded terminal IDE"
 license = "MIT"
 
 [dependencies]

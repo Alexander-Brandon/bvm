@@ -2,7 +2,8 @@
 //! What it knows also marks changed files in the file tree (see [`crate::ui`]).
 //!
 //! git runs on a thread, and only while the page or a listing of files is on screen.
-//! It changes something only for a key or click on the page, or `:Commit`.
+//! It changes something only for a key or click on the page, or `:Commit`,
+//! `:Amend` and `:Stash`.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -281,6 +282,9 @@ impl Editor {
                     Do::Unstage(_) => format!("not unstaged: {why}"),
                     Do::Discard(_) => format!("not discarded: {why}"),
                     Do::Commit(_) => format!("not committed: {why}"),
+                    Do::Amend { .. } => format!("not amended: {why}"),
+                    Do::Stash(_) => format!("not stashed: {why}"),
+                    Do::Squash { .. } => format!("not squashed: {why}"),
                 });
             }
             Answer::Files(_, Err(p)) | Answer::Versions(Err(p)) => {
@@ -350,7 +354,10 @@ impl Editor {
                 return;
             }
             '>' | '<' => return self.step_change(c),
-            's' => return self.stage_row(),
+            'a' => return self.stage_row(),
+            'A' => return self.type_amend(),
+            's' => return self.type_stash(),
+            'S' => return self.ask_squash(),
             'd' => return self.ask_discard(),
             'c' => return self.type_commit(),
             'l' | keys::RIGHT => {
@@ -473,7 +480,7 @@ impl Editor {
     }
 
     /// Has git change something in the repository shown.
-    fn do_git(&mut self, what: Do) {
+    pub(crate) fn do_git(&mut self, what: Do) {
         let Some(root) = self.git_view.status().map(|s| s.root.clone()) else {
             return;
         };
@@ -496,6 +503,9 @@ impl Editor {
         self.git_view.stale = true;
         match what {
             Do::Commit(message) => self.info(format!("committed: {message}")),
+            Do::Amend { message, .. } => self.info(format!("amended: {message}")),
+            Do::Stash(_) => self.info("stashed: `git stash pop` brings it back"),
+            Do::Squash { count, .. } => self.info(format!("squashed {count} commits into one")),
             Do::Discard(c) => self.info(format!("discarded the changes in {}", c.path)),
             Do::Stage(files) => {
                 let unsaved = files.iter().find(|c| self.has_unsaved(c));
@@ -519,7 +529,7 @@ impl Editor {
             .any(|p| crate::buffers::same_file(p, &path))
     }
 
-    /// What `s` on the selected row does.
+    /// What `a` on the selected row does.
     fn row_change(&self) -> Result<Do, &'static str> {
         let v = &self.git_view;
         let status = v.status().ok_or("nothing to stage")?;
@@ -539,7 +549,7 @@ impl Editor {
                     .collect();
                 Ok(if staged { Do::Unstage(all) } else { Do::Stage(all) })
             }
-            _ => Err("s stages or unstages a file"),
+            _ => Err("a stages or unstages a file"),
         }
     }
 
@@ -557,7 +567,7 @@ impl Editor {
         };
         let (c, path) = (c.clone(), s.root.join(&c.path));
         let why_not = if c.staged {
-            Some("staged: s unstages it first")
+            Some("staged: a unstages it first")
         } else if c.state == State::Conflict {
             Some("in conflict: solve that in the file")
         } else if c.state == State::Added {
@@ -605,14 +615,23 @@ impl Editor {
         {
             self.open_cmdline(':', "Commit ".into(), None, None);
         } else {
-            self.info("nothing is staged (s stages a file)");
+            self.info("nothing is staged (a stages a file)");
         }
     }
 
-    /// `:Commit message`: only with the page there, which says to which repository.
+    /// Whether the page is there, which says to which repository a command is.
+    fn git_page_ready(&mut self) -> bool {
+        let ready = self.git_shown() && self.git_view.status().is_some();
+        if !ready {
+            self.error("open the Git page first, to see what this changes (:Git)");
+        }
+        ready
+    }
+
+    /// `:Commit message`.
     pub(crate) fn commit(&mut self, message: &str) {
-        if !self.git_shown() || self.git_view.status().is_none() {
-            return self.error("open the Git page first, to see what is committed (:Git)");
+        if !self.git_page_ready() {
+            return;
         }
         if message.is_empty() {
             return self.error(":Commit needs a message");
@@ -622,12 +641,98 @@ impl Editor {
             .status()
             .is_some_and(|s| s.changes.iter().any(|c| c.staged))
         {
-            return self.info("nothing is staged (s stages a file)");
+            return self.info("nothing is staged (a stages a file)");
         }
         if !self.git_view.working {
             self.info("committing…");
         }
         self.do_git(Do::Commit(message.to_string()));
+    }
+
+    /// `:Amend ` with the last commit's title, to change or leave.
+    fn type_amend(&mut self) {
+        match self.git_view.status().and_then(|s| s.commits.first()) {
+            Some(c) => {
+                let text = format!("Amend {}", c.title);
+                self.open_cmdline(':', text, None, None);
+            }
+            None => self.info("there is no commit to amend yet"),
+        }
+    }
+
+    /// `:Amend message`: with nothing staged it only changes the title.
+    pub(crate) fn amend(&mut self, message: &str) {
+        if !self.git_page_ready() {
+            return;
+        }
+        if message.is_empty() {
+            return self.error(":Amend needs a message");
+        }
+        let Some(head) = self.git_view.status().and_then(|s| s.commit.clone()) else {
+            return self.info("there is no commit to amend yet");
+        };
+        if !self.git_view.working {
+            self.info("amending…");
+        }
+        let message = message.to_string();
+        self.do_git(Do::Amend { head, message });
+    }
+
+    /// Why the changes can't be stashed.
+    fn cannot_stash(&self) -> Option<String> {
+        let changes = self.git_view.status().map_or(&[][..], |s| &s.changes);
+        let mut tracked = changes.iter().filter(|c| c.state != State::Untracked).peekable();
+        if tracked.peek().is_none() {
+            return Some(if changes.is_empty() {
+                "no changes to stash".into()
+            } else {
+                "only new files, which a stash leaves out (a stages one first)".into()
+            });
+        }
+        let unsaved = tracked.find(|c| self.has_unsaved(c))?;
+        Some(format!("{} has unsaved changes: save or undo them first", unsaved.path))
+    }
+
+    fn type_stash(&mut self) {
+        match self.cannot_stash() {
+            Some(why) => self.info(why),
+            None => self.open_cmdline(':', "Stash ".into(), None, None),
+        }
+    }
+
+    /// `:Stash message`, or without one.
+    pub(crate) fn stash(&mut self, message: &str) {
+        if !self.git_page_ready() {
+            return;
+        }
+        if let Some(why) = self.cannot_stash() {
+            return self.info(why);
+        }
+        self.do_git(Do::Stash(message.to_string()));
+    }
+
+    /// Asks before making one commit of the selected one and all newer ones.
+    fn ask_squash(&mut self) {
+        let v = &self.git_view;
+        let (Some(s), Some(Row::Commit { id, .. })) = (v.status(), v.rows.get(v.selected)) else {
+            return self.info("S on a commit squashes it and the newer ones into one");
+        };
+        let (Some(head), Some(at)) = (s.commit.clone(), s.commits.iter().position(|c| c.id == *id)) else {
+            return;
+        };
+        if at == 0 {
+            return self.info("nothing newer to squash: select an older commit");
+        }
+        let count = at + 1;
+        let mut title = format!("Squash the last {count} commits into one?");
+        if s.upstream && count > s.ahead {
+            title += &format!(" Already pushed: {}", count - s.ahead);
+        }
+        let oldest = id.clone();
+        let what = Do::Squash { head, oldest, count };
+        // First what changes nothing, as Enter takes it.
+        let items = ["Keep them", "Squash them"].map(|i| (i.to_string(), String::new()));
+        self.open_menu(Menu::new(title, items.to_vec(), MenuAction::Squash { what }));
     }
 
     /// A click `row` rows below the page's top selects; a double click opens.
