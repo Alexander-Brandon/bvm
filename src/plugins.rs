@@ -346,6 +346,15 @@ impl Plugins {
         specs.filter_map(|s| Some((s.name, s.page?)))
     }
 
+    /// The keys a plugin's page has of its own.
+    pub(crate) fn page_keys(&self, name: &str) -> &'static [(&'static str, &'static str)] {
+        let entry = self.enabled(name).map(|i| &self.entries[i]);
+        match entry.map(|e| &e.state) {
+            Some(State::Live(p)) => guarded(|| p.page_keys()).unwrap_or_default(),
+            _ => &[],
+        }
+    }
+
     fn enabled(&self, name: &str) -> Option<usize> {
         self.order.iter().copied().find(|i| self.entries[*i].spec.name == name)
     }

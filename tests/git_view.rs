@@ -384,38 +384,37 @@ fn amending() {
 #[test]
 fn the_keys_are_listed() {
     let (mut ed, _dir) = page("keys");
+    let screen = |ed: &mut Editor| draw(ed).content.iter().map(|c| c.symbol()).collect::<String>();
     ed.type_keys("G");
     let before = panel(&mut ed);
     ed.type_keys("?");
-    let rows = panel(&mut ed);
-    assert_eq!(rows[1..3], ["a stage or unstage", "c commit"]);
-    for row in ["r rewrite a message", "p pull", "P push", "q close"] {
-        assert!(rows.iter().any(|r| r == row), "{row}: {rows:?}");
+    let shown = screen(&mut ed);
+    for key in ["a → stage or unstage", "r → rewrite a message", "P → push", "q → close"] {
+        assert!(shown.contains(key), "{key}: {shown}");
     }
+    // Along the bottom, with the page still there above it.
+    assert_eq!(panel(&mut ed)[..4], before[..4]);
     // Closing the list leaves the page and what was selected.
     for key in ["?", "?q", "?<Esc>"] {
         ed.type_keys(key);
-        if key == "?" {
-            assert_eq!(panel(&mut ed), before);
-        }
         assert!(ed.git_shown());
+        assert_eq!(panel(&mut ed), before);
     }
-    assert_eq!(panel(&mut ed), before);
     // Any other key closes it and does what it does.
     ed.type_keys("g?s<CR>");
     assert_eq!(ed.git_view.wanted.take(), Some(Do::Stash(String::new())));
-    // A click only closes it.
+    // A click on it only closes it.
     ed.type_keys("?");
     draw(&mut ed);
-    click(&mut ed, 78, 2);
+    click(&mut ed, 78, 17);
     assert!(ed.git_view.wanted.is_none());
     assert_eq!(panel(&mut ed), before);
 }
 
 #[test]
-fn a_short_page_scrolls_its_keys() {
+fn a_short_screen_scrolls_the_keys() {
     let (mut ed, _dir) = page("keys-short");
-    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 10)).unwrap();
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 10)).unwrap();
     let mut text = |ed: &mut Editor| {
         term.draw(|f| bvm::ui::draw(f, ed)).unwrap();
         let all = term.backend().buffer().content.iter();
@@ -423,10 +422,10 @@ fn a_short_page_scrolls_its_keys() {
     };
     ed.type_keys("?");
     let shown = text(&mut ed);
-    assert!(shown.contains("stage or unstage") && !shown.contains("look again"));
+    assert!(shown.contains("stage or unstage") && shown.contains('↓') && !shown.contains("q → close"));
     ed.type_keys(&"j".repeat(40));
     let shown = text(&mut ed);
-    assert!(!shown.contains("stage or unstage") && shown.contains("look again"));
+    assert!(!shown.contains("stage or unstage") && shown.contains("q → close"));
     ed.type_keys(&"k".repeat(40));
     assert!(text(&mut ed).contains("stage or unstage"));
 }

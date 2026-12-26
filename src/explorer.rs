@@ -303,6 +303,9 @@ impl Editor {
     /// hide the tree.
     pub(crate) fn listing_key(&mut self, c: char) {
         let in_main = self.explore.is_some();
+        if c == '?' && !self.theme_typing() {
+            return self.show_keys_help();
+        }
         if self.focus == Focus::Editor && self.diff_viewer() {
             return self.diff_key(c);
         }

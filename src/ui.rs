@@ -1331,16 +1331,6 @@ fn draw_git(buf: &mut Buffer, ed: &mut Editor, rect: Rect, side: Rule) -> Option
     let v = &mut ed.git_view;
     v.mark_x = x + width as u16;
     v.height = rows;
-    if v.help.is_some() {
-        // The page may be taller than it was.
-        v.scroll_help(0);
-        let keys = crate::git_view::KEYS.iter().skip(v.help.unwrap_or(0)).take(rows);
-        for (y, (key, does)) in (rect.y + 1..).zip(keys) {
-            buf.set_stringn(x + 1, y, format!("{key:<6}{does}"), width, base);
-        }
-        let focused = ed.focus == Focus::Git && ed.explore.is_none();
-        return focused.then_some(Position::new(x + 1, rect.y + 1));
-    }
     v.top = v.top.max((v.selected + 1).saturating_sub(rows)).min(v.selected);
     v.top = v.top.min(v.rows.len().saturating_sub(rows));
     let (top, selected) = (v.top, v.selected);
@@ -1533,10 +1523,29 @@ fn draw_listing(
     cursor
 }
 
-/// The keymap helper: after the leader key, what each next key does, in
-/// columns along the bottom.
+/// The keymap helper, in columns along the bottom: after the leader key what each next
+/// key does, and after `?` the keys of a listing or page.
 fn draw_keymap_help(buf: &mut Buffer, ed: &mut Editor, area: Rect) {
-    let Some(hints) = ed.keymap_help() else { return };
+    let listed = ed.listed_keys();
+    if listed.is_none() {
+        // Not to come back when the focus does.
+        ed.keys_help = None;
+    }
+    let (head, hints, spot) = if let Some(hints) = ed.keymap_help() {
+        let shown = |c| {
+            if c == ' ' {
+                "␣".to_string()
+            } else {
+                crate::keys::display(c)
+            }
+        };
+        (ed.map_pending.chars().map(shown).collect(), hints, Spot::Cover)
+    } else if let Some((name, keys)) = listed {
+        let hint = |(k, does): (&str, &str)| (k.to_string(), does.to_string(), false);
+        (name.to_string(), keys.into_iter().map(hint).collect(), Spot::Keys)
+    } else {
+        return;
+    };
     let t = &ed.theme;
     let base = t.base.patch(t.ui("popup"));
     let key_style = base.patch(t.ui("keymap_help.key"));
@@ -1554,30 +1563,34 @@ fn draw_keymap_help(buf: &mut Buffer, ed: &mut Editor, area: Rect) {
         return;
     }
     let rect = Rect::new(area.x, area.bottom() - height, area.width, height);
-    ed.mouse.add_spot(rect, Spot::Cover);
+    ed.mouse.add_spot(rect, spot);
     fill(buf, rect, base);
     let rule = "─".repeat(rect.width as usize);
     buf.set_string(rect.x, rect.y, &rule, base.patch(t.ui("filetree.border")));
-    let typed: String = ed
-        .map_pending
-        .chars()
-        .map(|c| {
-            if c == ' ' {
-                "␣".to_string()
-            } else {
-                crate::keys::display(c)
-            }
-        })
-        .collect();
-    buf.set_string(rect.x + 2, rect.y, format!(" {typed} "), key_style);
+    buf.set_string(rect.x + 2, rect.y, format!(" {head} "), key_style);
+    let room = height as usize - 1;
+    let last = rows.saturating_sub(room);
+    let mut top = 0;
+    if let Some(h) = ed.keys_help.as_mut().filter(|_| spot == Spot::Keys) {
+        h.last = last;
+        h.top = h.top.min(last);
+        top = h.top;
+        let more = base.add_modifier(Modifier::DIM);
+        if top > 0 {
+            buf.set_string(rect.right() - 1, rect.y + 1, "↑", more);
+        }
+        if top < last {
+            buf.set_string(rect.right() - 1, rect.bottom() - 1, "↓", more);
+        }
+    }
     for (i, h) in hints.iter().enumerate() {
         // Down each column first.
         let (col, row) = (i / rows, i % rows);
+        let Some(row) = row.checked_sub(top).filter(|r| *r < room) else {
+            continue;
+        };
         let x = rect.x + 2 + (col * col_w) as u16;
         let y = rect.y + 1 + row as u16;
-        if y >= rect.bottom() {
-            break;
-        }
         let room = (rect.right().saturating_sub(x)) as usize;
         let after_key = buf.set_stringn(x, y, &h.0, room, key_style).0;
         let after_sep = buf

@@ -1261,6 +1261,10 @@ impl Plugin for Debug {
 
     /// Enter goes to a function or a breakpoint, or shows a variable's parts; `d`
     /// removes a breakpoint.
+    fn page_keys(&self) -> &'static [(&'static str, &'static str)] {
+        &[("Enter", "go there, fold out"), ("d", "delete breakpoint")]
+    }
+
     fn page_key(&mut self, row: usize, key: char, h: &mut dyn Host) {
         let Some((_, target)) = self.rows().into_iter().nth(row) else {
             return;

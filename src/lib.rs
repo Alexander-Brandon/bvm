@@ -28,6 +28,7 @@ pub mod ide;
 pub mod install;
 pub mod keymap;
 pub mod keys;
+mod keys_help;
 pub mod languages;
 pub mod lsp;
 pub mod motion;

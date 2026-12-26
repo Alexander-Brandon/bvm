@@ -106,7 +106,6 @@ a language server client, TOML config and themes, and a small dependency tree.
   on the commit folds it again. The file tree and `:Explore`
   colour changed files and put a letter beside them: `M` modified, `A` added, `D` deleted,
   `R` renamed, `U` in conflict, `?` not in git yet. A folder with changes inside has a `•`.
-  `?` lists the page's keys, and `?` or Esc puts the page back.
   On the page, `a` or a click on `+` or `-` stages or unstages a file, or all of them on a
   section's title. `d` discards the changes in a file that aren't staged, and `c` opens
   `:Commit ` for a message. What is staged is the file as saved, without unsaved changes.
@@ -144,7 +143,11 @@ a language server client, TOML config and themes, and a small dependency tree.
 - **Keymap helper:** after the leader key, a panel lists the keys that can come next
   and what each does: its `name` from config.toml, or else its action, and `+` for
   a key that starts more bindings. It waits for the next key; Backspace takes one
-  back and Esc cancels.
+  back and Esc cancels. `?` lists the keys of the file tree, `:Explore`, the comparison of
+  two old versions or a page of the control panel in the same place: `?`, `q` or Esc closes
+  the list, `j` and `k` scroll it when it doesn't fit, and any other key closes it and does
+  what it always does. In a file `?` still searches backward, and in the control panel's
+  search and the terminal it is typed.
 - **`:Explore` (`:E`, `:Ex`):** lists the current file's folder (or one given) in the
   main area, with the same keys; `q` goes back to the file.
   `bvm <folder>` starts there.
@@ -529,7 +532,7 @@ hides it); two signs on one line sit side by side, a diagnostic's first.
 
 Plugins can add motions (`motions: &["]a"]`, answered by `Plugin::motion`) and
 text objects (`objects: &['a']` gives `ia` and `aa`, answered by `Plugin::object`), have a
-page in the control panel (`page`, answered by `Plugin::page` and `Plugin::page_key`), and
+page in the control panel (`page`, answered by `Plugin::page` and `Plugin::page_key`, with `Plugin::page_keys` for what `?` lists), and
 take clicks beside lines (`gutter`, answered by `Plugin::gutter_click`). They can also run a
 program in the terminal pane (`Host::terminal`), say something about the word under the
 pointer (`Plugin::hover`), and keep things in the session (`Plugin::save` and `Plugin::load`).

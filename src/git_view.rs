@@ -21,7 +21,7 @@ const EVERY: Duration = Duration::from_secs(5);
 /// Files of a commit that are shown together.
 const TOGETHER: usize = 200;
 
-/// What the keys do, as `?` lists them.
+/// What the keys do, as `?` lists them (see [`crate::keys_help`]).
 pub(crate) const KEYS: &[(&str, &str)] = &[
     ("a", "stage or unstage"),
     ("c", "commit"),
@@ -87,8 +87,6 @@ pub struct GitView {
     pub(crate) rows: Vec<Row>,
     pub(crate) selected: usize,
     pub(crate) top: usize,
-    /// The keys are listed in place of the rows, from this one on.
-    pub(crate) help: Option<usize>,
     /// Rows the list had when last drawn.
     pub(crate) height: usize,
     /// The folder looked at last, when, and how long it took.
@@ -127,12 +125,6 @@ impl GitView {
 
     pub(crate) fn is_unfolded(&self, id: &str) -> bool {
         self.unfolded.as_ref().is_some_and(|(open, _)| open == id)
-    }
-
-    /// Scrolls the list of keys, when it doesn't fit.
-    pub(crate) fn scroll_help(&mut self, by: isize) {
-        let last = KEYS.len().saturating_sub(self.height);
-        self.help = self.help.map(|top| top.saturating_add_signed(by).min(last));
     }
 
     fn lay_out(&mut self) {
@@ -211,7 +203,6 @@ impl Editor {
             self.focus = Focus::Editor;
         }
         self.git_view.open = show;
-        self.git_view.help = None;
     }
 
     /// `git.toggle` and `:Git`.
@@ -373,17 +364,6 @@ impl Editor {
 
     pub(crate) fn git_key(&mut self, c: char) {
         let v = &mut self.git_view;
-        if v.help.is_some() {
-            match c {
-                'j' | keys::DOWN => return v.scroll_help(1),
-                'k' | keys::UP => return v.scroll_help(-1),
-                _ => v.help = None,
-            }
-            // Any other key does what it always does.
-            if matches!(c, '?' | 'q' | keys::ESC) {
-                return;
-            }
-        }
         let last = v.rows.len().saturating_sub(1);
         let half = (v.height / 2).max(1);
         v.selected = match c {
@@ -398,10 +378,6 @@ impl Editor {
                 return;
             }
             '>' | '<' => return self.step_change(c),
-            '?' => {
-                v.help = Some(0);
-                return;
-            }
             'a' => return self.stage_row(),
             'A' => return self.type_amend(),
             's' => return self.type_stash(),
@@ -891,9 +867,6 @@ impl Editor {
     /// A click `row` rows below the page's top selects; a double click opens.
     pub(crate) fn click_git(&mut self, row: u16, x: u16, clicks: u8) {
         self.focus = Focus::Git;
-        if self.git_view.help.take().is_some() {
-            return;
-        }
         let Some(row) = row.checked_sub(1) else { return };
         let at = self.git_view.top + row as usize;
         if at < self.git_view.rows.len() {

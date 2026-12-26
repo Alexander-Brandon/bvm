@@ -199,6 +199,11 @@ pub trait Plugin {
     fn page_key(&mut self, row: usize, key: char, h: &mut dyn Host) {
         let _ = (row, key, h);
     }
+    /// What [`Plugin::page_key`] does with which keys, for the list that `?` shows there:
+    /// `("d", "delete")`. bvm adds its own keys, and `?` never reaches the plugin.
+    fn page_keys(&self) -> &'static [(&'static str, &'static str)] {
+        &[]
+    }
     /// A click beside `line` of the current file, with [`PluginSpec::gutter`] set.
     /// Returns whether it was used; else it moves the cursor, as without the plugin.
     fn gutter_click(&mut self, line: usize, h: &mut dyn Host) -> bool {

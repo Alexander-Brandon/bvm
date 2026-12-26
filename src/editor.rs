@@ -212,6 +212,8 @@ pub struct Editor {
     pub plugin_view: crate::plugin_view::PluginView,
     pub session_view: crate::session_view::SessionView,
     pub git_view: crate::git_view::GitView,
+    /// The keys of a listing or page, while `?` shows them.
+    pub(crate) keys_help: Option<crate::keys_help::KeysHelp>,
     /// Two versions of a file side by side (see [`crate::diff`]).
     pub(crate) diff: Option<crate::diff::Diff>,
     pub page_view: crate::page_view::PageView,
@@ -352,6 +354,7 @@ impl Editor {
             plugin_view: Default::default(),
             session_view: Default::default(),
             git_view: Default::default(),
+            keys_help: None,
             diff: None,
             page_view: Default::default(),
             theme_view: Default::default(),
@@ -926,6 +929,9 @@ impl Editor {
             return;
         }
         if self.map_pending.is_empty() && self.popup_key(c) {
+            return;
+        }
+        if self.keys_help.is_some() && self.keys_help_key(keys::without_shift(c)) {
             return;
         }
         if self.map_pending.is_empty() && self.theme_typing() {

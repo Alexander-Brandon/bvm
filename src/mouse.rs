@@ -130,6 +130,8 @@ pub(crate) enum Spot {
     Hover,
     /// The right-click menu's rows.
     Context,
+    /// The keys that `?` lists.
+    Keys,
     /// Drawn over the rest, with nothing to click.
     Cover,
 }
@@ -332,13 +334,14 @@ impl Editor {
         self.failed = false;
         self.resizing = false;
         self.cancel_keys();
+        self.keys_help = None;
         let spot = self.mouse.spot_at(at);
         if self.ide.menu.is_some() {
             return self.click_picker(at, spot, clicks);
         }
         let Some((rect, spot)) = spot else { return };
         match spot {
-            Spot::Popup | Spot::Cover | Spot::Picker | Spot::PickerRows => return,
+            Spot::Popup | Spot::Keys | Spot::Cover | Spot::Picker | Spot::PickerRows => return,
             Spot::Completion { first } => {
                 let row = first + (at.y - rect.y) as usize;
                 if let Some(m) = self.ide.completion.as_mut().filter(|m| row < m.shown.len()) {
@@ -924,16 +927,16 @@ impl Editor {
                     scroll_list(&mut ex.top, &mut ex.selected, ex.entries.len(), rows, down);
                 }
             }
+            Spot::Keys => {
+                let by = WHEEL_LINES as isize;
+                self.scroll_keys_help(if down { by } else { -by });
+            }
             Spot::Plugins => self.scroll_plugins(down),
             Spot::Pane(pane) => self.pane_wheel(pane, down),
             Spot::Theme => self.scroll_theme(down),
             Spot::Git => {
                 let rows = (rect.height as usize).saturating_sub(1);
                 let v = &mut self.git_view;
-                if v.help.is_some() {
-                    let by = WHEEL_LINES as isize;
-                    return v.scroll_help(if down { by } else { -by });
-                }
                 scroll_list(&mut v.top, &mut v.selected, v.rows.len(), rows, down);
             }
             Spot::Page => {
