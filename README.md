@@ -106,6 +106,7 @@ a language server client, TOML config and themes, and a small dependency tree.
   on the commit folds it again. The file tree and `:Explore`
   colour changed files and put a letter beside them: `M` modified, `A` added, `D` deleted,
   `R` renamed, `U` in conflict, `?` not in git yet. A folder with changes inside has a `•`.
+  `?` lists the page's keys, and `?` or Esc puts the page back.
   On the page, `a` or a click on `+` or `-` stages or unstages a file, or all of them on a
   section's title. `d` discards the changes in a file that aren't staged, and `c` opens
   `:Commit ` for a message. What is staged is the file as saved, without unsaved changes.
@@ -114,6 +115,11 @@ a language server client, TOML config and themes, and a small dependency tree.
   puts the changes away; new files stay unless they are staged. `git stash pop` brings them back.
   `S` on a commit makes one of it and all newer ones, with all their messages, after asking. It
   runs no hooks, leaves what is staged alone, and refuses when there is a merge among them.
+  `r` on a commit opens `:Rewrite ` with its id and title, to change the title; the rest of its
+  message stays. Newer commits get new ids too, and it refuses as `S` does for a merge.
+  `P` pushes the branch to the one it follows, or as a new one to `origin`, after asking. It
+  never forces. `p` pulls, only when that needs no merge or rebase; do those in the terminal.
+  Neither can ask for a password, so they need a key or login that is already set up.
   `d` asks first, as there is no undo for it. A commit runs the repository's hooks as usual.
   This needs `git`. bvm runs it only while the page, a listing or a comparison is open, changes
   nothing but for these keys, and asks first when a repository's own settings would run other programs.

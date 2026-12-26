@@ -92,8 +92,8 @@ pub enum MenuAction {
     Trash {
         path: PathBuf,
     },
-    /// Keep the last commits or make them one.
-    Squash {
+    /// Leave the repository as it is, or have git do this.
+    Git {
         what: crate::git::Do,
     },
     Discard {
@@ -125,7 +125,7 @@ impl MenuAction {
                 | MenuAction::DeleteSession { .. }
                 | MenuAction::Trash { .. }
                 | MenuAction::Discard { .. }
-                | MenuAction::Squash { .. }
+                | MenuAction::Git { .. }
         )
     }
 }
@@ -2049,8 +2049,8 @@ impl Editor {
             MenuAction::Trash { .. } => {}
             MenuAction::Discard { change } if i == 1 => self.discard(change),
             MenuAction::Discard { .. } => {}
-            MenuAction::Squash { what } if i == 1 => self.do_git(what),
-            MenuAction::Squash { .. } => {}
+            MenuAction::Git { what } if i == 1 => self.do_git(what),
+            MenuAction::Git { .. } => {}
             MenuAction::Buffers { ids } => {
                 self.switch_buffer(ids[i], false);
             }

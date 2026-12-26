@@ -82,11 +82,11 @@ fn click(ed: &mut Editor, x: u16, y: u16) {
 fn the_page_lists_changes_and_commits() {
     let (mut ed, dir) = start("page");
     ed.run_action(Action::Named("git.toggle"));
-    assert_eq!(panel(&mut ed)[..2], ["Git", "Looking…"]);
+    assert_eq!(panel(&mut ed)[..2], ["Git ? keys", "Looking…"]);
     looked(&mut ed, &dir.0, STATUS);
     let rows = panel(&mut ed);
     let want = [
-        "Git main ↑1",
+        "Git main ↑1 ? keys",
         "Staged -",
         "M one.txt src -",
         "✓ Commit 1 file…",
@@ -101,7 +101,7 @@ fn the_page_lists_changes_and_commits() {
     ed.type_keys("G");
     ed.type_keys("kk");
     looked(&mut ed, &dir.0, "# branch.head main\0? new.txt\0");
-    assert_eq!(panel(&mut ed)[..3], ["Git main", "Changes +", "? new.txt +"]);
+    assert_eq!(panel(&mut ed)[..3], ["Git main ? keys", "Changes +", "? new.txt +"]);
     ed.type_keys("<CR>");
     assert_eq!(ed.doc.path.as_deref().unwrap().file_name().unwrap(), "new.txt");
     assert_eq!(ed.focus, Focus::Editor);
@@ -382,6 +382,84 @@ fn amending() {
 }
 
 #[test]
+fn the_keys_are_listed() {
+    let (mut ed, _dir) = page("keys");
+    ed.type_keys("G");
+    let before = panel(&mut ed);
+    ed.type_keys("?");
+    let rows = panel(&mut ed);
+    assert_eq!(rows[1..3], ["a stage or unstage", "c commit"]);
+    for row in ["r rewrite a message", "p pull", "P push", "q close"] {
+        assert!(rows.iter().any(|r| r == row), "{row}: {rows:?}");
+    }
+    // Closing the list leaves the page and what was selected.
+    for key in ["?", "?q", "?<Esc>"] {
+        ed.type_keys(key);
+        if key == "?" {
+            assert_eq!(panel(&mut ed), before);
+        }
+        assert!(ed.git_shown());
+    }
+    assert_eq!(panel(&mut ed), before);
+    // Any other key closes it and does what it does.
+    ed.type_keys("g?s<CR>");
+    assert_eq!(ed.git_view.wanted.take(), Some(Do::Stash(String::new())));
+    // A click only closes it.
+    ed.type_keys("?");
+    draw(&mut ed);
+    click(&mut ed, 78, 2);
+    assert!(ed.git_view.wanted.is_none());
+    assert_eq!(panel(&mut ed), before);
+}
+
+#[test]
+fn a_short_page_scrolls_its_keys() {
+    let (mut ed, _dir) = page("keys-short");
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 10)).unwrap();
+    let mut text = |ed: &mut Editor| {
+        term.draw(|f| bvm::ui::draw(f, ed)).unwrap();
+        let all = term.backend().buffer().content.iter();
+        all.map(|c| c.symbol()).collect::<String>()
+    };
+    ed.type_keys("?");
+    let shown = text(&mut ed);
+    assert!(shown.contains("stage or unstage") && !shown.contains("look again"));
+    ed.type_keys(&"j".repeat(40));
+    let shown = text(&mut ed);
+    assert!(!shown.contains("stage or unstage") && shown.contains("look again"));
+    ed.type_keys(&"k".repeat(40));
+    assert!(text(&mut ed).contains("stage or unstage"));
+}
+
+#[test]
+fn rewriting() {
+    let (mut ed, _dir) = three_commits("rewrite");
+    let rewrite = |id: &str, count, title: &str| Do::Rewrite {
+        head: "c3full".into(),
+        id: id.into(),
+        count,
+        title: title.into(),
+    };
+    ed.type_keys("gr");
+    assert_eq!(message(&ed), "r on a commit rewrites its message");
+    ed.type_keys("Gr<Esc>");
+    assert!(ed.git_view.wanted.is_none());
+    ed.type_keys("r<CR>");
+    assert_eq!(message(&ed), "not rewritten: the message is the same");
+    ed.type_keys("r | more<CR>");
+    assert_eq!(ed.git_view.wanted.take(), Some(rewrite("c1", 3, "First | more")));
+    ed.type_keys("kkr!<CR>");
+    assert_eq!(ed.git_view.wanted.take(), Some(rewrite("c3", 1, "Third | c!")));
+    ed.git_answered(Answer::Did(rewrite("c1", 3, "New"), Ok(())));
+    assert_eq!(message(&ed), "rewritten: New");
+    ed.run_ex("Rewrite c1");
+    assert_eq!(message(&ed), ":Rewrite needs a commit and a message");
+    ed.run_ex("Rewrite zz New");
+    assert_eq!(message(&ed), "zz isn't one of the commits listed");
+    assert!(ed.git_view.wanted.is_none());
+}
+
+#[test]
 fn stashing() {
     let (mut ed, dir) = page("stash");
     ed.type_keys("s<Esc>");
@@ -403,6 +481,98 @@ fn stashing() {
     looked(&mut ed, &dir.0, "# branch.head main\x001 .M N... 1 1 1 a b same.txt\0");
     ed.run_ex("Stash x");
     assert!(message(&ed).starts_with("same.txt has unsaved changes"));
+    assert!(ed.git_view.wanted.is_none());
+}
+
+/// The page on a branch with these header lines.
+fn branch(name: &str, headers: &str, remotes: &[&str]) -> (Editor, Folder) {
+    let (mut ed, dir) = page(name);
+    let status = format!("# branch.oid c3full\0# branch.head main\0{headers}");
+    let mut status = Status::parse(&dir.0, status.as_bytes(), b"c3\tThird\0");
+    status.remotes = remotes.iter().map(|r| r.to_string()).collect();
+    let folder = dir.0.clone();
+    let result = Ok(status);
+    ed.git_answered(Answer::Looked(Looked { folder, result }));
+    (ed, dir)
+}
+
+fn push(new_on: Option<&str>) -> Do {
+    Do::Push {
+        head: "c3full".into(),
+        branch: "main".into(),
+        new_on: new_on.map(str::to_string),
+        to: "origin/main".into(),
+    }
+}
+
+#[test]
+fn pushing_asks_first() {
+    let (mut ed, _dir) = branch("push", "# branch.upstream origin/main\0# branch.ab +2 -0\0", &[]);
+    ed.type_keys("P");
+    let text: String = draw(&mut ed).content.iter().map(|c| c.symbol()).collect();
+    assert!(text.contains("Push 2 commits from main to origin/main?"));
+    // Enter takes the first, which sends nothing; so does Esc.
+    ed.type_keys("<CR>");
+    ed.type_keys("P<Esc>");
+    assert!(ed.git_view.wanted.is_none());
+    ed.type_keys("P<Down><CR>");
+    assert_eq!(ed.git_view.wanted.take(), Some(push(None)));
+    ed.git_answered(Answer::Did(push(None), Ok(())));
+    assert_eq!(message(&ed), "pushed main to origin/main");
+    ed.git_answered(Answer::Did(push(None), Err(Problem::Failed("no network".into()))));
+    assert_eq!(message(&ed), "not pushed: no network");
+}
+
+#[test]
+fn a_branch_that_is_not_there_yet() {
+    let (mut ed, _dir) = branch("push-new", "", &["other", "origin"]);
+    ed.type_keys("P");
+    let text: String = draw(&mut ed).content.iter().map(|c| c.symbol()).collect();
+    assert!(text.contains("Push main to origin as a new branch?"));
+    ed.type_keys("<Down><CR>");
+    assert_eq!(ed.git_view.wanted.take(), Some(push(Some("origin"))));
+}
+
+#[test]
+fn when_there_is_nothing_to_push() {
+    let follows = "# branch.upstream origin/main\0# branch.ab ";
+    for (name, headers, remotes, want) in [
+        ("none", String::new(), &[][..], "this repository has no remote"),
+        ("which", String::new(), &["a", "b"][..], "several remotes"),
+        ("same", format!("{follows}+0 -0\0"), &[][..], "nothing to push"),
+        (
+            "behind",
+            format!("{follows}+1 -2\0"),
+            &[][..],
+            "origin/main has commits that aren't here (2)",
+        ),
+        (
+            "off",
+            "# branch.head (detached)\0".into(),
+            &["origin"][..],
+            "not on a branch",
+        ),
+    ] {
+        let (mut ed, _dir) = branch(&format!("push-{name}"), &headers, remotes);
+        ed.type_keys("P<Down><CR>");
+        assert!(message(&ed).starts_with(want), "{name}: {}", message(&ed));
+        assert!(ed.git_view.wanted.is_none());
+    }
+}
+
+#[test]
+fn pulling() {
+    let (mut ed, _dir) = branch("pull", "# branch.upstream origin/main\0# branch.ab +0 -1\0", &[]);
+    let pull = || Do::Pull {
+        from: "origin/main".into(),
+    };
+    ed.type_keys("p");
+    assert_eq!(ed.git_view.wanted.take(), Some(pull()));
+    ed.git_answered(Answer::Did(pull(), Ok(())));
+    assert_eq!(message(&ed), "pulled: up to date with origin/main");
+    let (mut ed, _dir) = branch("pull-none", "", &["origin"]);
+    ed.type_keys("p");
+    assert_eq!(message(&ed), "main follows no remote branch to pull from");
     assert!(ed.git_view.wanted.is_none());
 }
 

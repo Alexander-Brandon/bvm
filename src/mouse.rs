@@ -930,6 +930,10 @@ impl Editor {
             Spot::Git => {
                 let rows = (rect.height as usize).saturating_sub(1);
                 let v = &mut self.git_view;
+                if v.help.is_some() {
+                    let by = WHEEL_LINES as isize;
+                    return v.scroll_help(if down { by } else { -by });
+                }
                 scroll_list(&mut v.top, &mut v.selected, v.rows.len(), rows, down);
             }
             Spot::Page => {

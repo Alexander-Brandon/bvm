@@ -3,7 +3,7 @@
 //!
 //! git runs on a thread, and only while the page or a listing of files is on screen.
 //! It changes something only for a key or click on the page, or `:Commit`,
-//! `:Amend` and `:Stash`.
+//! `:Amend`, `:Rewrite` and `:Stash`.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -20,6 +20,27 @@ use crate::keys::{self, ctrl};
 const EVERY: Duration = Duration::from_secs(5);
 /// Files of a commit that are shown together.
 const TOGETHER: usize = 200;
+
+/// What the keys do, as `?` lists them.
+pub(crate) const KEYS: &[(&str, &str)] = &[
+    ("a", "stage or unstage"),
+    ("c", "commit"),
+    ("A", "amend last commit"),
+    ("r", "rewrite a message"),
+    ("S", "squash down to here"),
+    ("s", "stash"),
+    ("d", "discard changes"),
+    ("p", "pull"),
+    ("P", "push"),
+    ("Enter", "open, fold out"),
+    ("l", "into the changes"),
+    ("> <", "next, prior change"),
+    ("j k", "down, up"),
+    ("g G", "top, bottom"),
+    ("^d ^u", "half a page"),
+    ("R", "look again"),
+    ("q", "close"),
+];
 
 /// What a look at a folder came back with.
 pub struct Looked {
@@ -66,6 +87,8 @@ pub struct GitView {
     pub(crate) rows: Vec<Row>,
     pub(crate) selected: usize,
     pub(crate) top: usize,
+    /// The keys are listed in place of the rows, from this one on.
+    pub(crate) help: Option<usize>,
     /// Rows the list had when last drawn.
     pub(crate) height: usize,
     /// The folder looked at last, when, and how long it took.
@@ -104,6 +127,12 @@ impl GitView {
 
     pub(crate) fn is_unfolded(&self, id: &str) -> bool {
         self.unfolded.as_ref().is_some_and(|(open, _)| open == id)
+    }
+
+    /// Scrolls the list of keys, when it doesn't fit.
+    pub(crate) fn scroll_help(&mut self, by: isize) {
+        let last = KEYS.len().saturating_sub(self.height);
+        self.help = self.help.map(|top| top.saturating_add_signed(by).min(last));
     }
 
     fn lay_out(&mut self) {
@@ -182,6 +211,7 @@ impl Editor {
             self.focus = Focus::Editor;
         }
         self.git_view.open = show;
+        self.git_view.help = None;
     }
 
     /// `git.toggle` and `:Git`.
@@ -285,6 +315,9 @@ impl Editor {
                     Do::Amend { .. } => format!("not amended: {why}"),
                     Do::Stash(_) => format!("not stashed: {why}"),
                     Do::Squash { .. } => format!("not squashed: {why}"),
+                    Do::Rewrite { .. } => format!("not rewritten: {why}"),
+                    Do::Push { .. } => format!("not pushed: {why}"),
+                    Do::Pull { .. } => format!("not pulled: {why}"),
                 });
             }
             Answer::Files(_, Err(p)) | Answer::Versions(Err(p)) => {
@@ -340,6 +373,17 @@ impl Editor {
 
     pub(crate) fn git_key(&mut self, c: char) {
         let v = &mut self.git_view;
+        if v.help.is_some() {
+            match c {
+                'j' | keys::DOWN => return v.scroll_help(1),
+                'k' | keys::UP => return v.scroll_help(-1),
+                _ => v.help = None,
+            }
+            // Any other key does what it always does.
+            if matches!(c, '?' | 'q' | keys::ESC) {
+                return;
+            }
+        }
         let last = v.rows.len().saturating_sub(1);
         let half = (v.height / 2).max(1);
         v.selected = match c {
@@ -354,10 +398,17 @@ impl Editor {
                 return;
             }
             '>' | '<' => return self.step_change(c),
+            '?' => {
+                v.help = Some(0);
+                return;
+            }
             'a' => return self.stage_row(),
             'A' => return self.type_amend(),
             's' => return self.type_stash(),
             'S' => return self.ask_squash(),
+            'r' => return self.type_rewrite(),
+            'p' => return self.pull(),
+            'P' => return self.ask_push(),
             'd' => return self.ask_discard(),
             'c' => return self.type_commit(),
             'l' | keys::RIGHT => {
@@ -492,6 +543,9 @@ impl Editor {
             return;
         }
         self.git_view.working = true;
+        if let Do::Push { to, .. } = &what {
+            self.info(format!("pushing to {to}…"));
+        }
         self.ask_git(move || {
             let done = crate::git::carry_out(&root, &what);
             Answer::Did(what, done)
@@ -505,6 +559,9 @@ impl Editor {
             Do::Commit(message) => self.info(format!("committed: {message}")),
             Do::Amend { message, .. } => self.info(format!("amended: {message}")),
             Do::Stash(_) => self.info("stashed: `git stash pop` brings it back"),
+            Do::Rewrite { title, .. } => self.info(format!("rewritten: {title}")),
+            Do::Push { branch, to, .. } => self.info(format!("pushed {branch} to {to}")),
+            Do::Pull { from } => self.info(format!("pulled: up to date with {from}")),
             Do::Squash { count, .. } => self.info(format!("squashed {count} commits into one")),
             Do::Discard(c) => self.info(format!("discarded the changes in {}", c.path)),
             Do::Stage(files) => {
@@ -678,6 +735,43 @@ impl Editor {
         self.do_git(Do::Amend { head, message });
     }
 
+    /// `:Rewrite ` with the selected commit's id and title.
+    fn type_rewrite(&mut self) {
+        let v = &self.git_view;
+        let (Some(_), Some(Row::Commit { id, title })) = (v.status(), v.rows.get(v.selected)) else {
+            return self.info("r on a commit rewrites its message");
+        };
+        let text = format!("Rewrite {id} {title}");
+        self.open_cmdline(':', text, None, None);
+    }
+
+    /// `:Rewrite id title`. The id is there as the list can change while one types.
+    pub(crate) fn rewrite(&mut self, args: &str) {
+        if !self.git_page_ready() {
+            return;
+        }
+        let (id, title) = args.split_once(' ').unwrap_or((args, ""));
+        let title = title.trim();
+        if title.is_empty() {
+            return self.error(":Rewrite needs a commit and a message");
+        }
+        let Some(s) = self.git_view.status() else { return };
+        let (Some(head), Some(at)) = (s.commit.clone(), s.commits.iter().position(|c| c.id == id)) else {
+            let text = format!("{id} isn't one of the commits listed");
+            return self.error(text);
+        };
+        if s.commits[at].title == title {
+            return self.info("not rewritten: the message is the same");
+        }
+        let what = Do::Rewrite {
+            head,
+            id: id.to_string(),
+            count: at + 1,
+            title: title.to_string(),
+        };
+        self.do_git(what);
+    }
+
     /// Why the changes can't be stashed.
     fn cannot_stash(&self) -> Option<String> {
         let changes = self.git_view.status().map_or(&[][..], |s| &s.changes);
@@ -711,6 +805,65 @@ impl Editor {
         self.do_git(Do::Stash(message.to_string()));
     }
 
+    /// Takes in what is new in the branch this one follows.
+    fn pull(&mut self) {
+        let Some(s) = self.git_view.status() else { return };
+        let Some(from) = s.follows.clone() else {
+            let text = format!("{} follows no remote branch to pull from", s.branch);
+            return self.info(text);
+        };
+        if !self.git_view.working {
+            self.info(format!("pulling from {from}…"));
+        }
+        self.do_git(Do::Pull { from });
+    }
+
+    /// Asks before sending the branch's commits to its remote one.
+    fn ask_push(&mut self) {
+        let Some(s) = self.git_view.status() else { return };
+        let branch = s.branch.clone();
+        let Some(head) = s.commit.clone() else {
+            return self.info("there is no commit to push yet");
+        };
+        if branch == "detached" {
+            return self.info("not on a branch, so there is nothing to push");
+        }
+        let (title, new_on, to) = if let Some(to) = s.follows.clone() {
+            if s.behind > 0 {
+                let text = format!("{to} has commits that aren't here ({}): p pulls them", s.behind);
+                return self.info(text);
+            }
+            if s.upstream && s.ahead == 0 {
+                return self.info(format!("nothing to push: {to} has it all"));
+            }
+            let title = match s.ahead {
+                0 => format!("Push {branch} to {to}?"),
+                1 => format!("Push 1 commit from {branch} to {to}?"),
+                n => format!("Push {n} commits from {branch} to {to}?"),
+            };
+            (title, None, to)
+        } else {
+            let remote = match &s.remotes[..] {
+                [] => return self.info("this repository has no remote to push to"),
+                [one] => one.clone(),
+                many if many.iter().any(|r| r == "origin") => "origin".to_string(),
+                _ => return self.info("several remotes: push once in the terminal to choose one"),
+            };
+            let title = format!("Push {branch} to {remote} as a new branch?");
+            let to = format!("{remote}/{branch}");
+            (title, Some(remote), to)
+        };
+        let what = Do::Push {
+            head,
+            branch,
+            new_on,
+            to,
+        };
+        // First what sends nothing, as Enter takes it.
+        let items = ["Don't push", "Push"].map(|i| (i.to_string(), String::new()));
+        self.open_menu(Menu::new(title, items.to_vec(), MenuAction::Git { what }));
+    }
+
     /// Asks before making one commit of the selected one and all newer ones.
     fn ask_squash(&mut self) {
         let v = &self.git_view;
@@ -732,12 +885,15 @@ impl Editor {
         let what = Do::Squash { head, oldest, count };
         // First what changes nothing, as Enter takes it.
         let items = ["Keep them", "Squash them"].map(|i| (i.to_string(), String::new()));
-        self.open_menu(Menu::new(title, items.to_vec(), MenuAction::Squash { what }));
+        self.open_menu(Menu::new(title, items.to_vec(), MenuAction::Git { what }));
     }
 
     /// A click `row` rows below the page's top selects; a double click opens.
     pub(crate) fn click_git(&mut self, row: u16, x: u16, clicks: u8) {
         self.focus = Focus::Git;
+        if self.git_view.help.take().is_some() {
+            return;
+        }
         let Some(row) = row.checked_sub(1) else { return };
         let at = self.git_view.top + row as usize;
         if at < self.git_view.rows.len() {

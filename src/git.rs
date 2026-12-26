@@ -102,6 +102,10 @@ pub struct Status {
     pub commit: Option<String>,
     /// The branch has a remote one to compare with.
     pub upstream: bool,
+    /// The name of that one, such as `origin/main`, also when it is gone.
+    pub follows: Option<String>,
+    /// The other repositories it knows, looked up only when the branch follows none.
+    pub remotes: Vec<String>,
     /// Commits the branch has that its remote one doesn't, and the other way.
     pub ahead: usize,
     pub behind: usize,
@@ -190,6 +194,8 @@ impl Status {
             self.branch = name.trim_matches(['(', ')']).to_string();
         } else if let Some(id) = line.strip_prefix("branch.oid ") {
             self.commit = Some(id.to_string()).filter(|id| id != "(initial)");
+        } else if let Some(name) = line.strip_prefix("branch.upstream ") {
+            self.follows = Some(name.to_string());
         } else if let Some(counts) = line.strip_prefix("branch.ab ") {
             self.upstream = true;
             let mut counts = counts
@@ -384,7 +390,12 @@ pub fn look(folder: &Path, allowed: &[PathBuf]) -> Result<Status, Problem> {
     )?;
     // Fails before the first commit.
     let log = git(&root, &["log", "-z", COMMITS, "--format=%h%x09%s"]).unwrap_or_default();
-    Ok(Status::parse(&root, &status, &log))
+    let mut status = Status::parse(&root, &status, &log);
+    if status.follows.is_none() {
+        let names = git(&root, &["remote"]).unwrap_or_default();
+        status.remotes = String::from_utf8_lossy(&names).lines().map(str::to_string).collect();
+    }
+    Ok(status)
 }
 
 /// The file at `path` as it is in `commit`, or `None` when it isn't in it.
@@ -545,6 +556,27 @@ pub enum Do {
         oldest: String,
         count: usize,
     },
+    /// Gives the commit `id` another title. It is the last of `count` from `head` down,
+    /// as for a squash.
+    Rewrite {
+        head: String,
+        id: String,
+        count: usize,
+        title: String,
+    },
+    /// Sends `branch`, which is at the commit `head`, to the branch it follows, or as a
+    /// new one to the remote `new_on`. Never forced. `to` is the name to show for that.
+    Push {
+        head: String,
+        branch: String,
+        new_on: Option<String>,
+        to: String,
+    },
+    /// Takes in new commits from the branch it follows, shown as `from`, when there are
+    /// none here that it lacks.
+    Pull {
+        from: String,
+    },
 }
 
 /// Files named in one command: there is a limit to how long that can be.
@@ -552,7 +584,8 @@ const AT_ONCE: usize = 500;
 
 impl Do {
     /// The git commands for it. A new file has none to discard it, and what rewrites
-    /// commits has to read them first (see [`amend`] and [`squash`]).
+    /// commits has to read them first (see [`amend`], [`squash`] and [`rewrite`]). Nor what reaches
+    /// another repository (see [`reach`]).
     pub fn commands(&self) -> Vec<Vec<String>> {
         let with = |args: &[&str], paths: &[&String]| -> Vec<String> {
             let args = args.iter().map(|a| a.to_string());
@@ -577,7 +610,7 @@ impl Do {
             Do::Commit(message) => vec![with(&["commit", "--quiet", "-m"], &[message])],
             Do::Stash(message) if message.is_empty() => vec![with(&["stash", "push", "--quiet"], &[])],
             Do::Stash(message) => vec![with(&["stash", "push", "--quiet", "-m"], &[message])],
-            Do::Amend { .. } | Do::Squash { .. } => Vec::new(),
+            Do::Amend { .. } | Do::Squash { .. } | Do::Rewrite { .. } | Do::Push { .. } | Do::Pull { .. } => Vec::new(),
         }
     }
 }
@@ -590,6 +623,11 @@ pub fn carry_out(root: &Path, what: &Do) -> Result<(), Problem> {
         }
         Do::Amend { head, message } => return amend(root, head, message),
         Do::Squash { head, oldest, count } => return squash(root, head, oldest, *count),
+        Do::Rewrite { head, id, count, title } => return rewrite(root, head, id, *count, title),
+        Do::Push {
+            head, branch, new_on, ..
+        } => return push(root, head, branch, new_on.as_deref()),
+        Do::Pull { .. } => return reach(root, &["pull", "--quiet", "--ff-only"].map(str::to_string)),
         _ => {}
     }
     for args in what.commands() {
@@ -600,6 +638,14 @@ pub fn carry_out(root: &Path, what: &Do) -> Result<(), Problem> {
 
 /// Runs a git command that changes something, and returns what it printed.
 fn change(root: &Path, args: &[String], env: &[(&str, &str)]) -> Result<Vec<u8>, Problem> {
+    let ran = run_change(root, args, env)?;
+    match ran.code {
+        Some(0) => Ok(ran.out),
+        _ => Err(refused(&ran)),
+    }
+}
+
+fn run_change(root: &Path, args: &[String], env: &[(&str, &str)]) -> Result<Ran, Problem> {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let mut c = command(root, &args);
     // Hooks and filters run in the user's language, and may fetch.
@@ -610,11 +656,67 @@ fn change(root: &Path, args: &[String], env: &[(&str, &str)]) -> Result<Vec<u8>,
         };
     }
     c.envs(env.iter().copied());
-    let ran = finish(c, root, LONG)?;
-    match ran.code {
-        Some(0) => Ok(ran.out),
-        _ => Err(refused(&ran)),
+    finish(c, root, LONG)
+}
+
+/// Runs a git command that talks to another repository.
+fn reach(root: &Path, args: &[String]) -> Result<(), Problem> {
+    // ssh would ask for a password on the screen bvm draws on. It fails instead, unless
+    // the user has a program that asks. Some messages are matched.
+    let mut env = vec![("LC_MESSAGES", "C"), ("SSH_ASKPASS_REQUIRE", "force")];
+    if std::env::var_os("SSH_ASKPASS").is_none() {
+        env.push(("SSH_ASKPASS", "false"));
     }
+    let ran = run_change(root, args, &env)?;
+    match ran.code {
+        Some(0) => Ok(()),
+        _ => Err(not_reached(&String::from_utf8_lossy(&ran.err))),
+    }
+}
+
+/// Why a push or a pull failed.
+fn not_reached(err: &str) -> Problem {
+    if err.contains("[rejected]") {
+        return Problem::Failed("the remote branch has commits that aren't here".into());
+    }
+    if err.contains("Not possible to fast-forward") {
+        let why = "this branch and the remote one both have new commits: merge or rebase in the terminal";
+        return Problem::Failed(why.into());
+    }
+    if let Some(line) = err.lines().find(|l| l.contains("[remote rejected]")) {
+        return Problem::Failed(line.trim_start_matches([' ', '!']).to_string());
+    }
+    // Not where it went, advice, or what the other side has to say.
+    let noise = |l: &&str| ["hint:", "remote:", "To ", "From "].iter().any(|n| l.starts_with(n));
+    let rest: Vec<&str> = err.lines().filter(|l| !noise(l)).collect();
+    problem(rest.join("\n").trim_start_matches("error: "))
+}
+
+fn push(root: &Path, head: &str, branch: &str, new_on: Option<&str>) -> Result<(), Problem> {
+    let here = format!("refs/heads/{branch}");
+    if text(root, &["rev-parse", "--verify", &here])? != head {
+        return Err(Problem::Failed("the branch changed since".into()));
+    }
+    if let Some(remote) = new_on {
+        return reach(root, &push_args(remote, &here, &here, true));
+    }
+    let setting = |name: &str| text(root, &["config", "--get", &format!("branch.{branch}.{name}")]);
+    let (remote, there) = (setting("remote")?, setting("merge")?);
+    if remote == "." {
+        return Err(Problem::Failed("it follows a branch of this repository".into()));
+    }
+    reach(root, &push_args(&remote, head, &there, false))
+}
+
+/// Names both sides, so that no setting makes it send anything else. Without a `+` git
+/// refuses to drop commits there.
+fn push_args(remote: &str, what: &str, there: &str, follow: bool) -> Vec<String> {
+    let mut args = vec!["push".to_string(), "--quiet".into()];
+    if follow {
+        args.push("--set-upstream".into());
+    }
+    args.extend(["--".into(), remote.into(), format!("{what}:{there}")]);
+    args
 }
 
 /// What git printed, as text without the line ends after it.
@@ -649,33 +751,73 @@ fn amend_args(title: &str, body: &str, message: &str) -> Vec<String> {
 /// Replaces the last commits with one that has the same files. What is staged and what
 /// is on disk stay as they are.
 fn squash(root: &Path, head: &str, oldest: &str, count: usize) -> Result<(), Problem> {
+    let parent = parent_of_last(root, head, oldest, count)?;
     let n = format!("-n{count}");
-    let list = text(root, &["rev-list", "--parents", &n, "HEAD"])?;
+    let messages = text(root, &["log", "-z", "--reverse", "--format=%B", &n, head])?;
+    let messages: Vec<&str> = messages.split('\0').map(str::trim).filter(|m| !m.is_empty()).collect();
+    // Whoever wrote the oldest one stays its author.
+    let new = commit_again(root, head, oldest, parent.as_deref(), &messages.join("\n\n"))?;
+    move_head(root, head, &new, &format!("squash: {count} commits"))
+}
+
+/// Gives the last but `count - 1` commit another title, and puts the newer ones on top
+/// of it again. No files change, neither in the commits nor on disk.
+fn rewrite(root: &Path, head: &str, id: &str, count: usize, title: &str) -> Result<(), Problem> {
+    let mut parent = parent_of_last(root, head, id, count)?;
+    let n = format!("-n{count}");
+    let ids = text(root, &["rev-list", "--reverse", &n, head])?;
+    for (i, id) in ids.lines().enumerate() {
+        let message = if i == 0 {
+            let body = text(root, &["log", "-1", "--format=%b", id])?;
+            format!("{title}\n\n{body}").trim_end().to_string()
+        } else {
+            text(root, &["log", "-1", "--format=%B", id])?
+        };
+        parent = Some(commit_again(root, id, id, parent.as_deref(), &message)?);
+    }
+    let new = parent.ok_or_else(|| Problem::Failed("the commits changed since".into()))?;
+    move_head(root, head, &new, &format!("rewrite: {title}"))
+}
+
+/// The commit before the last `count`, once it is sure that they are one line of them.
+fn parent_of_last(root: &Path, head: &str, oldest: &str, count: usize) -> Result<Option<String>, Problem> {
+    let list = text(root, &["rev-list", "--parents", &format!("-n{count}"), "HEAD"])?;
     let parent = before_all(&list, head, oldest, count).map_err(|e| Problem::Failed(e.into()))?;
     if parent.is_none() && text(root, &["rev-parse", "--is-shallow-repository"])? != "false" {
         // There are older commits, which it would be cut off from.
         return Err(Problem::Failed("the commit before them isn't here".into()));
     }
-    let messages = text(root, &["log", "-z", "--reverse", "--format=%B", &n, head])?;
-    let messages: Vec<&str> = messages.split('\0').map(str::trim).filter(|m| !m.is_empty()).collect();
-    let mut args = vec!["commit-tree".to_string(), format!("{head}^{{tree}}")];
+    Ok(parent)
+}
+
+/// Makes a commit with the files of `files` and the author of `author`, and returns its
+/// id. No branch has it yet.
+fn commit_again(
+    root: &Path,
+    files: &str,
+    author: &str,
+    parent: Option<&str>,
+    message: &str,
+) -> Result<String, Problem> {
+    let mut args = vec!["commit-tree".to_string(), format!("{files}^{{tree}}")];
     if let Some(parent) = parent {
-        args.extend(["-p".to_string(), parent]);
+        args.extend(["-p".to_string(), parent.to_string()]);
     }
     // Unlike `commit`, this doesn't look at the setting itself.
     if text(root, &["config", "--type=bool", "--get", "commit.gpgSign"]).is_ok_and(|v| v == "true") {
         args.push("-S".into());
     }
-    args.extend(["-m".to_string(), messages.join("\n\n")]);
-    // Whoever wrote the oldest one stays its author.
-    let author = text(root, &["log", "-1", "--format=%an%x00%ae%x00%aI", oldest])?;
+    args.extend(["-m".to_string(), message.to_string()]);
+    let author = text(root, &["log", "-1", "--format=%an%x00%ae%x00%aI", author])?;
     let names = ["GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_AUTHOR_DATE"];
     let env: Vec<(&str, &str)> = names.into_iter().zip(author.split('\0')).collect();
     let new = change(root, &args, &env)?;
-    let new = String::from_utf8_lossy(&new).trim().to_string();
-    let log = format!("squash: {count} commits");
-    // Only if the branch is still at `head`.
-    let args = ["update-ref", "-m", &log, "HEAD", &new, head].map(str::to_string);
+    Ok(String::from_utf8_lossy(&new).trim().to_string())
+}
+
+/// Moves the branch from `head` to `new`, only if it is still there.
+fn move_head(root: &Path, head: &str, new: &str, why: &str) -> Result<(), Problem> {
+    let args = ["update-ref", "-m", why, "HEAD", new, head].map(str::to_string);
     change(root, &args, &[])?;
     Ok(())
 }
@@ -758,6 +900,7 @@ mod tests {
             ? docs/x/note.md\0";
         let s = Status::parse(Path::new("/r"), status.as_bytes(), b"c718f50\tFix it\0d8d4411\tStart\0");
         assert_eq!((s.branch.as_str(), s.ahead, s.behind), ("main", 2, 1));
+        assert_eq!(s.follows.as_deref(), Some("origin/main"));
         assert_eq!(s.commit.as_deref(), Some("1234"));
         let got: Vec<_> = s
             .changes
@@ -845,6 +988,33 @@ mod tests {
         assert_eq!(args("Why.", "Old"), "--no-edit");
         assert_eq!(args("Why.", "New"), "-m|New|-m|Why.");
         assert_eq!(args("", "New"), "-m|New");
+    }
+
+    #[test]
+    fn pushing_names_what_goes_where() {
+        let old = push_args("origin", "c3", "refs/heads/main", false);
+        assert_eq!(old.join(" "), "push --quiet -- origin c3:refs/heads/main");
+        let new = push_args("origin", "refs/heads/x", "refs/heads/x", true);
+        let want = "push --quiet --set-upstream -- origin refs/heads/x:refs/heads/x";
+        assert_eq!(new.join(" "), want);
+    }
+
+    #[test]
+    fn why_a_remote_was_not_reached() {
+        let why = |err: &str| match not_reached(err) {
+            Problem::Failed(why) => why,
+            other => panic!("{other:?}"),
+        };
+        let behind = "To host:x.git\n ! [rejected]        c3 -> main (fetch first)\nerror: failed to push\n";
+        assert_eq!(why(behind), "the remote branch has commits that aren't here");
+        let hook = "remote: no\nTo host:x.git\n ! [remote rejected] c3 -> main (declined)\nerror: failed\n";
+        assert_eq!(why(hook), "[remote rejected] c3 -> main (declined)");
+        let both = "hint: Diverging\nhint:\nfatal: Not possible to fast-forward, aborting.\n";
+        assert!(why(both).starts_with("this branch and the remote one both"));
+        let key = "me@host: Permission denied (publickey).\nfatal: Could not read\n";
+        assert_eq!(why(key), "me@host: Permission denied (publickey).");
+        let files = "error: Your local changes would be overwritten\n\ta.txt\n";
+        assert_eq!(why(files), "Your local changes would be overwritten");
     }
 
     #[test]

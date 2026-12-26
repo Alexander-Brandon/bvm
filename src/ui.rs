@@ -1322,10 +1322,25 @@ fn draw_git(buf: &mut Buffer, ed: &mut Editor, rect: Rect, side: Rule) -> Option
             head += &format!(" ↓{}", s.behind);
         }
     }
-    buf.set_stringn(x + 1, rect.y, cut(&head, width), width, title);
+    let end = buf.set_stringn(x + 1, rect.y, cut(&head, width), width, title).0;
+    let hint = "? keys";
+    let hint_x = (x + 1 + width as u16).saturating_sub(hint.len() as u16);
+    if hint_x > end {
+        buf.set_string(hint_x, rect.y, hint, dim);
+    }
     let v = &mut ed.git_view;
     v.mark_x = x + width as u16;
     v.height = rows;
+    if v.help.is_some() {
+        // The page may be taller than it was.
+        v.scroll_help(0);
+        let keys = crate::git_view::KEYS.iter().skip(v.help.unwrap_or(0)).take(rows);
+        for (y, (key, does)) in (rect.y + 1..).zip(keys) {
+            buf.set_stringn(x + 1, y, format!("{key:<6}{does}"), width, base);
+        }
+        let focused = ed.focus == Focus::Git && ed.explore.is_none();
+        return focused.then_some(Position::new(x + 1, rect.y + 1));
+    }
     v.top = v.top.max((v.selected + 1).saturating_sub(rows)).min(v.selected);
     v.top = v.top.min(v.rows.len().saturating_sub(rows));
     let (top, selected) = (v.top, v.selected);
