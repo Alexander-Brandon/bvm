@@ -179,6 +179,7 @@ pub fn draw(frame: &mut Frame, ed: &mut Editor) {
         } else {
             let bar = split_cursors(ed, &mut inner);
             (gutter, inner) = draw_window(buf, ed, inner);
+            draw_prediction(buf, ed, inner, gutter);
             if let Some(bar) = bar {
                 cursor_bar = true;
                 draw_cursors(buf, ed, bar);
@@ -619,6 +620,79 @@ fn draw_commit(
             }
         }
     }
+}
+
+/// Puts the prediction at the cursor over a window that is drawn. The rest of the
+/// cursor's line goes after it, and the rows below move down for its other lines.
+fn draw_prediction(buf: &mut Buffer, ed: &mut Editor, area: Rect, gutter: u16) {
+    ed.predict.drawn = None;
+    let Some(text) = ed.prediction() else { return };
+    let col = ed.cursor_display_col();
+    let (Some(row), at) = ed.on_screen(ed.cursor, col) else {
+        return;
+    };
+    let from = area.x + gutter;
+    let (x, y) = (from as usize + at, area.y as usize + row);
+    if x >= area.right() as usize || y >= area.bottom() as usize {
+        return;
+    }
+    let (x, y) = (x as u16, y as u16);
+    let t = &ed.theme;
+    let style = Some(t.ui("prediction")).filter(|s| *s != Style::default());
+    let style = t
+        .base
+        .patch(style.unwrap_or(t.ui("nontext").add_modifier(Modifier::DIM)));
+    let lines: Vec<&str> = text.split('\n').collect();
+    let added = (lines.len() as u16 - 1).min(area.bottom() - 1 - y);
+    let tail: Vec<_> = (x..area.right()).map(|x| buf[(x, y)].clone()).collect();
+    if added > 0 {
+        for to in (y + 1 + added..area.bottom()).rev() {
+            for x in area.left()..area.right() {
+                buf[(x, to)] = buf[(x, to - added)].clone();
+            }
+        }
+        let blank = Rect::new(area.x, y + 1, area.width, added);
+        fill(buf, blank, t.base);
+    }
+    let left = ed.view.left;
+    for (i, line) in lines.iter().enumerate().take(added as usize + 1) {
+        let y = y + i as u16;
+        // The first line keeps the colour behind the cursor's.
+        let back = if i == 0 {
+            tail[0].bg
+        } else {
+            style.bg.unwrap_or_default()
+        };
+        let style = style.bg(back);
+        let (mut col, skip, start) = if i == 0 { (col, col, x) } else { (0, left, from) };
+        if i == 0 {
+            fill(buf, Rect::new(x, y, area.right() - x, 1), Style::new().bg(back));
+        }
+        let room = (area.right() - start) as usize;
+        let mut end = start;
+        for c in line.chars() {
+            let w = char_width(c, col, ed.opts.tabstop);
+            let shown = if c == '\t' { " ".repeat(w) } else { c.to_string() };
+            if col >= skip {
+                let at = col - skip;
+                if at + w > room {
+                    // There is more than fits.
+                    buf.set_string(area.right() - 1, y, "…", style);
+                    end = area.right();
+                    break;
+                }
+                buf.set_string(start + at as u16, y, shown, style);
+                end = start + (at + w) as u16;
+            }
+            col += w;
+        }
+        if i + 1 == lines.len() {
+            for (x, cell) in (end..area.right()).zip(&tail) {
+                buf[(x, y)] = cell.clone();
+            }
+        }
+    }
+    ed.predict.drawn = (added > 0).then_some((area, y, added));
 }
 
 /// Draws one version that can't be edited, `rows` saying which line goes where.

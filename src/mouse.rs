@@ -358,7 +358,7 @@ impl Editor {
         match spot {
             Spot::Text { window, gutter } => {
                 if self.click_window(window) && self.explore.is_none() {
-                    let line = self.line_at_row((at.y - rect.y) as usize);
+                    let line = self.line_at_row((self.without_prediction(at).y - rect.y) as usize);
                     if let Some(line) = line.filter(|_| at.x < rect.x + gutter && held.is_empty()) {
                         if self.plugin_gutter_click(line) {
                             return;
@@ -513,6 +513,7 @@ impl Editor {
     /// The char shown at a screen position, `area` being its window's text.
     /// Outside of it, the place there would be if the text went on.
     fn text_at(&self, area: Rect, gutter: u16, at: Position) -> usize {
+        let at = self.without_prediction(at);
         let row = i32::from(at.y) - i32::from(area.y);
         // One column at a time past the sides: the next window may be there.
         let x = i32::from(at.x.min(area.right())) - i32::from(area.x + gutter);

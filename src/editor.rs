@@ -225,6 +225,7 @@ pub struct Editor {
     pub resizing: bool,
     pub quit: bool,
     pub theme: Theme,
+    pub predict: crate::predict::Predict,
     /// bvm changed config.toml or the theme's file itself, and has that in effect
     /// already: they needn't be read again.
     pub(crate) config_written: bool,
@@ -365,6 +366,7 @@ impl Editor {
             theme: Theme::load("default", None).expect("built-in theme"),
             theme_gen: 0,
             config_written: false,
+            predict: Default::default(),
             keymap: Keymap::default(),
             runtime: None,
             syntax: None,
@@ -415,6 +417,7 @@ impl Editor {
         self.keymap = cfg.keymap.clone();
         self.lsp.tool_path = cfg.tool_path.clone();
         self.plugins.configure(cfg);
+        self.predict.configure(cfg.predict.clone());
         if self.plugin_view.open {
             self.plugins.inspect();
         }
@@ -1054,6 +1057,7 @@ impl Editor {
             self.ide.query_due,
             rest,
             self.finds.deadline(),
+            self.predict.due(),
             self.shell.deadline(),
             self.agent.deadline(),
         ]
@@ -1415,6 +1419,9 @@ impl Editor {
 
     pub(crate) fn insert_key(&mut self, c: char) {
         let live = self.replaying == 0 && !self.repeating && self.insert_pending.is_none() && !self.fanning();
+        if live && c == keys::S_TAB && self.take_prediction() {
+            return;
+        }
         if live && self.mode == Mode::Insert && self.completion_key(c) {
             return;
         }

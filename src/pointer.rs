@@ -60,7 +60,7 @@ impl Editor {
             return Vec::new();
         }
         let find = |ed: &mut Editor| {
-            let row = (at.y - rect.y) as usize;
+            let row = (ed.without_prediction(at).y - rect.y) as usize;
             let Some(line) = ed.line_at_row(row) else {
                 return Vec::new();
             };
@@ -106,7 +106,7 @@ impl Editor {
             return None;
         }
         let find = |ed: &mut Editor| {
-            let row = (at.y - rect.y) as usize;
+            let row = (ed.without_prediction(at).y - rect.y) as usize;
             let line = ed.line_at_row(row)?;
             let start = ed.doc.line_start(line);
             let len = ed.line_end(line) - start;

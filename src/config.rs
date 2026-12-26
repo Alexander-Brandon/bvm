@@ -123,6 +123,8 @@ pub struct Config {
     /// Each `[plugin.<name>]` table.
     pub plugin_config: BTreeMap<String, toml::Table>,
     pub build: Build,
+    /// `[predict]`: the model asked for predictions, when there is one.
+    pub predict: Option<crate::predict::Settings>,
     pub errors: Vec<String>,
     /// config.toml or languages.toml can't be read, or isn't valid TOML at all. A running editor
     /// keeps its last good config rather than fall back to defaults mid-edit.
@@ -164,6 +166,7 @@ impl Config {
             plugins: Vec::new(),
             plugin_config: BTreeMap::new(),
             build: Build::default(),
+            predict: None,
             errors: Vec::new(),
             unreadable: false,
         };
@@ -266,6 +269,14 @@ impl Config {
                     Ok(b) => cfg.build = b,
                     Err(e) => errors.push(format!("config.toml: build: {e}")),
                 },
+                "predict" => {
+                    let on = specs.iter().filter(|s| cfg.plugins.iter().any(|n| n == s.name));
+                    let formats: Vec<_> = on.flat_map(|s| s.formats.iter().copied()).collect();
+                    match crate::predict::parse(v, &formats, &cfg.plugins) {
+                        Ok(p) => cfg.predict = Some(p),
+                        Err(e) => errors.push(format!("config.toml: predict: {e}")),
+                    }
+                }
                 "theme" => match v.as_str() {
                     Some(s) => theme_name = s.to_string(),
                     None => errors.push("config.toml: theme must be a string".into()),

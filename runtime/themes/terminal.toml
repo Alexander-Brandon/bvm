@@ -5,6 +5,7 @@
 linenr = "dark_gray"
 "linenr.current" = { fg = "yellow", bold = true }
 nontext = "blue"
+prediction = "dark_gray"
 selection = { bg = "#46506e" }
 search = { bg = "yellow", fg = "black" }
 "search.current" = { bg = "light_yellow", fg = "black" }

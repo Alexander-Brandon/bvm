@@ -369,7 +369,7 @@ impl Plugins {
         }
     }
 
-    fn enabled(&self, name: &str) -> Option<usize> {
+    pub(crate) fn enabled(&self, name: &str) -> Option<usize> {
         self.order.iter().copied().find(|i| self.entries[*i].spec.name == name)
     }
 
@@ -459,6 +459,9 @@ pub fn check_specs(specs: &[&PluginSpec]) -> Vec<String> {
             }
             for c in a.commands.iter().filter(|c| b.commands.contains(c)) {
                 errors.push(format!("{} and {} both define :{c}", b.name, a.name));
+            }
+            for (f, _) in a.formats.iter().filter(|(f, _)| b.formats.iter().any(|(o, _)| o == f)) {
+                errors.push(format!("{} and {} both have a format called {f:?}", b.name, a.name));
             }
             for (t, _) in a.themes.iter().filter(|(t, _)| b.themes.iter().any(|(o, _)| o == t)) {
                 errors.push(format!("{} and {} both have a theme called {t:?}", b.name, a.name));
@@ -875,7 +878,7 @@ impl Host for PluginHost<'_> {
 
 impl Editor {
     /// Calls plugin `i`, creating it first if needed. Reports why it can't run.
-    fn call_plugin(&mut self, i: usize, f: impl FnOnce(&mut dyn Plugin, &mut dyn Host)) {
+    pub(crate) fn call_plugin(&mut self, i: usize, f: impl FnOnce(&mut dyn Plugin, &mut dyn Host)) {
         let Some(e) = self.plugins.entries.get_mut(i).filter(|e| e.enabled) else {
             return;
         };

@@ -35,6 +35,8 @@ enum Msg {
     Lsp(crate::lsp::Incoming),
     /// What the control panel's search or `find.grep` found.
     Search(crate::search::Found),
+    /// What the model that `[predict]` names answered.
+    Predict(crate::predict::Incoming),
     /// What git said about the files.
     Git(Box<crate::git_view::Answer>),
     /// The program in the terminal or the agent's pane printed something, or ended.
@@ -169,6 +171,10 @@ pub fn run(plugins: &[&'static PluginSpec]) {
     editor
         .finds
         .set_notify(std::sync::Arc::new(move |f| drop(search_tx.send(Msg::Search(f)))));
+    let predict_tx = tx.clone();
+    editor
+        .predict
+        .set_notify(std::sync::Arc::new(move |m| drop(predict_tx.send(Msg::Predict(m)))));
     let git_tx = tx.clone();
     editor
         .git_view
@@ -201,6 +207,7 @@ pub fn run(plugins: &[&'static PluginSpec]) {
     ratatui::restore();
     editor.lsp.shutdown_all();
     editor.finds.stop();
+    editor.predict.stop();
     editor.ide.grep.stop();
     editor.shell.stop();
     editor.agent.stop();
@@ -505,6 +512,7 @@ fn main_loop(
                 Msg::Term(_) => {} // resize: the next draw picks up the new size
                 Msg::Lsp(m) => ed.handle_lsp(m),
                 Msg::Search(found) => ed.search_found(found),
+                Msg::Predict(m) => ed.prediction_arrived(m),
                 Msg::Git(answer) => ed.git_answered(*answer),
                 Msg::Plugin(i, v) => ed.plugin_message(i, v),
                 Msg::Rebuilt => {
@@ -530,6 +538,7 @@ fn main_loop(
         ed.terminal_tick();
         // One didChange per batch of keys, not one per key.
         ed.lsp_sync();
+        ed.predict_tick();
         ed.plugin_tick();
         ed.sync_filetree();
         ed.git_tick();

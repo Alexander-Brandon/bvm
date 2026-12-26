@@ -43,6 +43,7 @@ pub mod picker;
 pub mod plugin_view;
 pub mod plugins;
 pub mod pointer;
+pub mod predict;
 pub mod problems;
 mod pty;
 pub mod regex;

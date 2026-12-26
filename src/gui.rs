@@ -366,6 +366,9 @@ impl Editor {
     pub(crate) fn gui_key(&mut self, c: char) {
         self.settle_style();
         self.message = None;
+        if c == keys::S_TAB && !self.fanning() && self.take_prediction() {
+            return;
+        }
         if self.gui_completion_key(c) || self.gui_command(c) || self.gui_move(c) {
             return;
         }

@@ -39,6 +39,7 @@ cursorline = { bg = "haze" }
 linenr = "mist"
 "linenr.current" = { fg = "lilac", bold = true }
 nontext = "mist"
+prediction = "smoke"         # what a model says could come next
 selection = { bg = "slate" }
 "cursor.other" = { bg = "frost", fg = "night" }
 search = { bg = "search_bg", fg = "snow" }

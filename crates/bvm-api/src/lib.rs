@@ -7,6 +7,8 @@
 //!
 //! Positions are 0-based lines and char columns throughout.
 
+pub mod predict;
+
 use std::any::Any;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -58,6 +60,8 @@ pub struct PluginSpec {
     /// They are there to choose while the plugin is on. A file of that name in the
     /// user's themes folder wins.
     pub themes: &'static [(&'static str, &'static str)],
+    /// Formats of model servers, by name, for `format` in config.toml's `[predict]`.
+    pub formats: &'static [(&'static str, predict::Format)],
 }
 
 /// A plugin's page in the control panel, and its icon in the dock.
@@ -117,6 +121,7 @@ impl PluginSpec {
         page: None,
         gutter: false,
         themes: &[],
+        formats: &[],
     };
 }
 
@@ -201,6 +206,11 @@ pub trait Plugin {
     /// or turns it off, which is when to end what it started.
     fn busy(&self) -> Option<String> {
         None
+    }
+    /// Predicts the text between the request's two, with `plugin` in config.toml's
+    /// `[predict]` naming this one. Takes the time it needs on a thread of its own.
+    fn predict(&mut self, ask: &predict::Request, answer: predict::Answer) {
+        let _ = (ask, answer);
     }
     /// The rows of the spec's page. Called every frame it is shown, so it must be cheap.
     fn page(&self) -> Vec<Row> {
@@ -640,6 +650,11 @@ pub fn check_spec(spec: &PluginSpec) -> Vec<String> {
         }
         if spec.objects[..i].contains(c) {
             errors.push(format!("{n}: text object {c:?} is listed twice"));
+        }
+    }
+    for (i, (f, _)) in spec.formats.iter().enumerate() {
+        if f.is_empty() || spec.formats[..i].iter().any(|(o, _)| o == f) {
+            errors.push(format!("{n}: format {f:?} has no name, or one that is listed twice"));
         }
     }
     for (i, (t, _)) in spec.themes.iter().enumerate() {
