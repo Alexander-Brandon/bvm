@@ -1,11 +1,12 @@
 [package]
 name = "mmte"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.86"
 description = "A batteries loaded terminal IDE"
 license = "MIT"
-repository = "https://github.com/Alexander-Brandon/bvm"
+repository = "https://github.com/Alexander-Brandon/mmte"
+readme = "README.md"
 
 [dependencies]
 # ratatui without its widgets: mmte draws its own. crossterm is reached through the

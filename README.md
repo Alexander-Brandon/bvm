@@ -6,14 +6,24 @@ MMTE is a terminal IDE written in Rust. Edit with Vim motions or mouse and keybo
 
 ## Install
 
-From the repository root with Rust 1.86 or newer and Make installed, run
+With Rust 1.86 or newer, install [MMTE from crates.io](https://crates.io/crates/mmte)
 
 ```sh
-make install
+cargo install mmte --locked
 mmte path/to/file
 ```
 
-The Cargo equivalent is `cargo install --path . --locked --profile local`. Make sure Cargo’s binary directory (usually `~/.cargo/bin`) is on your `PATH`. To try the checkout without installing it, run `make run ARGS=README.md`.
+Make sure Cargo’s binary directory (usually `~/.cargo/bin`) is on your `PATH`. Run the same install command again to update to a newer release.
+
+To build from source instead, clone the repository and run `make install`
+
+```sh
+git clone https://github.com/Alexander-Brandon/mmte.git
+cd mmte
+make install
+```
+
+The Cargo equivalent is `cargo install --path . --locked --profile local`. To try the checkout without installing it, run `make run ARGS=README.md`.
 
 Git powers project search and version control. For syntax highlighting, list your languages in [config.toml](runtime/config.toml) and run `mmte grammar sync` with a C compiler installed. Run `mmte health` to check your setup.
 
