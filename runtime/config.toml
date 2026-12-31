@@ -24,8 +24,8 @@ theme = "default"            # or "terminal", which uses your terminal's colours
 # <leader>P shows which you have and which are in effect.
 # plugins = ["changes"]
 
-# Language servers: the bvm-lspconfig plugin sets up the usual one for each language, and
-# https://github.com/Alexander-Brandon/bvm-lspconfig says how to add it. Without it, name
+# Language servers: the mmte-lsp-config plugin sets up the usual one for each language, and
+# https://github.com/Alexander-Brandon/mmte-lsp-config says how to add it. Without it, name
 # them in languages.toml here. That file also has a server's settings, and comes first.
 
 # Folders searched before PATH for language servers and formatters.

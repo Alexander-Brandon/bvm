@@ -64,7 +64,7 @@ Press Space `fg` in Normal mode to find `scroll_margin` with Live Grep. The demo
 
 ## Language servers
 
-Add the [bvm-lspconfig](https://github.com/Alexander-Brandon/bvm-lspconfig) plugin and MMTE starts the usual server for each language, like nvim-lspconfig does for Neovim. Its README has the steps. To install the servers themselves, we recommend [mason.nvim](https://github.com/mason-org/mason.nvim).
+Add the [mmte-lsp-config](https://github.com/Alexander-Brandon/mmte-lsp-config) plugin and MMTE starts the usual server for each language, like nvim-lspconfig does for Neovim. Its README has the steps. With it, `:LspInstall` installs the usual server for the current file.
 
 Without the plugin, or for another server, name it in [languages.toml](examples/config/languages.toml), which always comes first. `:lsp` says what is running.
 
@@ -80,7 +80,7 @@ The bundled plugins are `changes` and `debug`. Enable either in the top-level `p
 
 [Plugin examples](src/plugins) · [Plugin API](src/api/mod.rs)
 
-A plugin depends on `mmte = { git = "https://github.com/Alexander-Brandon/bvm" }` and uses `mmte::api`. Sync builds it against your copy of MMTE. Plugins that depend on the older `bvm-api` package still work.
+A plugin depends on [`mmte`](https://crates.io/crates/mmte) from crates.io and uses `mmte::api`. Sync builds it against your copy of MMTE. Plugins that depend on `mmte = { git = "https://github.com/Alexander-Brandon/bvm" }`, or on the older `bvm-api` package there, still work.
 
 ## Development
 

@@ -1,4 +1,4 @@
-# With the bvm-lspconfig plugin, the usual servers need no entry here (see README.md).
+# With the mmte-lsp-config plugin, the usual servers need no entry here (see README.md).
 #
 # Per-language settings. Entries named like a built-in language (see
 # `mmte grammar list`) change only the keys they set; other names add a language.
