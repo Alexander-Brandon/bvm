@@ -83,11 +83,11 @@ fn click(ed: &mut Editor, x: u16, y: u16) {
 fn the_page_lists_changes_and_commits() {
     let (mut ed, dir) = start("page");
     ed.run_action(Action::Named("git.toggle"));
-    assert_eq!(panel(&mut ed)[..2], ["Git ? keys", "Looking…"]);
+    assert_eq!(panel(&mut ed)[..2], ["Git + Add ? keys", "Looking…"]);
     looked(&mut ed, &dir.0, STATUS);
     let rows = panel(&mut ed);
     let want = [
-        "Git ? keys",
+        "Git + Add ? keys",
         "Branch: main ↑1",
         "Staged -",
         "M one.txt src -",
@@ -103,7 +103,7 @@ fn the_page_lists_changes_and_commits() {
     ed.type_keys("G");
     ed.type_keys("kk");
     looked(&mut ed, &dir.0, "# branch.head main\0? new.txt\0");
-    let want = ["Git ? keys", "Branch: main", "Changes +", "? new.txt +"];
+    let want = ["Git + Add ? keys", "Branch: main", "Changes +", "? new.txt +"];
     assert_eq!(panel(&mut ed)[..4], want);
     ed.type_keys("<CR>");
     assert_eq!(ed.doc.path.as_deref().unwrap().file_name().unwrap(), "new.txt");
@@ -931,4 +931,86 @@ fn a_heading_in_the_box_closes_it() {
     ed.type_keys("g<CR><Esc>");
     read_group(&mut ed, true, &[("a.txt", "one")]);
     assert!(!has(&mut ed, "old │ one"));
+}
+
+#[test]
+fn adding_and_switching_repositories_by_mouse_and_keyboard() {
+    let (mut ed, dir) = start("switch");
+    let first = dir.0.join("alpha");
+    let second = dir.0.join("beta project");
+    fs::create_dir_all(first.join(".git")).unwrap();
+    fs::create_dir_all(&second).unwrap();
+    // A linked worktree has a file here instead of a directory.
+    fs::write(second.join(".git"), "gitdir: elsewhere").unwrap();
+    ed.run_ex("Git");
+    looked(&mut ed, &first, STATUS);
+    draw(&mut ed);
+    click(&mut ed, 58, 0);
+    ed.type_keys(&format!("{}<CR>", second.display()));
+    assert!(ed.git_view.status().is_none());
+    // A look that started before the switch must not redirect an action.
+    looked(&mut ed, &first, STATUS);
+    assert!(ed.git_view.status().is_none());
+    looked(&mut ed, &second, "# branch.head work\0? main.rs\0");
+    let rows = panel(&mut ed);
+    assert!(rows[0].starts_with("Git · beta project"), "{rows:?}");
+    assert!(rows[2].starts_with("○ alpha"));
+    assert!(rows[3].starts_with("● beta project"));
+    assert_eq!(rows[4], "+ Add repository…");
+    ed.type_keys("ga");
+    assert!(ed.git_view.wanted.is_none());
+    click(&mut ed, 60, 2);
+    assert!(ed.git_view.status().is_none());
+    looked(&mut ed, &first, STATUS);
+    assert!(panel(&mut ed)[2].starts_with("● alpha"));
+    ed.type_keys("gj<CR>");
+    looked(&mut ed, &second, "# branch.head work\0? main.rs\0");
+    ed.type_keys("a");
+    let Some(Do::Stage(files)) = ed.git_view.wanted.take() else {
+        panic!("expected stage")
+    };
+    assert_eq!(files[0].path, "main.rs");
+    ed.run_ex(&format!("Git {}", second.display()));
+    assert_eq!(panel(&mut ed)[4], "+ Add repository…");
+    ed.run_ex(&format!("Git {}", dir.0.display()));
+    assert_eq!(ed.git_view.status().unwrap().root, second);
+}
+
+#[test]
+fn git_confirmations_belong_to_the_original_repository() {
+    let (mut discard, a) = page("discard-switch");
+    discard.type_keys("Gkkd<Down>");
+    let (mut squash, b) = three_commits("squash-switch");
+    squash.type_keys("GS<Down>");
+    let (mut push, c) = branch("push-switch", "# branch.upstream origin/main\0# branch.ab +1 -2\0", &[]);
+    push.type_keys("P<Down><Down>");
+    for (mut ed, dir) in [(discard, a), (squash, b), (push, c)] {
+        assert!(ed.ide.menu.is_some());
+        looked(&mut ed, &dir.0.join("other"), STATUS);
+        ed.type_keys("<CR>");
+        assert!(ed.git_view.wanted.is_none());
+        assert!(message(&ed).contains("repository changed"), "{}", message(&ed));
+    }
+}
+
+#[test]
+fn git_commands_reject_a_different_worktree_even_with_the_same_commits() {
+    for (i, keys) in ["cnew", "A amended", "Gr rewritten", "swork", ":Commit typed"]
+        .iter()
+        .enumerate()
+    {
+        let (mut ed, dir) = three_commits(&format!("command-switch-{i}"));
+        ed.type_keys(keys);
+        assert!(matches!(ed.mode, mmte::editor::Mode::CmdLine { .. }), "{keys}");
+        let folder = dir.0.join("other");
+        let mut status = ed.git_view.status().unwrap().clone();
+        status.root = folder.clone();
+        ed.git_answered(Answer::Looked(Looked {
+            folder,
+            result: Ok(status),
+        }));
+        ed.type_keys("<CR>");
+        assert!(ed.git_view.wanted.is_none(), "{keys}");
+        assert!(message(&ed).contains("repository changed"), "{keys}: {}", message(&ed));
+    }
 }

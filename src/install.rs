@@ -459,26 +459,31 @@ pub fn health(cfg: &Config) -> i32 {
         };
         // Servers are started to check they run; formatters only looked for,
         // since not all of them take --version (`zig fmt`).
-        let tool = |c: &Option<crate::languages::Command>, run: bool| match c {
+        let tool = |c: &Option<crate::languages::Command>, dirs: &[PathBuf], probe: Option<&[&str]>| match c {
             None => "-".to_string(),
-            Some(c) => match crate::languages::find_program(&c.command, &cfg.tool_path) {
-                Some(p) if run && crate::languages::check_runs(&p).is_err() => {
-                    let e = crate::languages::check_runs(&p).err().unwrap_or_default();
-                    problems
-                        .borrow_mut()
-                        .push(format!("{}: {} won't run: {e}", l.name, p.display()));
-                    format!("{} (broken, see below)", c.command)
+            Some(c) => match crate::languages::find_program(&c.command, dirs) {
+                Some(p) => {
+                    let label = p.file_name().unwrap_or(p.as_os_str()).to_string_lossy();
+                    match probe.map(|args| crate::languages::check_runs(&p, args)) {
+                        None => format!("{label} (found, not probed)"),
+                        Some(Ok(true)) => format!("{label} (probe passed)"),
+                        Some(Ok(false)) => format!("{label} (starts, no answer yet)"),
+                        Some(Err(e)) => {
+                            problems
+                                .borrow_mut()
+                                .push(format!("{}: {} won't run: {e}", l.name, p.display()));
+                            format!("{label} (broken, see below)")
+                        }
+                    }
                 }
-                Some(p) if p.parent().is_some_and(|d| cfg.tool_path.iter().any(|t| t == d)) => {
-                    format!("{} (tool_path)", c.command)
-                }
-                Some(_) => format!("{} (found)", c.command),
                 None => format!("{} (missing)", c.command),
             },
         };
         let server = match l.server_in(&cfg.tool_path) {
-            // Many of those offered have no --version, and fail when asked.
-            Some((c, _)) => tool(&Some(c.clone()), l.server.is_some()),
+            Some((c, _)) => {
+                let probe = l.health_args_for(&c, &cfg.tool_path);
+                tool(&Some(c), &cfg.tool_path, probe)
+            }
             None if !l.offered.is_empty() => "not installed".to_string(),
             None => "-".to_string(),
         };
@@ -487,7 +492,7 @@ pub fn health(cfg: &Config) -> i32 {
             l.name,
             grammar,
             server,
-            tool(&l.formatter, false)
+            tool(&l.formatter, &l.formatter_dirs(&cfg.tool_path), None)
         );
     }
     if want.is_empty() {

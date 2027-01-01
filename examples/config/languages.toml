@@ -4,6 +4,8 @@
 # `mmte grammar list`) change only the keys they set; other names add a language.
 # A server is started for the first file of its language in each project (the
 # folder holding one of `roots`); `mmte health` checks each one runs.
+# Initialize must finish in 30 seconds. For unusually slow startups add
+# initialize_timeout_ms = 60000 to the language entry (range: 1..3600000 ms).
 # `{file}` in a formatter's args becomes the file's path.
 
 [[language]]
@@ -39,3 +41,18 @@ formatter = { command = "zig", args = ["fmt", "--stdin"] }
 # rev = "<40-character commit>"
 # extensions = ["nix"]
 # highlights = ["queries/highlights.scm"]
+
+# LSP language identity is independent of highlighting. JSONC, tsconfig.*.json,
+# jsconfig.*.json and common .vscode config files are detected automatically.
+# Override specific filenames without disabling strict JSON diagnostics:
+# [[language]]
+# name = "json"
+# lsp_ids = { "custom-config.json" = "jsonc", "tsconfig.json" = "json" }
+# To override the default protocol ID for an entire language, use lsp_id.
+#
+# Zsh uses the Bash grammar for highlighting, but the Bash language server does
+# not reliably understand Zsh. It is disabled even when a Bash server is configured.
+# To explicitly opt into partial support (which may produce false diagnostics):
+# [[language]]
+# name = "bash"
+# lsp_zsh = true

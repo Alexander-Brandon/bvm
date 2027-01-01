@@ -34,6 +34,10 @@ pub enum Incoming {
     Exited {
         server: usize,
     },
+    /// The initialization deadline expired. Ignore if the server is now ready or gone.
+    InitializeTimeout {
+        server: usize,
+    },
 }
 
 /// Delivers messages from reader threads; the main loop wakes on each.
@@ -118,6 +122,8 @@ pub enum Event {
         language: String,
         /// It never finished starting.
         early: bool,
+        /// A client-side reason, such as the initialize deadline.
+        reason: Option<String>,
         /// The ids of the documents that were open on it.
         docs: Vec<u64>,
     },
@@ -129,12 +135,15 @@ pub struct Server {
     pub name: String,
     pub language: String,
     /// What it was started with.
-    command: crate::languages::Command,
+    pub(crate) command: crate::languages::Command,
     pub root: PathBuf,
     pub encoding: PosEncoding,
     /// `capabilities` from the `initialize` reply.
     pub caps: Value,
     pub ready: bool,
+    initialize_timeout: Duration,
+    /// Dropped at readiness or exit, so the timer does not outlive the handshake.
+    initialize_timer: Option<Sender<()>>,
     /// Messages written before `initialize` finished, sent once it does.
     queued: Vec<Value>,
     out: Sender<Vec<u8>>,
@@ -254,12 +263,26 @@ pub struct Client {
     /// Indexed by server id; `None` once a server exits.
     pub servers: Vec<Option<Server>>,
     notify: Option<Notify>,
-    /// Where server stderr goes: `<log_dir>/<language>.log`.
+    /// Where server stderr goes: `<log_dir>/<language>.log`. When another server takes over
+    /// from one that failed to start, that one's is kept as `<language>-<server>.log`.
     pub log_dir: Option<PathBuf>,
     pub tool_path: Vec<PathBuf>,
-    /// (language, root) pairs whose server failed to start, so it isn't retried
+    pub trust: crate::trust::WorkspaceTrust,
+    /// The one selected server per document, including servers still initializing.
+    pub(crate) owners: HashMap<u64, usize>,
+    /// Only documents reached through navigation may keep an outside provider.
+    pub(crate) dependencies: HashSet<u64>,
+    /// The command and root of the server that led to each of those. Kept when servers
+    /// stop, so that the file goes back to that project's.
+    pub(crate) origins: HashMap<u64, (crate::languages::Command, PathBuf)>,
+    pub(crate) wire_ids: HashMap<u64, String>,
+    /// The server whose answer is being followed to another file.
+    pub(crate) sent_by: Option<usize>,
+    /// The current file is in a folder that isn't there yet, so no server can run in it.
+    pub(crate) no_folder: bool,
+    /// (resolved command, root) pairs whose server failed to start, so it isn't retried
     /// on every keystroke. `:lsp restart` clears it.
-    failed: HashSet<(String, PathBuf)>,
+    failed: HashSet<(crate::languages::Command, PathBuf)>,
     /// Languages whose missing server was mentioned.
     pub hinted: HashSet<String>,
 }
@@ -285,26 +308,163 @@ impl Client {
     /// The server for a file of `lang`, started if needed. `Ok(None)` when the
     /// language has no server configured or the client is off.
     pub fn server_for(&mut self, lang: &Language, file: &Path) -> Result<Option<usize>, String> {
+        self.trust.reset_prompt();
+        self.no_folder = false;
         let Some(notify) = self.notify.clone() else {
             return Ok(None);
         };
-        let Some((cmd, roots)) = lang.server_in(&self.tool_path) else {
-            return Ok(None);
-        };
-        let root = find_root(file, roots);
+        // A new file in a folder that isn't there yet.
+        let no_folder = absolute(file).parent().is_some_and(|dir| !dir.is_dir());
+        let mut error = None;
+        for (cmd, roots) in lang.server_candidates(&self.tool_path) {
+            let root = find_root(file, roots);
+            if self.failed.contains(&(cmd.clone(), root.clone())) {
+                continue;
+            }
+            let scope = crate::trust::scope(&root);
+            // A project trusted already has its server now. Anything else waits for the
+            // file to be saved, when it is known what it belongs to.
+            if !root.is_dir() || no_folder && !self.trust.trusted(&scope) {
+                self.no_folder = true;
+                return Ok(None);
+            }
+            if !self.trust.allow(&scope) {
+                return Ok(None);
+            }
+            match self.run(lang, &cmd, root, notify.clone()) {
+                Ok(id) => return Ok(Some(id)),
+                Err(e) => error = Some(e),
+            }
+        }
+        error.map_or(Ok(None), Err)
+    }
+
+    /// The running server for `cmd` in `root`, or a new one. Its trust was checked.
+    fn run(
+        &mut self,
+        lang: &Language,
+        cmd: &crate::languages::Command,
+        root: PathBuf,
+        notify: Notify,
+    ) -> Result<usize, String> {
         // One server can be for several languages, such as C and C++.
         if let Some(s) = self.running().find(|s| s.command == *cmd && s.root == root) {
-            return Ok(Some(s.id));
+            return Ok(s.id);
         }
-        let key = (lang.name.clone(), root.clone());
-        if self.failed.contains(&key) {
-            return Ok(None);
-        }
+        let key = (cmd.clone(), root.clone());
         let started = self.start(lang, cmd, root, notify);
         if started.is_err() {
             self.failed.insert(key);
         }
-        started.map(Some)
+        started
+    }
+
+    /// Starts the server of a file in the background, if its project is trusted already.
+    /// Asks nothing, and leaves what is known of the current file alone.
+    pub(crate) fn start_trusted(&mut self, lang: &Language, file: &Path) {
+        let Some(notify) = self.notify.clone() else { return };
+        for (cmd, roots) in lang.server_candidates(&self.tool_path) {
+            let root = find_root(file, roots);
+            if self.failed.contains(&(cmd.clone(), root.clone())) {
+                continue;
+            }
+            if !root.is_dir() || !self.trust.trusted(&crate::trust::scope(&root)) {
+                return;
+            }
+            if self.run(lang, &cmd, root, notify.clone()).is_ok() {
+                return;
+            }
+        }
+    }
+
+    /// The server that led to the open dependency `doc`, started again if it was stopped
+    /// and its project is still trusted.
+    pub(crate) fn origin_server(&mut self, doc: u64, lang: &Language) -> Option<usize> {
+        let (cmd, root) = self.origins.get(&doc)?.clone();
+        let usable = lang.server_candidates(&self.tool_path).iter().any(|(c, _)| *c == cmd)
+            && !self.failed.contains(&(cmd.clone(), root.clone()))
+            && root.is_dir()
+            && self.trust.trusted(&crate::trust::scope(&root));
+        let notify = self.notify.clone().filter(|_| usable)?;
+        self.run(lang, &cmd, root, notify).ok()
+    }
+
+    /// The document can belong to a different repository than its provider.
+    pub(crate) fn document_scope(&self, lang: &Language, file: &Path, owner: Option<usize>) -> Option<PathBuf> {
+        let candidates = lang.server_candidates(&self.tool_path);
+        let provider = owner.and_then(|id| self.servers.get(id)?.as_ref());
+        let (_, roots) = provider
+            .and_then(|server| candidates.iter().find(|(cmd, _)| *cmd == server.command))
+            .or_else(|| candidates.first())?;
+        Some(crate::trust::scope(&find_root(file, roots)))
+    }
+
+    /// Existing server for the first usable candidate, without starting anything.
+    /// Used when reloading configuration for the background documents.
+    pub(crate) fn existing_for(&self, lang: &Language, file: &Path) -> Option<usize> {
+        for (cmd, roots) in lang.server_candidates(&self.tool_path) {
+            let root = find_root(file, roots);
+            if self.failed.contains(&(cmd.clone(), root.clone())) {
+                continue;
+            }
+            if !self.trust.trusted(&crate::trust::scope(&root)) {
+                return None;
+            }
+            return self
+                .running()
+                .find(|s| s.command == cmd && s.root == root)
+                .map(|s| s.id);
+        }
+        None
+    }
+
+    /// Whether `server`, which runs already, can take a file of `lang` from outside its
+    /// workspace: the source of a dependency. Nothing new is started for it then.
+    pub(crate) fn takes(&self, server: usize, lang: &Language) -> bool {
+        let candidates = lang.server_candidates(&self.tool_path);
+        self.running()
+            .any(|s| s.id == server && candidates.iter().any(|(cmd, _)| *cmd == s.command))
+    }
+
+    /// Whether `owner` has `file` as the source of a dependency: see [`Client::takes`].
+    pub(crate) fn library(&self, owner: usize, lang: &Language, file: &Path) -> bool {
+        let candidates = lang.server_candidates(&self.tool_path);
+        let root = candidates.first().map(|(_, roots)| find_root(file, roots));
+        root.is_some_and(|r| !self.trust.trusted(&crate::trust::scope(&r))) && self.takes(owner, lang)
+    }
+
+    /// A replaced provider is not allowed to keep running with no documents
+    /// assigned to it. Remove its slot before processing any late messages.
+    pub(crate) fn retire_if_unused(&mut self, id: usize) -> bool {
+        if self.owners.values().any(|owner| *owner == id) {
+            return false;
+        }
+        if let Some(mut server) = self.servers.get_mut(id).and_then(Option::take) {
+            if server.ready {
+                server.request("shutdown", Value::Null, Pending::Shutdown);
+                server.notify("exit", Value::Null);
+                // Let didClose and shutdown drain without blocking the editor.
+                thread::spawn(move || {
+                    let until = Instant::now() + Duration::from_millis(300);
+                    while Instant::now() < until {
+                        if !matches!(server.child.try_wait(), Ok(None)) {
+                            return;
+                        }
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    server.kill();
+                });
+            } else {
+                server.kill();
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Installers can make a previously broken executable usable.
+    pub fn retry_failed(&mut self) {
+        self.failed.clear();
     }
 
     fn start(
@@ -322,20 +482,36 @@ impl Client {
                 .map_or(Stdio::null(), Stdio::from),
             None => Stdio::null(),
         };
-        let mut child = Command::new(&program)
+        let mut process = Command::new(&program);
+        process
             .args(&cmd.args)
             .current_dir(&root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(stderr)
-            .spawn()
-            .map_err(|e| format!("{}: {e}", cmd.command))?;
+            .stderr(stderr);
+        // A wrapper can start another process that inherits stdin/stdout. On Unix,
+        // give the server its own group so a timeout ends both rather than leaving
+        // the pipe threads stuck on a child of the timed-out server.
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            process.process_group(0);
+        }
+        let mut child = process.spawn().map_err(|e| format!("{}: {e}", cmd.command))?;
         let id = self.servers.len();
         let stdin = child.stdin.take().expect("piped");
         let stdout = child.stdout.take().expect("piped");
         let (out, out_rx) = mpsc::channel::<Vec<u8>>();
         thread::spawn(move || write_loop(stdin, out_rx));
-        thread::spawn(move || read_loop(id, stdout, notify));
+        let reader_notify = notify.clone();
+        thread::spawn(move || read_loop(id, stdout, reader_notify));
+        let initialize_timeout = Duration::from_millis(lang.initialize_timeout_ms.unwrap_or(30_000));
+        let (initialize_timer, cancel) = mpsc::channel();
+        thread::spawn(move || {
+            if cancel.recv_timeout(initialize_timeout) == Err(mpsc::RecvTimeoutError::Timeout) {
+                notify(Incoming::InitializeTimeout { server: id });
+            }
+        });
 
         let settings = cmd
             .config
@@ -349,6 +525,8 @@ impl Client {
             encoding: PosEncoding::Utf16,
             caps: Value::Null,
             ready: false,
+            initialize_timeout,
+            initialize_timer: Some(initialize_timer),
             queued: Vec::new(),
             out,
             child,
@@ -379,22 +557,43 @@ impl Client {
         Ok(id)
     }
 
-    /// Handles one message from a reader thread. Returns what the editor must do.
+    /// Ends a failed server, removes its slot before returning an event, and caches
+    /// only startup failures. An initialization timer and reader can both report the
+    /// same exit; just the first one can remove the slot.
+    fn exit_server(&mut self, server: usize, reason: Option<String>) -> Vec<Event> {
+        let Some(mut s) = self.servers.get_mut(server).and_then(Option::take) else {
+            return Vec::new();
+        };
+        s.initialize_timer.take();
+        // EOF can mean the child closed stdout without exiting. On Unix kill the
+        // group before reaping the leader, so its PID cannot have been reused.
+        s.kill();
+        // One that worked before it stopped may again, for the next file.
+        if !s.ready {
+            self.failed.insert((s.command.clone(), s.root.clone()));
+        }
+        vec![Event::Exited {
+            server,
+            name: s.name,
+            language: s.language,
+            early: !s.ready,
+            reason,
+            docs: s.open.values().map(|(id, _)| *id).collect(),
+        }]
+    }
+
+    /// Handles one message from a reader thread or the initialization deadline.
+    /// Returns what the editor must do.
     pub fn receive(&mut self, incoming: Incoming) -> Vec<Event> {
         let (id, msg) = match incoming {
             Incoming::Message { server, msg } => (server, msg),
-            Incoming::Exited { server } => {
-                let Some(mut s) = self.servers.get_mut(server).and_then(Option::take) else {
+            Incoming::Exited { server } => return self.exit_server(server, None),
+            Incoming::InitializeTimeout { server } => {
+                let Some(s) = self.get(server).filter(|s| !s.ready) else {
                     return Vec::new();
                 };
-                let _ = s.child.try_wait();
-                return vec![Event::Exited {
-                    server,
-                    name: s.name,
-                    language: s.language,
-                    early: !s.ready,
-                    docs: s.open.values().map(|(id, _)| *id).collect(),
-                }];
+                let reason = format!("initialize timed out after {} ms", s.initialize_timeout.as_millis());
+                return self.exit_server(server, Some(reason));
             }
         };
         let Some(server) = self.get(id) else { return Vec::new() };
@@ -412,7 +611,10 @@ impl Client {
                     None => Ok(msg.get("result").cloned().unwrap_or(Value::Null)),
                 };
                 if pending == Pending::Initialize {
-                    return server.initialized(result);
+                    return match result {
+                        Ok(result) => server.initialized(result),
+                        Err(error) => self.exit_server(id, Some(format!("initialize failed: {error}"))),
+                    };
                 }
                 vec![Event::Reply {
                     server: id,
@@ -521,6 +723,9 @@ impl Client {
     /// stay empty rather than being reused, so a late message from an old
     /// server can't be taken for a new one's.
     pub fn shutdown_all(&mut self) {
+        self.owners.clear();
+        self.dependencies.clear();
+        self.wire_ids.clear();
         let mut stopping: Vec<Server> = self.servers.iter_mut().filter_map(Option::take).collect();
         for s in &mut stopping {
             if s.ready {
@@ -534,8 +739,7 @@ impl Client {
                 thread::sleep(Duration::from_millis(10));
             }
             if matches!(s.child.try_wait(), Ok(None)) {
-                let _ = s.child.kill();
-                let _ = s.child.wait();
+                s.kill();
             }
         }
     }
@@ -562,17 +766,20 @@ impl Client {
 }
 
 impl Server {
-    fn initialized(&mut self, result: Result<Value, String>) -> Vec<Event> {
-        let result = match result {
-            Ok(r) => r,
-            Err(e) => {
-                let _ = self.child.kill();
-                return vec![Event::Message {
-                    error: true,
-                    text: format!("{} failed to start: {e}", self.name),
-                }];
-            }
-        };
+    fn kill(&mut self) {
+        // SAFETY (Unix): start created this process group and this Child owns its
+        // still-unreaped leader. The negative PID targets only that group.
+        #[cfg(unix)]
+        unsafe {
+            libc::kill(-(self.child.id() as i32), libc::SIGKILL);
+        }
+        // Also kill the child directly if the group signal failed.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+
+    fn initialized(&mut self, result: Value) -> Vec<Event> {
+        self.initialize_timer.take();
         self.caps = result.get("capabilities").cloned().unwrap_or(Value::Null);
         self.encoding = match self.caps.get("positionEncoding").and_then(Value::as_str) {
             Some("utf-8") => PosEncoding::Utf8,
@@ -717,19 +924,30 @@ pub fn read_message(r: &mut impl BufRead) -> std::io::Result<Option<Value>> {
 }
 
 /// The project folder for a file: the nearest folder above it holding one of
-/// `markers`, else the nearest holding `.git`, else the file's own folder.
+/// `markers`, else the nearest holding `.git`, else the file's own folder. The home folder
+/// is one only for the files directly in it: a stray `package.json` or a repository for
+/// dotfiles there would make everything in it one project.
 pub fn find_root(file: &Path, markers: &[String]) -> PathBuf {
-    let file = std::fs::canonicalize(file).unwrap_or_else(|_| absolute(file));
+    let file = real_file_path(file);
     let dir = file.parent().map_or_else(|| PathBuf::from("/"), Path::to_path_buf);
-    let up = |names: &[&str]| {
-        dir.ancestors()
-            .find(|d| names.iter().any(|m| d.join(m).exists()))
-            .map(Path::to_path_buf)
-    };
-    let markers: Vec<&str> = markers.iter().map(String::as_str).collect();
-    // The outermost Cargo.toml would be the workspace, but servers find that
-    // themselves from the innermost one.
-    up(&markers).or_else(|| up(&[".git"])).unwrap_or(dir)
+    let repo = crate::trust::repository(&dir);
+    root_in(&dir, markers, repo.as_deref(), crate::trust::home().as_deref())
+}
+
+fn root_in(dir: &Path, markers: &[String], repo: Option<&Path>, home: Option<&Path>) -> PathBuf {
+    // Language project markers take priority only inside the nearest repository.
+    // Never let a marker in an outer repository make an inner repo inherit trust.
+    let root = dir
+        .ancestors()
+        .take_while(|d| match repo {
+            Some(r) => d.starts_with(r),
+            None => !home.is_some_and(|h| h.starts_with(d)),
+        })
+        .find(|d| markers.iter().any(|m| d.join(m).exists()))
+        .map(Path::to_path_buf)
+        .or_else(|| repo.map(Path::to_path_buf))
+        .unwrap_or_else(|| dir.to_path_buf());
+    root.canonicalize().unwrap_or(root)
 }
 
 fn absolute(p: &Path) -> PathBuf {
@@ -742,9 +960,27 @@ fn absolute(p: &Path) -> PathBuf {
     }
 }
 
+/// Resolves as much of a new file's path as exists. Otherwise opening a not-yet-saved
+/// file through a symlink could borrow the lexical repository's trust and change
+/// its LSP URI at the first save.
+fn real_file_path(path: &Path) -> PathBuf {
+    let path = absolute(path);
+    let real = path.ancestors().find_map(|dir| {
+        let real = dir.canonicalize().ok()?;
+        let rest = path.strip_prefix(dir).ok()?;
+        // Joining an empty path would add a slash.
+        Some(if rest.as_os_str().is_empty() {
+            real
+        } else {
+            real.join(rest)
+        })
+    });
+    real.unwrap_or(path)
+}
+
 /// `file://` URI of a path, with everything outside the unreserved set escaped.
 pub fn path_to_uri(path: &Path) -> String {
-    let path = std::fs::canonicalize(path).unwrap_or_else(|_| absolute(path));
+    let path = real_file_path(path);
     let mut out = String::from("file://");
     for b in path.to_string_lossy().bytes() {
         match b {
@@ -1031,6 +1267,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_home_folder_is_not_a_project() {
+        let home = std::env::temp_dir().join(format!("mmte-root-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        for d in ["docs", "app/src", "repo/.git", "repo/src"] {
+            std::fs::create_dir_all(home.join(d)).unwrap();
+        }
+        let home = home.canonicalize().unwrap();
+        for d in ["", "app", "repo"] {
+            std::fs::write(home.join(d).join("package.json"), "{}").unwrap();
+        }
+        let markers = ["package.json".to_string()];
+        let root = |d: &str, repo: Option<&Path>| root_in(&home.join(d), &markers, repo, Some(&home));
+        assert_eq!(root("docs", None), home.join("docs"));
+        assert_eq!(root("app/src", None), home.join("app"));
+        assert_eq!(root("repo/src", Some(&home.join("repo"))), home.join("repo"));
+        // For a file directly in it there is nothing else.
+        assert_eq!(root("", None).components().count(), home.components().count());
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
     fn framing() {
         let a = r#"{"jsonrpc":"2.0","id":1,"result":null}"#;
         let b = r#"{"jsonrpc":"2.0","method":"x","params":{"s":"é"}}"#;
@@ -1077,8 +1334,10 @@ mod tests {
     fn uris() {
         let p = Path::new("/tmp/a b/ü#.rs");
         let u = path_to_uri(p);
-        assert_eq!(u, "file:///tmp/a%20b/%C3%BC%23.rs");
-        assert_eq!(uri_to_path(&u).unwrap(), p);
+        // On macOS /tmp is a symlink to /private/tmp.
+        let tmp = Path::new("/tmp").canonicalize().unwrap();
+        assert_eq!(u, format!("file://{}/a%20b/%C3%BC%23.rs", tmp.display()));
+        assert_eq!(uri_to_path(&u).unwrap(), tmp.join("a b/ü#.rs"));
         assert_eq!(uri_to_path("file:///x%2"), Some(PathBuf::from("/x%2")));
     }
 

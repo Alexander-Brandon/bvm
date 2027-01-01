@@ -14,6 +14,7 @@ pub struct FakeHost {
     pub mode: Mode,
     pub path: Option<PathBuf>,
     pub language: Option<String>,
+    pub configured_language_server: Option<String>,
     /// How many [`Host::edit`] calls changed something.
     pub undo_steps: usize,
     pub messages: Vec<String>,
@@ -31,6 +32,7 @@ pub struct FakeHost {
     pub opened: Vec<(PathBuf, usize, usize)>,
     /// Programs run with [`Host::terminal`], each as process 1, 2 and so on.
     pub programs: Vec<Program>,
+    pub lsp_refreshes: usize,
     /// Texts shown beside the pointer.
     pub hovers: Vec<String>,
     /// The plugin's page is shown.
@@ -48,6 +50,7 @@ impl FakeHost {
             mode: Mode::Normal,
             path: None,
             language: None,
+            configured_language_server: None,
             undo_steps: 0,
             messages: Vec::new(),
             errors: Vec::new(),
@@ -60,6 +63,7 @@ impl FakeHost {
             virtual_text: Vec::new(),
             opened: Vec::new(),
             programs: Vec::new(),
+            lsp_refreshes: 0,
             hovers: Vec::new(),
             page: false,
             sent: Arc::default(),
@@ -117,6 +121,9 @@ impl Host for FakeHost {
     fn language(&self) -> Option<&str> {
         self.language.as_deref()
     }
+    fn configured_language_server(&self) -> Option<&str> {
+        self.configured_language_server.as_deref()
+    }
     fn edit(&mut self, f: &mut dyn FnMut(&mut dyn Edit)) {
         let mut e = FakeEdit {
             lines: &mut self.lines,
@@ -146,6 +153,10 @@ impl Host for FakeHost {
         self.programs.push(program);
         Ok(self.programs.len() as u32)
     }
+    fn refresh_lsp(&mut self) {
+        self.lsp_refreshes += 1;
+    }
+
     fn hover(&mut self, text: &str) {
         self.hovers.push(text.to_string());
     }

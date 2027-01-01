@@ -114,6 +114,7 @@ pub(crate) struct InsertSession {
 /// Where the command line came from, so Enter knows what to do with it.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct CmdLineCtx {
+    git_target: Option<crate::git_view::GitTarget>,
     pub op: Option<Cmd>,
     pub count: Option<usize>,
     pub visual: Option<VisualKind>,
@@ -214,6 +215,7 @@ pub struct Editor {
     /// The control panel's search, and whether its selected result was opened.
     pub finds: crate::search::SearchView,
     pub shell: crate::shell::Shell,
+    pub(crate) finished_programs: Vec<(usize, u32, i32)>,
     pub agent: crate::agents::Agents,
     pub(crate) finds_opened: bool,
     /// The control panel's plugins page.
@@ -375,6 +377,7 @@ impl Editor {
             copied_line: None,
             finds: Default::default(),
             shell: Default::default(),
+            finished_programs: Vec::new(),
             agent: Default::default(),
             finds_opened: false,
             plugin_view: Default::default(),
@@ -449,12 +452,20 @@ impl Editor {
         if self.plugin_view.open {
             self.plugins.inspect();
         }
+        let first = self.runtime.is_none();
         self.runtime = Some(Rc::new(Runtime::new(cfg.languages.clone(), cfg.dir.clone())));
         self.windows.detach_all();
         if !self.config_opts.undofile {
             self.undo_dir = None;
         }
-        self.attach_language();
+        let mut untrusted = None;
+        if first {
+            self.attach_language();
+        } else {
+            self.attach_syntax();
+            untrusted = self.lsp_attach_quietly();
+        }
+        self.lsp_reconcile_parked();
         if let Some(first) = cfg.errors.first() {
             let more = match cfg.errors.len() {
                 1 => String::new(),
@@ -471,6 +482,12 @@ impl Editor {
                     n => format!(" (and {} more: run mmte plugin check)", n - 1),
                 };
                 self.info(format!("warning: {first}{more}"));
+            }
+        }
+        // It won't be asked about again, so nothing above may hide it.
+        if let (Some(hint), Some(m)) = (untrusted, self.message.as_mut()) {
+            if !m.text.contains(&hint) {
+                m.text = format!("{hint}; {}", m.text);
             }
         }
     }
@@ -570,6 +587,7 @@ impl Editor {
     pub fn set_state_dir(&mut self, dir: Option<PathBuf>) {
         self.undo_dir = dir.as_ref().map(|d| d.join("undo"));
         self.lsp.log_dir = dir.as_ref().map(|d| d.join("lsp"));
+        self.lsp.trust.set_dir(dir.as_ref().map(|d| d.join("lsp-trust")));
         self.plugins.log_dir = dir.as_ref().map(|d| d.join("plugins"));
         self.state_dir = dir;
         self.load_global_marks();
@@ -752,6 +770,21 @@ impl Editor {
             return;
         }
         use ratatui_crossterm::crossterm::event::{KeyCode, KeyModifiers};
+        if self.lsp.trust.pending.is_some() {
+            // Nothing that ordinary typing could hit says yes.
+            let plain = key.kind == KeyEventKind::Press && key.modifiers.is_empty();
+            match key.code {
+                KeyCode::Char('n') | KeyCode::Esc if plain => self.answer_workspace_trust(false),
+                // A queued key must neither change nor accept a choice before the first full frame.
+                _ if !self.lsp.trust.presented => {}
+                KeyCode::BackTab if key.kind == KeyEventKind::Press => self.lsp.trust.yes ^= true,
+                KeyCode::Tab | KeyCode::Left | KeyCode::Right if plain => self.lsp.trust.yes ^= true,
+                KeyCode::Enter if plain => self.answer_workspace_trust(self.lsp.trust.yes),
+                _ => {}
+            }
+            self.redraw = true;
+            return;
+        }
         if self.global_key(key) {
             return self.settle_style();
         }
@@ -809,6 +842,9 @@ impl Editor {
     }
 
     pub fn handle_paste(&mut self, text: &str) {
+        if self.lsp.trust.pending.is_some() {
+            return;
+        }
         if let Some(pane) = self.active_pane() {
             return self.pane_paste(pane, text);
         }
@@ -868,6 +904,8 @@ impl Editor {
 
     /// One key, as a char from `keys`.
     pub fn feed(&mut self, c: char) {
+        // The rest of a macro or mapping that opened an untrusted file still runs. It can't
+        // answer the question, as only `handle_key` does.
         if self.mouse.context.is_some() {
             return self.context_key(c);
         }
@@ -1856,6 +1894,7 @@ impl Editor {
 
     pub(crate) fn open_cmdline(&mut self, kind: char, text: String, op: Option<Cmd>, visual: Option<VisualKind>) {
         self.cmd_ctx = CmdLineCtx {
+            git_target: (kind == ':' && self.git_shown()).then(|| self.git_view.target()),
             op,
             count: None,
             visual,
@@ -1974,7 +2013,8 @@ impl Editor {
             if !text.trim().is_empty() {
                 self.regs.last_command = Some(text.clone());
             }
-            self.run_ex(&text);
+            let target = self.cmd_ctx.git_target.take();
+            self.run_ex_at(&text, target.as_ref());
             return;
         }
         let forward = kind == '/';

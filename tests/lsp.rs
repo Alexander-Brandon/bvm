@@ -36,7 +36,7 @@ fn have_python() -> bool {
 fn scratch(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("mmte-lsp-{}-{name}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    fs::create_dir_all(dir.join(".git")).unwrap();
     dir
 }
 
@@ -64,6 +64,7 @@ impl Session {
         let (tx, rx) = mpsc::channel();
         ed.lsp.set_notify(Arc::new(move |m| drop(tx.send(m))));
         ed.lsp.log_dir = Some(dir.join("logs"));
+        ed.lsp.trust.grant(&dir).unwrap();
         ed.apply_config(&cfg);
         let mut s = Session { ed, rx, dir };
         s.wait("the server to open the file", |ed| ed.doc.lsp_encoding.is_some());
@@ -955,6 +956,7 @@ fn with_offers(name: &str, file: &str, languages: &str) -> Option<Session> {
     let (tx, rx) = mpsc::channel();
     ed.lsp.set_notify(Arc::new(move |m| drop(tx.send(m))));
     ed.lsp.log_dir = Some(dir.join("logs"));
+    ed.lsp.trust.grant(&dir).unwrap();
     ed.apply_config(&cfg);
     Some(Session { ed, rx, dir })
 }
@@ -1048,4 +1050,1054 @@ fn a_language_only_a_plugin_knows() {
     s.ed.lsp_look_again();
     s.wait("the server to open the file", |ed| ed.doc.lsp_encoding.is_some());
     assert_eq!(s.ed.language.as_deref(), Some("svelte"));
+}
+
+#[cfg(unix)]
+fn script(dir: &Path, command: &str, contents: &str, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join("servers").join(command);
+    fs::write(&path, contents).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn non_executable_offer_does_not_shadow_next_server() {
+    let Some(mut s) = with_offers("non-executable", "a.toml", "") else {
+        return;
+    };
+    script(&s.dir, "mmte-test-first", "#!/bin/sh\nexit 1\n", 0o644);
+    install(&s.dir, "mmte-test-second");
+    s.ed.lsp_look_again();
+    s.wait("second server to open", |ed| ed.doc.lsp_encoding.is_some());
+    assert_eq!(s.ed.lsp.running().next().unwrap().name, "mmte-test-second");
+}
+
+#[cfg(unix)]
+#[test]
+fn early_exit_falls_back_once_and_does_not_respawn() {
+    let Some(mut s) = with_offers("early-exit", "a.toml", "") else {
+        return;
+    };
+    script(&s.dir, "mmte-test-first", "#!/bin/sh\nexit 1\n", 0o755);
+    install(&s.dir, "mmte-test-second");
+    s.ed.lsp_look_again();
+    s.wait("fallback to open", |ed| ed.doc.lsp_encoding.is_some());
+    assert_eq!(s.ed.lsp.running().next().unwrap().name, "mmte-test-second");
+    assert_eq!(s.ed.lsp.servers.len(), 2);
+    for _ in 0..5 {
+        s.ed.lsp_look_again();
+    }
+    assert_eq!(s.ed.lsp.servers.len(), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn successful_installer_recovers_broken_offer_without_restart() {
+    let Some(mut s) = with_offers("installer-recovery", "a.toml", "") else {
+        return;
+    };
+    script(&s.dir, "mmte-test-first", "#!/bin/sh\nexit 1\n", 0o755);
+    install(&s.dir, "replacement");
+    s.ed.lsp_look_again();
+    s.wait("broken server exit", |ed| ed.ide.server.is_none());
+    assert!(s.ed.ide.server_failed);
+    for _ in 0..5 {
+        s.ed.lsp_look_again();
+    }
+    assert_eq!(s.ed.lsp.servers.len(), 1);
+    s.ed.run_ex("TestInstall fail");
+    let until = Instant::now() + Duration::from_secs(3);
+    while said(&s) != "installer exit 17" && Instant::now() < until {
+        s.ed.terminal_tick();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(said(&s), "installer exit 17");
+    assert_eq!(s.ed.lsp.servers.len(), 1);
+    s.ed.run_ex("TestInstall");
+    let until = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < until && s.ed.ide.server.is_none() {
+        s.ed.terminal_tick();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    s.wait("repaired server to open", |ed| ed.doc.lsp_encoding.is_some());
+    assert_eq!(s.ed.lsp.servers.len(), 2);
+    // Further ticks do not emit another completion or restart.
+    s.ed.message = None;
+    for _ in 0..5 {
+        s.ed.terminal_tick();
+        s.ed.lsp_look_again();
+    }
+    assert_eq!(s.ed.lsp.servers.len(), 2);
+    assert_eq!(said(&s), "");
+    s.ed.run_ex("lsp stop");
+    s.ed.run_ex("TestInstall");
+    let until = Instant::now() + Duration::from_secs(3);
+    while said(&s) != "installer exit 0" && Instant::now() < until {
+        s.ed.terminal_tick();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(said(&s), "installer exit 0");
+    assert!(s.ed.ide.server.is_none(), "install must not undo a deliberate stop");
+}
+
+#[cfg(unix)]
+#[test]
+fn managed_offer_search_is_isolated() {
+    use mmte::api::{LanguageServer, ManagedServer};
+    use mmte::languages::Languages;
+    use std::os::unix::fs::PermissionsExt;
+    let dir = scratch("managed-prefix");
+    let a = dir.join("pyright");
+    let b = dir.join("basedpyright");
+    fs::create_dir_all(&a).unwrap();
+    fs::create_dir_all(&b).unwrap();
+    for name in ["mmte-test-pyright", "mmte-test-basedpyright"] {
+        let p = b.join(name);
+        fs::write(&p, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let offer = |command, bin: &Path| ManagedServer {
+        server: LanguageServer {
+            language: "python",
+            command,
+            args: &[],
+            roots: &[],
+            config: None,
+            hint: String::new(),
+            files: &[],
+        },
+        bin: Some(bin.to_path_buf()),
+        health_args: None,
+        named_only: false,
+    };
+    let mut l = Languages::load(None).unwrap();
+    l.offer_managed(vec![
+        offer("mmte-test-pyright", &a),
+        offer("mmte-test-basedpyright", &b),
+    ]);
+    let python = l.get("python").unwrap();
+    let (cmd, _) = python.server_in(&[]).unwrap();
+    assert_eq!(Path::new(&cmd.command), b.join("mmte-test-basedpyright"));
+    let p = a.join("mmte-test-pyright");
+    fs::write(&p, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(Path::new(&python.server_in(&[]).unwrap().0.command), p);
+    let _ = fs::remove_dir_all(dir);
+}
+
+/// Installs the stand-in server so that [`crash`] can end it.
+#[cfg(unix)]
+fn install_mortal(dir: &Path, command: &str) {
+    let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake_lsp.py");
+    let pid = dir.join(format!("{command}.pid"));
+    let text = format!(
+        "#!/bin/sh\necho $$ > '{}'\nexec python3 -I '{}' utf-16 whole\n",
+        pid.display(),
+        fake.display()
+    );
+    script(dir, command, &text, 0o755);
+}
+
+#[cfg(unix)]
+fn crash(s: &mut Session, command: &str) {
+    let pid = fs::read_to_string(s.dir.join(format!("{command}.pid"))).unwrap();
+    let kill = std::process::Command::new("kill").args(["-9", pid.trim()]).status();
+    assert!(kill.unwrap().success());
+    s.wait("the crash", |ed| ed.ide.server.is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_server_that_crashed_starts_again_for_the_next_file() {
+    let Some(mut s) = with_offers("crashed", "a.toml", "") else {
+        return;
+    };
+    install_mortal(&s.dir, "mmte-test-first");
+    // Installed too, but the first one works.
+    install(&s.dir, "mmte-test-second");
+    s.ed.lsp_look_again();
+    s.wait("the server to open the file", |ed| ed.doc.lsp_encoding.is_some());
+    crash(&mut s, "mmte-test-first");
+    for _ in 0..5 {
+        s.ed.lsp_look_again();
+    }
+    assert!(s.ed.ide.server.is_none(), "not by itself");
+    let other = s.dir.join("b.toml");
+    fs::write(&other, "b = 1\n").unwrap();
+    s.ed.run_ex(&format!("edit {}", other.display()));
+    s.wait("the other file to open", |ed| ed.doc.lsp_encoding.is_some());
+    let names: Vec<&str> = s.ed.lsp.running().map(|r| r.name.as_str()).collect();
+    assert_eq!(names, ["mmte-test-first"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn why_a_server_was_passed_over_is_kept() {
+    let Some(mut s) = with_offers("passed-over", "a.toml", "") else {
+        return;
+    };
+    script(
+        &s.dir,
+        "mmte-test-first",
+        "#!/bin/sh\necho 'no libfoo' >&2\nexit 1\n",
+        0o755,
+    );
+    install(&s.dir, "mmte-test-second");
+    s.ed.lsp_look_again();
+    s.wait("the fallback", |ed| ed.ide.server == Some(1));
+    assert_eq!(
+        said(&s),
+        "trying another server, as mmte-test-first failed to start: no libfoo"
+    );
+    let log = fs::read_to_string(s.dir.join("logs/toml-mmte-test-first.log")).unwrap();
+    assert_eq!(log, "no libfoo\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn an_install_outlives_a_change_of_settings() {
+    let Some(mut s) = with_offers("install-reload", "a.toml", "") else {
+        return;
+    };
+    script(&s.dir, "mmte-test-first", "#!/bin/sh\nexit 1\n", 0o755);
+    s.ed.lsp_look_again();
+    s.wait("the broken server to end", |ed| ed.ide.server.is_none());
+    install(&s.dir, "replacement");
+    s.ed.run_ex("TestInstall");
+    let config = s.dir.join("config.toml");
+    let changed = fs::read_to_string(&config).unwrap() + "changed = true\n";
+    fs::write(config, changed).unwrap();
+    s.ed.apply_config(&mmte::config::Config::load_with(&s.dir, &[&servers::PLUGIN]));
+    let until = Instant::now() + Duration::from_secs(3);
+    while s.ed.ide.server.is_none() && Instant::now() < until {
+        s.ed.terminal_tick();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    s.wait("the repaired server", |ed| ed.doc.lsp_encoding.is_some());
+}
+
+#[cfg(unix)]
+#[test]
+fn languages_toml_finds_what_a_plugin_installs() {
+    use mmte::api::{LanguageServer, ManagedServer};
+    use mmte::languages::Languages;
+    let dir = scratch("named");
+    fs::create_dir_all(dir.join("servers")).unwrap();
+    for name in ["mmte-test-named", "mmte-test-alias"] {
+        script(&dir, name, "#!/bin/sh\nexit 0\n", 0o755);
+    }
+    let own = "[[language]]\nname = \"python\"\nserver = \"mmte-test-named\"\n\
+               [[language]]\nname = \"vue\"\nserver = \"mmte-test-named\"\n\
+               [[language]]\nname = \"lua\"\nserver = \"mmte-test-alias\"\n\
+               [[language]]\nname = \"toml\"\nformatter = \"mmte-test-alias\"\n\
+               [[language]]\nname = \"json\"\nformatter = \"sh\"\n";
+    let mut l = Languages::load(Some(own)).unwrap();
+    l.offer_managed(vec![ManagedServer {
+        server: LanguageServer {
+            language: "python",
+            command: "mmte-test-named",
+            args: &[],
+            roots: &[],
+            config: None,
+            hint: String::new(),
+            files: &[],
+        },
+        bin: Some(dir.join("servers")),
+        health_args: None,
+        named_only: true,
+    }]);
+    let found = |name: &str| l.get(name).unwrap().server_in(&[]).unwrap().0.command;
+    let installed = dir.join("servers/mmte-test-named").display().to_string();
+    assert_eq!(found("python"), installed);
+    assert_eq!(found("vue"), installed, "for a language it isn't offered for");
+    let alias = dir.join("servers/mmte-test-alias");
+    assert_eq!(Path::new(&found("lua")), alias, "one that came with another");
+    let formatter = l.get("toml").unwrap().formatter_dirs(&[]);
+    assert_eq!(formatter, [dir.join("servers")]);
+    let on_path = l.get("json").unwrap().formatter_dirs(&[]);
+    assert!(on_path.is_empty(), "PATH comes before plugins' folders");
+    assert!(l.get("python").unwrap().offered.is_empty());
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn fallback_spawn_failure_keeps_the_first_log() {
+    let Some(mut s) = with_offers("fallback-spawn-fail", "a.toml", "") else {
+        return;
+    };
+    script(
+        &s.dir,
+        "mmte-test-first",
+        "#!/bin/sh\necho 'first failed for reason X' >&2\nexit 1\n",
+        0o755,
+    );
+    script(&s.dir, "mmte-test-second", "#!/no/such/interpreter\n", 0o755);
+    s.ed.lsp_look_again();
+    s.wait("the broken first server", |ed| ed.ide.server.is_none());
+    let log = fs::read_to_string(s.dir.join("logs/toml-mmte-test-first.log")).unwrap();
+    assert_eq!(log, "first failed for reason X\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn fallback_keeps_non_utf8_stderr() {
+    let Some(mut s) = with_offers("fallback-binary-log", "a.toml", "") else {
+        return;
+    };
+    script(
+        &s.dir,
+        "mmte-test-first",
+        "#!/bin/sh\nprintf '\\377' >&2\nexit 1\n",
+        0o755,
+    );
+    install(&s.dir, "mmte-test-second");
+    s.ed.lsp_look_again();
+    s.wait("the fallback", |ed| ed.ide.server == Some(1));
+    let log = fs::read(s.dir.join("logs/toml-mmte-test-first.log")).unwrap();
+    assert_eq!(log, [0xff]);
+}
+
+#[cfg(unix)]
+#[test]
+fn hung_initialize_is_reaped_and_falls_back_once() {
+    let Some(mut s) = with_offers(
+        "hung-initialize",
+        "a.toml",
+        "[[language]]\nname = \"toml\"\ninitialize_timeout_ms = 30000\n",
+    ) else {
+        return;
+    };
+    let pidfile = s.dir.join("hung.pid");
+    script(
+        &s.dir,
+        "mmte-test-first",
+        &format!(
+            "#!/bin/sh\necho $$ > {:?}\necho 'still loading' >&2\nexec sleep 45\n",
+            pidfile
+        ),
+        0o755,
+    );
+    install(&s.dir, "mmte-test-second");
+    s.ed.lsp_look_again();
+    // Exercise fallback independently of process startup latency. The explicit
+    // server test below covers delivery of the real timer event.
+    let log = s.dir.join("logs/toml.log");
+    s.wait("the hung server's startup diagnostic", |_| {
+        fs::read_to_string(&log).unwrap_or_default() == "still loading\n"
+    });
+    s.ed.handle_lsp(Incoming::InitializeTimeout { server: 0 });
+    assert_eq!(s.ed.ide.server, Some(1));
+    let status = said(&s);
+    assert!(status.contains("initialize timed out after 30000 ms"), "{status}");
+    assert!(status.contains("still loading"), "{status}");
+    assert_eq!(
+        fs::read_to_string(s.dir.join("logs/toml-mmte-test-first.log")).unwrap(),
+        "still loading\n"
+    );
+    let pid = fs::read_to_string(&pidfile).unwrap();
+    let pid: i32 = pid.trim().parse().unwrap();
+    // The child's PID should not refer to a living process or zombie.
+    assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+    assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+    s.in_step();
+    // The old reader may report EOF, or an initialize response already in flight.
+    s.ed.handle_lsp(Incoming::Exited { server: 0 });
+    s.ed.handle_lsp(Incoming::InitializeTimeout { server: 0 });
+    s.ed.handle_lsp(Incoming::Message {
+        server: 0,
+        msg: serde_json::json!({"jsonrpc":"2.0","id":1,"result":{"capabilities":{}}}),
+    });
+    // A timer already queued when the next server becomes ready is harmless too.
+    s.ed.handle_lsp(Incoming::InitializeTimeout { server: 1 });
+    assert_eq!(s.ed.ide.server, Some(1));
+    assert_eq!(s.ed.lsp.servers.len(), 2);
+    for _ in 0..5 {
+        s.ed.lsp_look_again();
+    }
+    s.keys("A# edited<Esc>");
+    s.in_step();
+    assert_eq!(s.ed.lsp.servers.len(), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn explicit_hung_initialize_never_uses_another_offer() {
+    let Some(mut s) = with_offers("explicit-hung", "a.toml", "") else {
+        return;
+    };
+    script(&s.dir, "mmte-test-first", "#!/bin/sh\nexec sleep 45\n", 0o755);
+    install(&s.dir, "mmte-test-second");
+    fs::write(
+        s.dir.join("languages.toml"),
+        "[[language]]\nname = \"toml\"\nserver = \"mmte-test-first\"\ninitialize_timeout_ms = 700\n",
+    )
+    .unwrap();
+    let started = Instant::now();
+    s.ed.apply_config(&mmte::config::Config::load_with(&s.dir, &[&servers::PLUGIN]));
+    assert_eq!(s.ed.ide.server, Some(0));
+    s.wait("explicit server to time out", |ed| ed.ide.server.is_none());
+    assert!(started.elapsed() >= Duration::from_millis(700));
+    assert!(said(&s).contains("initialize timed out after 700 ms"));
+    for _ in 0..5 {
+        s.ed.lsp_look_again();
+        s.ed.attach_language();
+    }
+    assert!(s.ed.ide.server.is_none());
+    assert_eq!(s.ed.lsp.servers.len(), 1);
+}
+
+#[test]
+fn startup_deadline_has_a_validated_language_override() {
+    use mmte::languages::Languages;
+    for n in [0, -1, 3_600_001] {
+        let bad = format!("[[language]]\nname = \"rust\"\ninitialize_timeout_ms = {n}");
+        assert!(Languages::load(Some(&bad)).is_err());
+    }
+    let good = "[[language]]\nname = \"rust\"\ninitialize_timeout_ms = 45000";
+    let lang = Languages::load(Some(good)).unwrap();
+    assert_eq!(lang.get("rust").unwrap().initialize_timeout_ms, Some(45_000));
+    assert_eq!(lang.get("python").unwrap().initialize_timeout_ms, None);
+}
+
+#[test]
+fn config_reload_hands_off_current_and_parked_documents() {
+    let Some(mut s) = Session::start("ownership", "fn original() {}\n", "utf-8") else {
+        return;
+    };
+    s.in_step();
+    let old = s.ed.ide.server.unwrap();
+    let first = s.ed.doc.id;
+    s.ed.run_ex(&format!("e {}", s.dir.join("another.rs").display()));
+    s.in_step();
+    let other = s.ed.doc.id;
+    assert_eq!(s.ed.lsp.get(old).unwrap().open.len(), 2);
+    let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake_lsp.py");
+    let cfg = format!(
+        "[[language]]\nname=\"rust\"\nroots=[\"Cargo.toml\"]\nserver={{command=\"python3\",args=[\"-I\",{:?},\"utf-16\"]}}\n",
+        fake.display().to_string()
+    );
+    fs::write(s.dir.join("languages.toml"), cfg).unwrap();
+    s.ed.apply_config(&mmte::config::Config::load(&s.dir));
+    let new = s.ed.ide.server.unwrap();
+    assert_ne!(old, new);
+    // Old provider retires immediately; its late diagnostics cannot affect either buffer.
+    assert!(s.ed.lsp.get(old).is_none());
+    s.keys("o// changed while initializing<Esc>");
+    s.in_step();
+    assert_eq!(s.ed.doc.lsp_encoding, Some(PosEncoding::Utf16));
+    let open = &s.ed.lsp.get(new).unwrap().open;
+    assert_eq!(open.len(), 2);
+    assert!(open.values().any(|(id, _)| *id == first));
+    assert!(open.values().any(|(id, _)| *id == other));
+    s.keys("o// second edit<Esc>");
+    s.in_step();
+    fs::write(s.dir.join("languages.toml"), "").unwrap();
+    s.ed.apply_config(&mmte::config::Config::load(&s.dir));
+    assert!(s.ed.ide.server.is_none());
+    assert!(s.ed.lsp.get(new).is_none());
+    assert!(s.ed.doc.lsp_encoding.is_none());
+    assert!(s.ed.doc.diagnostics.is_empty());
+    assert!(
+        s.ed.parked
+            .iter()
+            .all(|p| p.doc.lsp_encoding.is_none() && p.doc.diagnostics.is_empty())
+    );
+}
+
+#[test]
+fn workspace_trust_requires_visible_explicit_consent_and_remembers_exact_root() {
+    use ratatui_core::{backend::TestBackend, terminal::Terminal};
+    use ratatui_crossterm::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    if !have_python() {
+        return;
+    }
+    let dir = scratch("trust");
+    let state = dir.join("state");
+    let project = dir.join("project");
+    fs::create_dir_all(project.join(".git")).unwrap();
+    fs::write(project.join("main.rs"), "fn main() {}\n").unwrap();
+    fs::write(project.join("Cargo.toml"), "").unwrap();
+    let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake_lsp.py");
+    let cfg = format!(
+        "[[language]]\nname=\"rust\"\nroots=[\"Cargo.toml\"]\nserver={{command=\"python3\",args=[\"-I\",{:?}]}}\n",
+        fake.display().to_string()
+    );
+    fs::write(dir.join("languages.toml"), cfg).unwrap();
+    let config = mmte::config::Config::load(&dir);
+    let make = |path: &Path| {
+        let mut ed = Editor::new(Document::open(path, None).unwrap());
+        ed.set_state_dir(Some(state.clone()));
+        ed.regs.use_clipboard = false;
+        let (tx, rx) = mpsc::channel();
+        ed.lsp.set_notify(Arc::new(move |m| drop(tx.send(m))));
+        ed.apply_config(&config);
+        (ed, rx)
+    };
+    let mut term = Terminal::new(TestBackend::new(100, 25)).unwrap();
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    let (y, n) = (key(KeyCode::Char('y')), key(KeyCode::Char('n')));
+    let (tab, enter) = (key(KeyCode::Tab), key(KeyCode::Enter));
+    let (mut ed, rx) = make(&project.join("main.rs"));
+    assert!(ed.lsp.running().next().is_none());
+    // Blind key, macro, paste cannot grant consent.
+    ed.handle_key(tab);
+    ed.handle_key(enter);
+    ed.type_keys("<Tab><CR>");
+    ed.handle_paste("y");
+    assert!(ed.lsp.running().next().is_none());
+    // Nor does typing once it shows, such as `yy`.
+    term.draw(|f| mmte::ui::draw(f, &mut ed)).unwrap();
+    let screen: String = term.backend().buffer().content.iter().map(|c| c.symbol()).collect();
+    assert!(screen.contains("Trust this workspace?"), "{screen}");
+    ed.handle_key(y);
+    ed.handle_key(y);
+    assert!(ed.lsp.running().next().is_none());
+    ed.handle_key(n);
+    assert!(ed.lsp.running().next().is_none());
+    ed.type_keys("o// restricted edit<Esc>");
+    assert!(ed.doc.full_text().contains("restricted edit"));
+    ed.apply_config(&config);
+    assert!(ed.lsp.running().next().is_none());
+    ed.run_ex("lsp trust");
+    term.draw(|f| mmte::ui::draw(f, &mut ed)).unwrap();
+    // Enter alone is the safe answer.
+    ed.handle_key(enter);
+    assert!(ed.lsp.running().next().is_none());
+    ed.run_ex("lsp trust");
+    term.draw(|f| mmte::ui::draw(f, &mut ed)).unwrap();
+    ed.type_keys("<Tab><CR>");
+    assert!(ed.lsp.running().next().is_none());
+    ed.handle_key(tab);
+    ed.handle_key(enter);
+    let mut s = Session {
+        ed,
+        rx,
+        dir: dir.clone(),
+    };
+    s.in_step();
+    assert!(s.ed.lsp.trust.trusted(&project.canonicalize().unwrap()));
+    s.ed.lsp.shutdown_all();
+    drop(s);
+    let (mut ed, _) = make(&project.join("main.rs"));
+    assert!(ed.lsp.running().next().is_some(), "trusted root remembered");
+    // Revoke and re-open in a separate editor.
+    ed.run_ex("lsp restrict");
+    assert!(ed.lsp.running().next().is_none());
+    let (mut ed, _) = make(&project.join("main.rs"));
+    assert!(ed.lsp.running().next().is_none(), "revoked trust not remembered");
+    term.draw(|f| mmte::ui::draw(f, &mut ed)).unwrap();
+    // A real mouse event on the modal's button works in the keyboard style too.
+    use ratatui_crossterm::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    let buf = term.backend().buffer();
+    let (column, row) = (0..25)
+        .rev() // the title says it too
+        .find_map(|row| {
+            let line: String = (0..100).map(|x| buf[(x, row)].symbol()).collect();
+            line.chars()
+                .collect::<Vec<_>>()
+                .windows(7)
+                .position(|w| w.iter().collect::<String>() == " Trust ")
+                .map(|x| (x as u16 + 1, row))
+        })
+        .expect("Trust button");
+    ed.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(ed.lsp.running().next().is_some());
+    ed.lsp.shutdown_all();
+    let nested = project.join("nested");
+    fs::create_dir_all(&nested).unwrap();
+    fs::write(nested.join("Cargo.toml"), "").unwrap();
+    fs::write(nested.join("main.rs"), "").unwrap();
+    let (mut ed, _) = make(&nested.join("main.rs"));
+    assert!(ed.lsp.running().next().is_some(), "one answer for the repository");
+    ed.lsp.shutdown_all();
+    fs::create_dir(nested.join(".git")).unwrap();
+    let (mut ed, _) = make(&nested.join("main.rs"));
+    assert!(
+        ed.lsp.running().next().is_none(),
+        "a repository in it has an answer of its own"
+    );
+    ed.lsp.shutdown_all();
+}
+
+#[test]
+fn saving_as_in_another_workspace_does_not_send_it_to_the_old_provider() {
+    let Some(mut s) = Session::start("save-as-trust", "fn a() {}\n", "utf-8") else {
+        return;
+    };
+    s.in_step();
+    let old = s.ed.ide.server.unwrap();
+    let nested = s.dir.join("other-project");
+    fs::create_dir_all(nested.join(".git")).unwrap();
+    fs::write(nested.join("Cargo.toml"), "").unwrap();
+    let target = nested.join("new.rs");
+    s.ed.run_ex(&format!("w {}", target.display()));
+    assert!(target.exists());
+    assert!(s.ed.ide.server.is_none());
+    assert!(s.ed.doc.lsp_encoding.is_none());
+    assert!(s.ed.lsp.get(old).unwrap().open.is_empty());
+    assert!(!s.ed.lsp.trust.trusted(&nested.canonicalize().unwrap()));
+}
+
+/// Like [`with_offers`], with nothing trusted and a state folder.
+fn untrusted(name: &str, file: &str) -> Option<Session> {
+    let mut s = with_offers(name, file, "")?;
+    s.ed = Editor::new(Document::open(&s.dir.join(file), None).unwrap());
+    s.ed.plugins = mmte::plugins::Plugins::new(&[&servers::PLUGIN]);
+    s.ed.regs.use_clipboard = false;
+    s.ed.set_state_dir(Some(s.dir.join("state")));
+    let (tx, rx) = mpsc::channel();
+    s.rx = rx;
+    s.ed.lsp.set_notify(Arc::new(move |m| drop(tx.send(m))));
+    s.ed.apply_config(&mmte::config::Config::load_with(&s.dir, &[&servers::PLUGIN]));
+    Some(s)
+}
+
+/// Draws a frame and returns whether it asks about trust.
+fn asks(ed: &mut Editor) -> bool {
+    use ratatui_core::{backend::TestBackend, terminal::Terminal};
+    let mut term = Terminal::new(TestBackend::new(100, 25)).unwrap();
+    term.draw(|f| mmte::ui::draw(f, ed)).unwrap();
+    let screen: String = term.backend().buffer().content.iter().map(|c| c.symbol()).collect();
+    screen.contains("Trust this workspace?")
+}
+
+/// Types `text` as real keys, with a frame after each.
+fn press(ed: &mut Editor, text: &str) {
+    use ratatui_crossterm::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    for c in text.chars() {
+        let code = match c {
+            '\t' => KeyCode::Tab,
+            '\n' => KeyCode::Enter,
+            '\x1b' => KeyCode::Esc,
+            c => KeyCode::Char(c),
+        };
+        ed.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+        asks(ed);
+    }
+}
+
+fn running(s: &Session) -> usize {
+    s.ed.lsp.running().count()
+}
+
+#[test]
+fn a_question_of_trust_waits_while_typing() {
+    let Some(mut s) = untrusted("trust-typing", "a.toml") else {
+        return;
+    };
+    press(&mut s.ed, "o# tr");
+    install(&s.dir, "mmte-test-first");
+    s.ed.lsp_look_again();
+    assert!(!asks(&mut s.ed));
+    assert!(said(&s).contains(":lsp trust starts"), "{}", said(&s));
+    press(&mut s.ed, "y it\t\nnow\x1b");
+    assert_eq!(s.ed.doc.full_text().lines().nth(1), Some("# try it\t"));
+    // Nor does a changed config ask.
+    s.ed.apply_config(&mmte::config::Config::load_with(&s.dir, &[&servers::PLUGIN]));
+    assert!(!asks(&mut s.ed));
+    assert_eq!(running(&s), 0);
+    s.ed.run_ex("lsp trust");
+    assert!(asks(&mut s.ed));
+    press(&mut s.ed, "\t\n");
+    assert_eq!(running(&s), 1);
+    s.in_step();
+}
+
+#[test]
+fn a_macro_goes_on_in_an_untrusted_file() {
+    let Some(mut s) = untrusted("trust-macro", "a.toml") else {
+        return;
+    };
+    install(&s.dir, "mmte-test-first");
+    fs::create_dir_all(s.dir.join("sub/.git")).unwrap();
+    let other = s.dir.join("sub/b.toml");
+    fs::write(&other, "b = 1\nc = 2\n").unwrap();
+    s.keys(&format!(":e {}<CR>dd", other.display()));
+    assert_eq!(s.ed.doc.full_text(), "c = 2\n");
+    assert!(asks(&mut s.ed));
+    assert_eq!(running(&s), 0);
+}
+
+#[test]
+fn taking_trust_back_does_not_depend_on_device_numbers() {
+    let Some(mut s) = untrusted("trust-saved", "a.toml") else {
+        return;
+    };
+    install(&s.dir, "mmte-test-first");
+    s.ed.lsp_look_again();
+    s.ed.run_ex("lsp trust");
+    asks(&mut s.ed);
+    press(&mut s.ed, "\t\n");
+    assert_eq!(running(&s), 1);
+    let saved = s.dir.join("state/lsp-trust");
+    let root = s.dir.canonicalize().unwrap();
+    let again = || {
+        let mut t = mmte::trust::WorkspaceTrust::default();
+        t.set_dir(Some(saved.clone()));
+        t.trusted(&root)
+    };
+    assert!(again());
+    // What is saved is the path, the inode and when the folder was made.
+    let entry = fs::read_dir(&saved).unwrap().next().unwrap().unwrap().path();
+    use std::os::unix::fs::MetadataExt;
+    let text = fs::read_to_string(&entry).unwrap();
+    let meta = fs::metadata(&root).unwrap();
+    let inode = meta.ino();
+    let born = meta.created().ok().map(|t| {
+        let since = t.duration_since(std::time::UNIX_EPOCH).unwrap();
+        since.as_nanos().to_string()
+    });
+    let time = born.clone().unwrap_or("null".into());
+    assert_eq!(text, format!("[{:?},{inode},{time}]", root.display().to_string()));
+    // A new folder can get the inode of a deleted one.
+    if let Some(born) = born {
+        fs::write(&entry, text.replace(&born, "1")).unwrap();
+        assert!(!again());
+    }
+    // Another folder at that path isn't what was trusted, but its entry still goes.
+    fs::write(&entry, text.replace(&inode.to_string(), "1")).unwrap();
+    assert!(!again());
+    s.ed.run_ex("lsp restrict");
+    assert_eq!(fs::read_dir(&saved).unwrap().count(), 0);
+}
+
+#[test]
+fn a_file_in_a_folder_to_come_gets_its_server_once_saved() {
+    let Some(mut s) = untrusted("trust-folder", "a.toml") else {
+        return;
+    };
+    install(&s.dir, "mmte-test-first");
+    fs::remove_dir(s.dir.join(".git")).unwrap();
+    let file = s.dir.join("new/b.toml");
+    s.ed.run_ex(&format!("e {}", file.display()));
+    assert!(!asks(&mut s.ed), "there is nothing to trust yet");
+    s.ed.run_ex("lsp");
+    assert!(said(&s).contains("until the file is saved"), "{}", said(&s));
+    fs::create_dir(s.dir.join("new")).unwrap();
+    press(&mut s.ed, "ib = 1\x1b");
+    s.ed.run_ex("w");
+    assert!(said(&s).contains("written"), "{}", said(&s));
+    assert!(asks(&mut s.ed));
+    press(&mut s.ed, "\t\n");
+    assert_eq!(running(&s), 1);
+}
+
+/// The server that led to a dependency's source has it, rather than another one that
+/// would need an answer.
+#[test]
+fn a_dependency_stays_with_the_server_that_led_to_it() {
+    let Some(mut s) = Session::start("trust-dep", "library\n", "utf-8") else {
+        return;
+    };
+    let dep = s.dir.join("dep");
+    fs::create_dir_all(dep.join(".git")).unwrap();
+    fs::write(dep.join("Cargo.toml"), "").unwrap();
+    fs::write(dep.join("lib.rs"), "fn library() {}\n").unwrap();
+    let server = s.ed.ide.server;
+    s.action("lsp.definition");
+    s.wait("the dependency", |ed| {
+        ed.doc.path.as_ref().unwrap().ends_with("dep/lib.rs")
+    });
+    s.in_step();
+    assert!(!asks(&mut s.ed));
+    assert_eq!((s.ed.ide.server, running(&s)), (server, 1));
+    // Also when coming back to it, and after a reload.
+    s.keys("<C-o>");
+    s.ed.apply_config(&mmte::config::Config::load(&s.dir));
+    s.ed.run_ex(&format!("e {}", dep.join("lib.rs").display()));
+    assert!(!asks(&mut s.ed));
+    assert_eq!((s.ed.ide.server, running(&s)), (server, 1));
+    // Opened by name, it is asked about.
+    fs::write(dep.join("more.rs"), "").unwrap();
+    s.ed.run_ex(&format!("e {}", dep.join("more.rs").display()));
+    assert!(asks(&mut s.ed));
+    assert_eq!(running(&s), 1);
+}
+
+#[test]
+fn zsh_says_why_it_has_no_server() {
+    let Some(mut s) = untrusted("zsh-says", ".zshrc") else {
+        return;
+    };
+    s.ed.run_ex("lsp");
+    assert!(said(&s).contains("lsp_zsh = true"), "{}", said(&s));
+}
+
+#[test]
+fn nested_repository_without_its_own_language_marker_needs_trust() {
+    let Some(mut s) = Session::start("nested-no-marker", "fn a() {}\n", "utf-8") else {
+        return;
+    };
+    s.in_step();
+    let old = s.ed.ide.server.unwrap();
+    let sub = s.dir.join("nested");
+    fs::create_dir_all(sub.join(".git")).unwrap();
+    let doc = sub.join("main.rs");
+    fs::write(&doc, "fn nested() {}\n").unwrap();
+    // The outer Cargo.toml must not determine the root of the nested repository.
+    assert_eq!(
+        mmte::lsp::find_root(&doc, &["Cargo.toml".into()]),
+        sub.canonicalize().unwrap()
+    );
+    s.ed.run_ex(&format!("e {}", doc.display()));
+    assert!(asks(&mut s.ed));
+    assert!(s.ed.ide.server.is_none());
+    assert!(s.ed.lsp.get(old).is_some());
+}
+
+#[test]
+fn new_file_in_symlinked_directory_uses_the_real_workspace() {
+    let Some(mut s) = Session::start("trust-symlink-new-file", "fn a() {}\n", "utf-8") else {
+        return;
+    };
+    s.in_step();
+    let repo = s.dir.join("nested");
+    let target = repo.join("src");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    fs::create_dir_all(&target).unwrap();
+    let alias = s.dir.join("alias");
+    std::os::unix::fs::symlink(&target, &alias).unwrap();
+    let file = alias.join("new.rs");
+    assert!(!file.exists());
+    assert_eq!(
+        mmte::lsp::find_root(&file, &["Cargo.toml".into()]),
+        repo.canonicalize().unwrap()
+    );
+    let canonical = target.canonicalize().unwrap().join("new.rs");
+    assert_eq!(mmte::lsp::path_to_uri(&file), mmte::lsp::path_to_uri(&canonical));
+    s.ed.run_ex(&format!("e {}", file.display()));
+    assert!(asks(&mut s.ed));
+    assert!(s.ed.ide.server.is_none());
+}
+
+#[test]
+fn a_new_folder_in_a_trusted_project_has_its_server_at_once() {
+    let Some(mut s) = Session::start("new-folder", "fn a() {}\n", "utf-8") else {
+        return;
+    };
+    s.in_step();
+    let server = s.ed.ide.server;
+    let file = s.dir.join("src/new/mod.rs");
+    s.ed.run_ex(&format!("e {}", file.display()));
+    assert!(!asks(&mut s.ed));
+    assert_eq!(s.ed.ide.server, server);
+    s.keys("ifn b() {}<Esc>");
+    s.in_step();
+    // Saving it changes nothing for the server.
+    let uri = mmte::lsp::path_to_uri(&file);
+    fs::create_dir_all(s.dir.join("src/new")).unwrap();
+    s.ed.run_ex("w");
+    assert!(file.exists());
+    assert_eq!(mmte::lsp::path_to_uri(&file), uri);
+    s.in_step();
+    assert_eq!((s.ed.ide.server, running(&s)), (server, 1));
+}
+
+/// The folder isn't there, but a link on the way to it is.
+#[test]
+fn a_new_folder_through_a_link_belongs_to_where_it_leads() {
+    let Some(mut s) = Session::start("new-folder-link", "fn a() {}\n", "utf-8") else {
+        return;
+    };
+    s.in_step();
+    let repo = s.dir.join("nested");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    std::os::unix::fs::symlink(&repo, s.dir.join("link")).unwrap();
+    let file = s.dir.join("link/new/mod.rs");
+    s.ed.run_ex(&format!("e {}", file.display()));
+    // That one isn't trusted, so it waits for the file.
+    assert!(!asks(&mut s.ed));
+    assert!(s.ed.ide.server.is_none());
+    fs::create_dir_all(repo.join("new")).unwrap();
+    s.keys("ifn b() {}<Esc>");
+    s.ed.run_ex("w");
+    assert!(asks(&mut s.ed));
+    assert!(s.ed.ide.server.is_none());
+}
+
+#[test]
+fn first_save_rechecks_a_new_repository_before_notifying_the_outer_server() {
+    let Some(mut s) = Session::start("first-save-repo", "fn a() {}\n", "utf-8") else {
+        return;
+    };
+    let outer = s.ed.ide.server.unwrap();
+    let repo = s.dir.join("new");
+    let file = repo.join("main.rs");
+    s.ed.run_ex(&format!("e {}", file.display()));
+    assert_eq!(s.ed.ide.server, Some(outer));
+    s.keys("ifn b() {}<Esc>");
+    s.in_step();
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    s.ed.run_ex("w");
+    assert!(file.exists());
+    assert!(asks(&mut s.ed));
+    assert!(s.ed.ide.server.is_none());
+    assert!(
+        !s.ed
+            .lsp
+            .get(outer)
+            .unwrap()
+            .open
+            .contains_key(&mmte::lsp::path_to_uri(&file))
+    );
+}
+
+#[test]
+fn restricting_a_dependency_preserves_the_originating_projects_trust() {
+    let Some(mut s) = Session::start("restrict-dependency", "library\n", "utf-8") else {
+        return;
+    };
+    let dep = s.dir.join("dep");
+    fs::create_dir_all(dep.join(".git")).unwrap();
+    fs::write(dep.join("lib.rs"), "fn library() {}\n").unwrap();
+    s.action("lsp.definition");
+    s.wait("the dependency", |ed| {
+        ed.doc.path.as_ref().unwrap().ends_with("dep/lib.rs")
+    });
+    s.in_step();
+    s.ed.run_ex("lsp restrict");
+    assert!(s.ed.lsp.trust.trusted(&s.dir.canonicalize().unwrap()));
+    assert!(s.ed.ide.server.is_none());
+    assert!(!asks(&mut s.ed));
+    s.keys("<C-o>");
+    assert!(s.ed.ide.server.is_some());
+    s.in_step();
+}
+
+#[test]
+fn writing_a_parked_new_repo_defers_its_trust_question_until_focus() {
+    let Some(mut s) = Session::start("first-save-parked", "fn a() {}\n", "utf-8") else {
+        return;
+    };
+    let outer = s.ed.ide.server.unwrap();
+    let repo = s.dir.join("new");
+    let file = repo.join("lib.rs");
+    s.ed.run_ex(&format!("e {}", file.display()));
+    s.keys("ifn b() {}<Esc>");
+    s.in_step();
+    s.ed.run_ex(&format!("e {}", s.dir.join("main.rs").display()));
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    s.ed.run_ex("wa");
+    assert!(file.exists());
+    assert!(!asks(&mut s.ed));
+    assert_eq!(s.ed.ide.server, Some(outer));
+    assert!(
+        !s.ed
+            .lsp
+            .get(outer)
+            .unwrap()
+            .open
+            .contains_key(&mmte::lsp::path_to_uri(&file))
+    );
+    s.ed.run_ex(&format!("e {}", file.display()));
+    assert!(asks(&mut s.ed));
+    assert!(s.ed.ide.server.is_none());
+}
+
+/// A restart, or reading it again, doesn't make a dependency's source a project of its own.
+#[test]
+fn a_dependency_goes_back_to_the_project_that_led_to_it() {
+    let Some(mut s) = Session::start("dependency-restart", "library\n", "utf-8") else {
+        return;
+    };
+    let root = s.ed.lsp.running().next().unwrap().root.clone();
+    let dep = s.dir.join("dep");
+    fs::create_dir_all(dep.join(".git")).unwrap();
+    fs::write(dep.join("Cargo.toml"), "").unwrap();
+    fs::write(dep.join("lib.rs"), "fn library() {}\n").unwrap();
+    s.action("lsp.definition");
+    s.wait("the dependency", |ed| {
+        ed.doc.path.as_ref().unwrap().ends_with("dep/lib.rs")
+    });
+    s.in_step();
+    for command in ["e!", "lsp restart", "e!"] {
+        s.ed.run_ex(command);
+        assert!(!asks(&mut s.ed), "{command}");
+        assert_eq!(running(&s), 1, "{command}");
+        assert_eq!(s.ed.lsp.running().next().unwrap().root, root, "{command}");
+        s.in_step();
+    }
+    // Trusted itself, it is a project like any other.
+    s.ed.lsp.trust.grant(&dep).unwrap();
+    s.ed.run_ex("lsp restart");
+    assert_ne!(s.ed.lsp.running().next().unwrap().root, root);
+}
+
+#[test]
+fn writing_all_gives_a_file_on_screen_its_new_server() {
+    let Some(mut s) = Session::start("wall-split", "fn a() {}\n", "utf-8") else {
+        return;
+    };
+    let file = s.dir.join("new/lib.rs");
+    let main = s.dir.join("main.rs");
+    s.ed.run_ex(&format!("e {}", file.display()));
+    s.keys("ifn b() {}<Esc>");
+    s.in_step();
+    s.ed.run_ex("split");
+    s.ed.run_ex(&format!("e {}", main.display()));
+    fs::create_dir(s.dir.join("new")).unwrap();
+    fs::write(s.dir.join("new/Cargo.toml"), "").unwrap();
+    s.ed.run_ex("wa");
+    assert!(file.exists());
+    assert!(!asks(&mut s.ed));
+    assert!(s.ed.doc.path.as_ref().unwrap().ends_with("main.rs"));
+    let uri = mmte::lsp::path_to_uri(&file);
+    s.wait("the new project's server", |ed| {
+        let mut servers = ed.lsp.running();
+        servers.any(|r| r.root.ends_with("new") && r.open.contains_key(&uri))
+    });
+}
+
+#[test]
+fn a_key_before_the_first_frame_cannot_preselect_trust() {
+    use ratatui_crossterm::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let Some(mut s) = untrusted("early-trust-key", "a.toml") else {
+        return;
+    };
+    install(&s.dir, "mmte-test-first");
+    s.ed.lsp_look_again();
+    for code in [KeyCode::Tab, KeyCode::BackTab, KeyCode::Left, KeyCode::Right] {
+        s.ed.run_ex("lsp trust");
+        s.ed.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+        assert!(asks(&mut s.ed));
+        press(&mut s.ed, "\n");
+        assert_eq!(running(&s), 0, "{code:?}");
+    }
+}
+
+#[test]
+fn first_save_reopens_a_changed_uri_on_the_same_server() {
+    let Some(mut s) = Session::start("save-uri", "fn a() {}\n", "utf-8") else {
+        return;
+    };
+    let file = s.dir.join("new/mod.rs");
+    s.ed.run_ex(&format!("e {}", file.display()));
+    s.keys("ifn b() {}<Esc>");
+    s.in_step();
+    let owner = s.ed.ide.server.unwrap();
+    let old = mmte::lsp::path_to_uri(&file);
+    fs::create_dir(s.dir.join("real")).unwrap();
+    std::os::unix::fs::symlink(s.dir.join("real"), s.dir.join("new")).unwrap();
+    s.ed.run_ex("w");
+    assert!(file.exists());
+    let new = mmte::lsp::path_to_uri(&file);
+    assert_ne!(old, new);
+    assert_eq!(s.ed.ide.server, Some(owner));
+    let server = s.ed.lsp.get(owner).unwrap();
+    assert!(!server.open.contains_key(&old));
+    assert!(server.open.contains_key(&new));
+    let log = s.dir.join("logs/rust.log");
+    s.wait("close and save", |_| {
+        let text = fs::read_to_string(&log).unwrap_or_default();
+        text.contains("closed mod.rs") && text.contains("saved mod.rs")
+    });
+    s.keys("A // updated<Esc>");
+    s.in_step();
 }

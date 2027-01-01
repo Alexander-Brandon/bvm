@@ -23,6 +23,7 @@ const TOGETHER: usize = 200;
 
 /// What the keys do, as `?` lists them (see [`crate::keys_help`]).
 pub(crate) const KEYS: &[(&str, &str)] = &[
+    ("+", "add repository"),
     ("a", "stage or unstage"),
     ("c", "commit"),
     ("A", "amend last commit"),
@@ -38,7 +39,7 @@ pub(crate) const KEYS: &[(&str, &str)] = &[
     ("j k", "down, up"),
     ("g G", "top, bottom"),
     ("^d ^u", "half a page"),
-    ("R", "look again"),
+    ("R", "refresh repositories"),
     ("q", "close"),
 ];
 
@@ -51,6 +52,12 @@ pub struct Looked {
 /// What git answered.
 pub enum Answer {
     Looked(Looked),
+    /// The same, for what is open beside the page (see [`Beside`]).
+    Beside(Looked),
+    /// The direct children of a workspace, and the repository of the current file.
+    Repositories(u64, Vec<PathBuf>, Option<PathBuf>),
+    /// Ignore late comparisons from a previously selected repository.
+    Comparison(u64, Box<Answer>),
     /// The files of a commit, by its id.
     Files(String, Result<Vec<Change>, Problem>),
     /// What a commit did to its files, or to the first of them.
@@ -82,6 +89,9 @@ type Notify = Arc<dyn Fn(Answer) + Send + Sync>;
 /// A row of the page.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Row {
+    Repository(PathBuf),
+    AddRepository,
+    Push(String),
     Title(&'static str),
     Note(String),
     File(Change),
@@ -95,6 +105,27 @@ pub enum Row {
     CommitFile(Change),
 }
 
+/// The repository of a listing or comparison that is open beside the page, while the page
+/// shows another one.
+#[derive(Default)]
+struct Beside {
+    folder: PathBuf,
+    /// `None` when it is the page's, or there is none.
+    root: Option<PathBuf>,
+    status: Option<Status>,
+    asked: Option<Instant>,
+    took: Duration,
+    busy: bool,
+    stale: bool,
+}
+
+/// A delayed Git action belongs to the selection that opened it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GitTarget {
+    root: Option<PathBuf>,
+    selection: u64,
+}
+
 #[derive(Default)]
 pub struct GitView {
     /// The panel shows this page.
@@ -106,6 +137,17 @@ pub struct GitView {
     pub(crate) top: usize,
     /// Rows the list had when last drawn.
     pub(crate) height: usize,
+    /// Only the active repository is queried. Siblings are discovered by name.
+    pub(crate) repositories: Vec<PathBuf>,
+    pub(crate) active: Option<PathBuf>,
+    /// The user chose `active`, so it stays when they go to a file elsewhere.
+    picked: bool,
+    /// Those the user added, which no scan finds.
+    added: Vec<PathBuf>,
+    beside: Beside,
+    workspace: Option<PathBuf>,
+    scan: u64,
+    selection: u64,
     /// The folder looked at last, when, and how long it took.
     folder: PathBuf,
     asked: Option<Instant>,
@@ -119,8 +161,10 @@ pub struct GitView {
     pub wanted: Option<Do>,
     /// git is changing something.
     working: bool,
+    push_target: Option<GitTarget>,
     /// Where the marks that stage and unstage are, as last drawn.
     pub(crate) mark_x: u16,
+    pub(crate) add_x: Option<u16>,
     /// The commit whose files are listed.
     unfolded: Option<(String, Vec<Change>)>,
     /// What it did to them, once git has said.
@@ -137,6 +181,13 @@ pub struct GitView {
 }
 
 impl GitView {
+    pub(crate) fn target(&self) -> GitTarget {
+        GitTarget {
+            root: self.status().map(|s| s.root.clone()),
+            selection: self.selection,
+        }
+    }
+
     /// Where answers go. Without it (in tests) git is never run.
     pub fn set_notify(&mut self, notify: Notify) {
         self.notify = Some(notify);
@@ -144,6 +195,12 @@ impl GitView {
 
     pub fn status(&self) -> Option<&Status> {
         self.found.as_ref()?.as_ref().ok()
+    }
+
+    /// What is known of the repository that `folder`, which is listed, is in.
+    pub(crate) fn status_of(&self, folder: &Path) -> Option<&Status> {
+        let beside = Some(&self.beside).filter(|b| b.root.is_some() && b.folder == folder);
+        beside.map_or_else(|| self.status(), |b| b.status.as_ref())
     }
 
     /// Rows above the list: the title, and the branch once it is known.
@@ -190,6 +247,12 @@ impl GitView {
                 if s.changes.is_empty() {
                     self.rows.push(note("No changes"));
                 }
+                if self.active.is_some() && s.commit.is_some() && s.branch != "detached" && (!s.upstream || s.ahead > 0)
+                {
+                    if let Ok((_, to)) = push_destination(s) {
+                        self.rows.push(Row::Push(to));
+                    }
+                }
                 if !s.commits.is_empty() {
                     self.rows.push(Row::Title("Last commits"));
                 }
@@ -204,6 +267,14 @@ impl GitView {
                 }
             }
         }
+        if self.active.is_some() {
+            let mut rows: Vec<_> = self.repositories.iter().cloned().map(Row::Repository).collect();
+            rows.push(Row::AddRepository);
+            rows.append(&mut self.rows);
+            self.rows = rows;
+        } else if matches!(self.found, Some(Err(Problem::NotARepository))) {
+            self.rows.push(Row::AddRepository);
+        }
         // On the same file or commit, wherever it is now.
         self.selected = before
             .and_then(|b| self.rows.iter().position(|r| *r == b))
@@ -212,7 +283,152 @@ impl GitView {
     }
 }
 
+/// The remote to set on first push, and the destination displayed in the panel.
+fn push_destination(s: &Status) -> Result<(Option<String>, String), &'static str> {
+    if let Some(to) = &s.follows {
+        return Ok((None, to.clone()));
+    }
+    let remote = match &s.remotes[..] {
+        [] => return Err("this repository has no remote to push to"),
+        [one] => one.clone(),
+        many if many.iter().any(|r| r == "origin") => "origin".to_string(),
+        _ => return Err("several remotes: push once in the terminal to choose one"),
+    };
+    let to = format!("{remote}/{}", s.branch);
+    Ok((Some(remote), to))
+}
+
+/// Discover worktrees without running Git or reading their local configuration.
+fn repository(path: &Path) -> Option<PathBuf> {
+    path.canonicalize()
+        .ok()?
+        .ancestors()
+        .find(|dir| dir.join(".git").exists())
+        .map(Path::to_owned)
+}
+
 impl Editor {
+    pub(crate) fn check_git_target(&mut self, target: &GitTarget) -> bool {
+        if self.git_shown() && self.git_view.target() == *target {
+            return true;
+        }
+        self.error("Git repository changed. Review the selected repository and try again.");
+        false
+    }
+
+    fn scan_repositories(&mut self) {
+        let Some(dir) = self.git_view.workspace.clone() else {
+            return;
+        };
+        let Some(notify) = self.git_view.notify.clone() else {
+            return;
+        };
+        self.git_view.scan += 1;
+        let scan = self.git_view.scan;
+        let folder = self.doc.path.clone().unwrap_or_else(|| dir.clone());
+        std::thread::spawn(move || {
+            let mut roots = Vec::new();
+            let here = repository(&dir);
+            let current = repository(&folder);
+            roots.extend(here);
+            roots.extend(current.clone());
+            if let Ok(entries) = dir.read_dir() {
+                for entry in entries.flatten() {
+                    if entry.file_type().is_ok_and(|t| t.is_dir()) && entry.path().join(".git").exists() {
+                        if let Ok(path) = entry.path().canonicalize() {
+                            roots.push(path);
+                        }
+                    }
+                }
+            }
+            notify(Answer::Repositories(scan, roots, current));
+        });
+    }
+
+    /// Add an existing working tree for this session, without changing the editor's cwd.
+    pub(crate) fn add_repository(&mut self, name: &str) {
+        let dir = PathBuf::from(crate::languages::expand_home(name));
+        let Some(root) = repository(&dir).filter(|_| dir.is_dir()) else {
+            return self.error(format!("not a Git working tree: {}", dir.display()));
+        };
+        if !self.git_shown() || self.focus != Focus::Git {
+            self.toggle_git();
+        }
+        let v = &mut self.git_view;
+        if !v.added.contains(&root) {
+            v.added.push(root.clone());
+        }
+        self.pick_repository(root);
+    }
+
+    /// The user chose `root`.
+    fn pick_repository(&mut self, root: PathBuf) {
+        self.select_repository(root.clone());
+        // Not while git is busy.
+        if self.git_view.active.as_ref() == Some(&root) {
+            self.git_view.picked = true;
+        }
+    }
+
+    /// Takes in what a scan found: what is gone goes, the active repository too.
+    fn list_repositories(&mut self, mut roots: Vec<PathBuf>) {
+        let there = |root: &PathBuf| root.join(".git").exists();
+        let v = &mut self.git_view;
+        v.added.retain(there);
+        roots.extend(v.added.iter().cloned());
+        let gone = v.active.as_ref().is_some_and(|root| !there(root));
+        if gone && !v.working {
+            v.active = None;
+            v.picked = false;
+            v.selection += 1;
+            v.found = None;
+            v.unfolded = None;
+            v.parts = None;
+            v.group = None;
+            v.asked_at = None;
+            v.stale = true;
+        }
+        roots.extend(v.active.clone());
+        roots.sort();
+        roots.dedup();
+        v.repositories = roots;
+        v.lay_out();
+        if gone && v.active.is_none() {
+            let focus = self.focus;
+            self.close_diff();
+            self.focus = focus;
+        }
+    }
+
+    fn select_repository(&mut self, root: PathBuf) {
+        if self.git_view.working {
+            return self.info("git is still busy with the last change");
+        }
+        if self.git_view.active.as_ref() != Some(&root) {
+            self.close_diff();
+            let v = &mut self.git_view;
+            if let Some(status) = v.status() {
+                let previous = status.root.clone();
+                v.repositories.push(previous);
+            }
+            v.repositories.push(root.clone());
+            v.repositories.sort();
+            v.repositories.dedup();
+            v.selection += 1;
+            v.active = Some(root);
+            v.found = None;
+            v.unfolded = None;
+            v.parts = None;
+            v.group = None;
+            v.asked_at = None;
+            v.stale = true;
+            v.lay_out();
+        }
+        let v = &mut self.git_view;
+        v.selected = v.repositories.len() + 1;
+        v.top = 0;
+    }
+
     pub fn git_shown(&self) -> bool {
         self.git_view.open && !self.opts.filetree
     }
@@ -227,6 +443,11 @@ impl Editor {
             self.show_sessions(false);
             self.hide_page();
             self.git_view.stale = true;
+            if self.git_view.active.as_ref().is_some_and(|root| {
+                self.git_view.folder != *root || self.git_view.status().is_some_and(|s| s.root != *root)
+            }) {
+                self.git_view.found = None;
+            }
             self.git_view.lay_out();
             self.focus = Focus::Git;
         } else if self.focus == Focus::Git {
@@ -240,6 +461,23 @@ impl Editor {
         let show = !(self.git_shown() && self.focus == Focus::Git);
         if show {
             self.leave_mode();
+            let listing = self
+                .explore
+                .as_ref()
+                .or_else(|| self.tree.as_ref().filter(|_| self.tree_shown()));
+            if let Some(ex) = listing {
+                self.git_view.workspace = Some(ex.dir.clone());
+            } else if self.git_view.workspace.is_none() {
+                self.git_view.workspace = std::env::current_dir().ok();
+            }
+            // The current file's, so that no key acts on the one from before.
+            if self.git_view.active.is_some() && !self.git_view.picked {
+                let here = self.doc.path.as_deref().and_then(repository);
+                if let Some(root) = here.filter(|r| self.git_view.active.as_ref() != Some(r)) {
+                    self.select_repository(root);
+                }
+            }
+            self.scan_repositories();
             self.explore = None;
             self.git_view.group = None;
         }
@@ -248,6 +486,11 @@ impl Editor {
 
     /// The folder to look at: the one listed, or for the page the current file's.
     fn git_folder(&self) -> Option<PathBuf> {
+        if self.git_shown() {
+            if let Some(root) = &self.git_view.active {
+                return Some(root.clone());
+            }
+        }
         if let Some(ex) = &self.explore {
             return Some(ex.dir.clone());
         }
@@ -260,11 +503,67 @@ impl Editor {
         }
         let file = self.doc.path.as_deref().and_then(|p| p.canonicalize().ok());
         let folder = file.and_then(|p| p.parent().map(Path::to_path_buf));
-        folder.or_else(|| std::env::current_dir().ok())
+        folder
+            .or_else(|| self.git_view.workspace.clone())
+            .or_else(|| std::env::current_dir().ok())
+    }
+
+    /// The folder of the listing or comparison open beside the page, when the page shows
+    /// a repository that was selected.
+    fn beside_folder(&self) -> Option<PathBuf> {
+        self.git_view.active.as_ref().filter(|_| self.git_shown())?;
+        match &self.explore {
+            Some(ex) => Some(ex.dir.clone()),
+            None => self.diff_path()?.parent().map(Path::to_path_buf),
+        }
+    }
+
+    /// Looks at the repository beside the page, if it is another one.
+    fn look_beside(&mut self) {
+        let Some(folder) = self.beside_folder() else {
+            // An answer on its way is for nothing then.
+            self.git_view.beside.root = None;
+            self.git_view.beside.asked = None;
+            return;
+        };
+        let v = &mut self.git_view;
+        let Some(notify) = v.notify.clone() else { return };
+        let b = &mut v.beside;
+        b.stale |= v.stale && !v.busy;
+        let wait = EVERY.max(b.took * 10);
+        let due = b.stale || folder != b.folder || b.asked.is_none_or(|t| t.elapsed() >= wait);
+        if b.busy || !due {
+            return;
+        }
+        let root = repository(&folder).filter(|r| v.active.as_ref() != Some(r));
+        if root != b.root {
+            b.status = None;
+        }
+        b.stale = false;
+        b.asked = Some(Instant::now());
+        b.folder = folder.clone();
+        b.root = root;
+        if b.root.is_none() {
+            return;
+        }
+        b.busy = true;
+        let allowed = v.allowed.clone();
+        std::thread::spawn(move || {
+            let result = crate::git::look(&folder, &allowed);
+            notify(Answer::Beside(Looked { folder, result }));
+        });
+    }
+
+    /// Compares again when the comparison's repository has a new commit.
+    fn commit_seen(&mut self, root: &Path, commit: Option<String>) {
+        if let Some(path) = self.diff_is_behind(root, commit) {
+            self.ask_committed(path);
+        }
     }
 
     /// Looks again when it is time to. The main loop calls this after each batch.
     pub fn git_tick(&mut self) {
+        self.look_beside();
         let Some(folder) = self.git_folder() else { return };
         let v = &mut self.git_view;
         let Some(notify) = v.notify.clone().filter(|_| !v.busy) else {
@@ -291,13 +590,54 @@ impl Editor {
     /// Runs `f`, which asks git something, on a thread.
     fn ask_git(&mut self, f: impl FnOnce() -> Answer + Send + 'static) {
         if let Some(notify) = self.git_view.notify.clone() {
-            std::thread::spawn(move || notify(f()));
+            let selection = self.git_view.selection;
+            std::thread::spawn(move || {
+                let answer = f();
+                match answer {
+                    Answer::Did(..) | Answer::Part(..) => notify(answer),
+                    _ => notify(Answer::Comparison(selection, Box::new(answer))),
+                }
+            });
         }
     }
 
     pub fn git_answered(&mut self, answer: Answer) {
         match answer {
+            Answer::Repositories(scan, roots, preferred) => {
+                if scan != self.git_view.scan || !self.git_shown() {
+                    return;
+                }
+                self.list_repositories(roots);
+                let v = &mut self.git_view;
+                if v.active.is_none() {
+                    // Keep following the current file when there is just one project.
+                    if v.repositories.len() == 1 && preferred.is_some() {
+                        return;
+                    }
+                    if let Some(root) = preferred.or_else(|| v.repositories.first().cloned()) {
+                        self.select_repository(root);
+                    }
+                }
+            }
+            Answer::Comparison(selection, answer) => {
+                if selection == self.git_view.selection {
+                    self.git_answered(*answer);
+                }
+            }
             Answer::Looked(l) => self.git_looked(l),
+            Answer::Beside(l) => {
+                let b = &mut self.git_view.beside;
+                b.busy = false;
+                b.took = b.asked.map_or(Duration::ZERO, |t| t.elapsed());
+                if b.root.is_none() || b.folder != l.folder {
+                    return;
+                }
+                b.status = l.result.ok();
+                let newer = b.status.as_ref().map(|s| (s.root.clone(), s.commit.clone()));
+                if let Some((root, commit)) = newer {
+                    self.commit_seen(&root, commit);
+                }
+            }
             Answer::Files(id, Ok(files)) => {
                 self.git_view.unfolded = Some((id.clone(), files.clone()));
                 self.git_view.parts = None;
@@ -337,7 +677,9 @@ impl Editor {
                 self.git_view.stale = true;
                 // Only while the user is on the page: elsewhere the keys being typed
                 // would answer it.
-                let here = self.focus == Focus::Git && self.git_shown();
+                let target = self.git_view.push_target.take();
+                let here =
+                    self.focus == Focus::Git && self.git_shown() && target.is_none_or(|t| t == self.git_view.target());
                 if let (Problem::Behind(n), true) = (&p, here && self.ide.menu.is_none() && self.mode == Mode::Normal) {
                     self.message = None;
                     return self.ask_behind(what, *n);
@@ -424,6 +766,18 @@ impl Editor {
         let before: Option<Vec<Change>> = group(v);
         v.busy = false;
         v.took = v.asked.map_or(Duration::ZERO, |t| t.elapsed());
+        if let Some(active) = v.active.as_ref().filter(|_| !self.opts.filetree && v.open) {
+            if active != &looked.folder {
+                v.stale = true;
+                return;
+            }
+            if looked.result.as_ref().is_ok_and(|s| s.root != *active) {
+                // Git walked up into a parent after a working tree disappeared.
+                v.found = Some(Err(Problem::NotARepository));
+                v.lay_out();
+                return;
+            }
+        }
         v.folder = looked.folder;
         v.found = Some(looked.result);
         v.lay_out();
@@ -435,14 +789,21 @@ impl Editor {
         let v = &self.git_view;
         let newer = v.status().map(|s| (s.root.clone(), s.commit.clone()));
         if let Some((root, commit)) = newer {
-            if let Some(path) = self.diff_is_behind(&root, commit) {
-                self.ask_committed(path);
+            // One of them can be inside the other.
+            let beside = self.git_view.beside.root.as_ref();
+            if !beside.is_some_and(|b| b.starts_with(&root)) {
+                self.commit_seen(&root, commit);
             }
         }
     }
 
     pub(crate) fn git_key(&mut self, c: char) {
         let v = &mut self.git_view;
+        if matches!(v.rows.get(v.selected), Some(Row::Repository(root)) if Some(root) != v.active.as_ref())
+            && matches!(c, 'a' | 'c' | 'A' | 's' | 'S' | 'r' | 'p' | 'P' | 'd')
+        {
+            return self.info("Enter selects this repository first");
+        }
         let last = v.rows.len().saturating_sub(1);
         let half = (v.height / 2).max(1);
         v.selected = match c {
@@ -452,9 +813,11 @@ impl Editor {
             'G' | keys::END => last,
             c if c == ctrl('d') || c == keys::PAGE_DOWN => v.selected + half,
             c if c == ctrl('u') || c == keys::PAGE_UP => v.selected.saturating_sub(half),
+            '+' => return self.open_cmdline(':', "Git ".into(), None, None),
             'R' => {
                 v.stale = true;
                 v.group_stale = true;
+                self.scan_repositories();
                 return;
             }
             '>' | '<' => return self.step_change(c),
@@ -629,6 +992,14 @@ impl Editor {
 
     fn open_git_row(&mut self) {
         let v = &mut self.git_view;
+        match v.rows.get(v.selected) {
+            Some(Row::Repository(root)) => {
+                let root = root.clone();
+                return self.pick_repository(root);
+            }
+            Some(Row::AddRepository) => return self.open_cmdline(':', "Git ".into(), None, None),
+            _ => {}
+        }
         if let Some(Err(Problem::Filters(root))) = &v.found {
             v.allowed.push(root.clone());
             v.stale = true;
@@ -679,6 +1050,7 @@ impl Editor {
                 });
             }
             Row::Write(_) => return self.type_commit(),
+            Row::Push(_) => return self.push(),
             Row::Title(title @ ("Staged" | "Changes")) => {
                 let staged = *title == "Staged";
                 if self.opts.dock && self.shows_commit(group_id(staged)) == Some(true) {
@@ -687,7 +1059,7 @@ impl Editor {
                 }
                 return self.ask_group(staged, true);
             }
-            Row::Title(_) | Row::Note(_) => return,
+            Row::Title(_) | Row::Note(_) | Row::Repository(_) | Row::AddRepository => return,
         };
         let path = root.join(&c.path);
         if path.is_dir() {
@@ -728,7 +1100,10 @@ impl Editor {
         }
         self.git_view.working = true;
         match &what {
-            Do::Push { to, .. } => self.info(format!("pushing to {to}…")),
+            Do::Push { to, .. } => {
+                self.git_view.push_target = Some(self.git_view.target());
+                self.info(format!("pushing to {to}…"));
+            }
             Do::Pull { from, .. } => self.info(format!("pulling from {from}…")),
             _ => {}
         }
@@ -739,6 +1114,7 @@ impl Editor {
     }
 
     fn git_did(&mut self, what: Do) {
+        self.git_view.push_target = None;
         self.git_view.working = false;
         self.git_view.stale = true;
         self.git_view.group_stale = true;
@@ -838,7 +1214,14 @@ impl Editor {
             "Keep it"
         };
         let items = [no, yes].map(|i| (i.to_string(), String::new())).to_vec();
-        self.open_menu(Menu::new(title, items, MenuAction::Discard { change: c }));
+        self.open_menu(Menu::new(
+            title,
+            items,
+            MenuAction::Discard {
+                target: self.git_view.target(),
+                change: c,
+            },
+        ));
     }
 
     /// The answer to [`Editor::ask_discard`] was yes.
@@ -1014,20 +1397,14 @@ impl Editor {
             return self.info("not on a branch, so there is nothing to push");
         }
         let behind = s.behind;
-        let (new_on, to) = if let Some(to) = s.follows.clone() {
-            if s.upstream && s.ahead == 0 && behind == 0 {
+        if s.upstream && s.ahead == 0 && behind == 0 {
+            if let Some(to) = &s.follows {
                 return self.info(format!("nothing to push: {to} has it all"));
             }
-            (None, to)
-        } else {
-            let remote = match &s.remotes[..] {
-                [] => return self.info("this repository has no remote to push to"),
-                [one] => one.clone(),
-                many if many.iter().any(|r| r == "origin") => "origin".to_string(),
-                _ => return self.info("several remotes: push once in the terminal to choose one"),
-            };
-            let to = format!("{remote}/{branch}");
-            (Some(remote), to)
+        }
+        let (new_on, to) = match push_destination(s) {
+            Ok(target) => target,
+            Err(why) => return self.info(why),
         };
         let what = Do::Push {
             head,
@@ -1079,7 +1456,15 @@ impl Editor {
             dropping: Some(behind),
         };
         let items = items.map(|i| (i, String::new())).to_vec();
-        self.open_menu(Menu::new(title, items, MenuAction::Behind { pull, force }));
+        self.open_menu(Menu::new(
+            title,
+            items,
+            MenuAction::Behind {
+                target: self.git_view.target(),
+                pull,
+                force,
+            },
+        ));
     }
 
     /// Asks before making one commit of the selected one and all newer ones.
@@ -1103,12 +1488,22 @@ impl Editor {
         let what = Do::Squash { head, oldest, count };
         // First what changes nothing, as Enter takes it.
         let items = ["Keep them", "Squash them"].map(|i| (i.to_string(), String::new()));
-        self.open_menu(Menu::new(title, items.to_vec(), MenuAction::Git { what }));
+        self.open_menu(Menu::new(
+            title,
+            items.to_vec(),
+            MenuAction::Git {
+                target: self.git_view.target(),
+                what,
+            },
+        ));
     }
 
     /// A click `row` rows below the page's top selects; a double click opens.
     pub(crate) fn click_git(&mut self, row: u16, x: u16, clicks: u8) {
         self.focus = Focus::Git;
+        if row == 0 && self.git_view.add_x.is_some_and(|left| (left..left + 5).contains(&x)) {
+            return self.open_cmdline(':', "Git ".into(), None, None);
+        }
         let Some(row) = row.checked_sub(self.git_view.head()) else {
             return;
         };
@@ -1116,7 +1511,11 @@ impl Editor {
         if at < self.git_view.rows.len() {
             self.git_view.selected = at;
             let marked = matches!(self.git_view.rows[at], Row::File(_) | Row::Title("Staged" | "Changes"));
-            if marked && x.abs_diff(self.git_view.mark_x) <= 1 {
+            if matches!(self.git_view.rows[at], Row::Repository(_) | Row::AddRepository) {
+                if clicks == 1 {
+                    self.open_git_row();
+                }
+            } else if marked && x.abs_diff(self.git_view.mark_x) <= 1 {
                 // The second click of two would be on what moved up there.
                 if clicks == 1 {
                     self.stage_row();

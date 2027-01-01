@@ -29,6 +29,19 @@ pub struct Language {
     pub highlights: Vec<String>,
     pub injections: Vec<String>,
     pub server: Option<Command>,
+    /// Time allowed for initialize, not indexing.
+    pub initialize_timeout_ms: Option<u64>,
+    /// Protocol identity can differ from the syntax grammar's name.
+    pub lsp_id: Option<String>,
+    /// Exact file basenames whose protocol identity differs from the default.
+    pub lsp_ids: std::collections::BTreeMap<String, String>,
+    /// Allow Bash language servers on Zsh files despite incomplete support.
+    pub lsp_zsh: bool,
+    /// Where a plugin installs that server, if one does.
+    pub server_bin: Option<std::path::PathBuf>,
+    /// Every folder plugins install servers in, for a `server` or `formatter` that no
+    /// plugin offers but that came with one it does.
+    pub managed_bins: Vec<std::path::PathBuf>,
     /// Servers a plugin knows for it, used when `server` isn't set.
     pub offered: Vec<Offered>,
     pub formatter: Option<Command>,
@@ -45,12 +58,14 @@ pub struct Language {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Offered {
     pub command: Command,
+    pub managed_bin: Option<std::path::PathBuf>,
+    pub health_args: Option<&'static [&'static str]>,
     pub roots: Vec<String>,
     /// How to get one.
     pub hint: String,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct Command {
     pub command: String,
     pub args: Vec<String>,
@@ -66,22 +81,118 @@ impl Language {
             .unwrap_or_else(|| format!("tree_sitter_{}", self.name))
     }
 
+    /// The grammar and the language server need not recognize the same dialect.
+    /// Bash diagnostics are not reliable for Zsh. Opt-in is explicit even when
+    /// the user selected a Bash server for their ordinary shell scripts.
+    pub fn lsp_allowed(&self, path: &Path, first_line: &str) -> bool {
+        if self.name != "bash" || self.lsp_zsh {
+            return true;
+        }
+        let file = path.file_name().and_then(|f| f.to_str()).unwrap_or("");
+        let ext = path.extension().and_then(|f| f.to_str()).unwrap_or("");
+        !(ext.eq_ignore_ascii_case("zsh")
+            || matches!(file, ".zshrc" | ".zprofile" | ".zshenv" | ".zlogin" | ".zlogout")
+            || shebang(first_line) == Some("zsh"))
+    }
+
+    /// LSP's protocol identity, independent of Tree-sitter grammar selection.
+    pub fn lsp_language_id(&self, path: &Path) -> &str {
+        let filename = path.file_name().and_then(|f| f.to_str()).unwrap_or("");
+        if let Some(id) = self.lsp_ids.get(filename).or(self.lsp_id.as_ref()) {
+            return id;
+        }
+        if self.name == "json" {
+            let ext = path.extension().and_then(|f| f.to_str()).unwrap_or("");
+            let is_config =
+                filename.ends_with(".json") && (filename.starts_with("tsconfig.") || filename.starts_with("jsconfig."));
+            let vscode_config = path.parent().and_then(Path::file_name).is_some_and(|p| p == ".vscode")
+                && matches!(
+                    filename,
+                    "settings.json" | "launch.json" | "tasks.json" | "extensions.json"
+                );
+            if ext.eq_ignore_ascii_case("jsonc") || is_config || vscode_config {
+                return "jsonc";
+            }
+        }
+        match self.name.as_str() {
+            "bash" => "shellscript",
+            "tsx" => "typescriptreact",
+            "markdown_inline" => "markdown",
+            n => n,
+        }
+    }
+
+    /// The folders to look in for a command languages.toml names, before PATH. Those of
+    /// plugins only count when it is nowhere else: pip's have a `python` too.
+    fn dirs_for(&self, cmd: &Command, first: &[std::path::PathBuf]) -> Vec<std::path::PathBuf> {
+        let mut dirs = first.to_vec();
+        if find_program(&cmd.command, first).is_none() {
+            dirs.extend(self.managed_bins.iter().cloned());
+        }
+        dirs
+    }
+
+    /// The folders to look in for its formatter, before PATH.
+    pub fn formatter_dirs(&self, first: &[std::path::PathBuf]) -> Vec<std::path::PathBuf> {
+        match &self.formatter {
+            Some(cmd) => self.dirs_for(cmd, first),
+            None => first.to_vec(),
+        }
+    }
+
     /// Its server and the files that mark a project: the one it is set to, else the first
     /// offered that is installed, looked for in `first` and then on PATH.
-    pub fn server_in(&self, first: &[std::path::PathBuf]) -> Option<(&Command, &[String])> {
-        if let Some(c) = &self.server {
-            return Some((c, &self.roots));
-        }
-        let found = self
-            .offered
-            .iter()
-            .find(|o| find_program(&o.command.command, first).is_some())?;
-        let roots = if self.roots.is_empty() {
-            &found.roots
-        } else {
-            &self.roots
+    pub fn server_in(&self, first: &[std::path::PathBuf]) -> Option<(Command, &[String])> {
+        self.server_candidates(first).into_iter().next()
+    }
+
+    /// Ordered, resolved candidates. Keep the explicit override exclusive, even if missing.
+    /// Keep the actual launch path in the command so two packages exporting the same
+    /// executable name cannot be confused when launching or reusing a server.
+    pub fn server_candidates(&self, first: &[std::path::PathBuf]) -> Vec<(Command, &[String])> {
+        let resolve = |cmd: &Command, managed: Option<&std::path::Path>, first: &[std::path::PathBuf]| {
+            let dirs = first
+                .iter()
+                .cloned()
+                .chain(managed.map(Path::to_path_buf))
+                .collect::<Vec<_>>();
+            find_program(&cmd.command, &dirs).map(|path| Command {
+                command: path.to_string_lossy().into_owned(),
+                ..cmd.clone()
+            })
         };
-        Some((&found.command, roots))
+        if let Some(c) = &self.server {
+            // One a plugin offers is only looked for where that one is installed.
+            let found = match &self.server_bin {
+                Some(bin) => resolve(c, Some(bin), first),
+                None => resolve(c, None, &self.dirs_for(c, first)),
+            };
+            return vec![(found.unwrap_or_else(|| c.clone()), &self.roots)];
+        }
+        self.offered
+            .iter()
+            .filter_map(|o| {
+                let cmd = resolve(&o.command, o.managed_bin.as_deref(), first)?;
+                let roots = if self.roots.is_empty() { &o.roots } else { &self.roots };
+                Some((cmd, roots.as_slice()))
+            })
+            .collect()
+    }
+
+    /// Probe declared for a resolved offer. Explicit overrides retain their
+    /// existing --version check; offers without one are only located.
+    pub fn health_args_for(&self, resolved: &Command, first: &[std::path::PathBuf]) -> Option<&'static [&'static str]> {
+        if self.server.is_some() {
+            return Some(&["--version"]);
+        }
+        self.offered.iter().find_map(|offer| {
+            let mut dirs = first.to_vec();
+            dirs.extend(offer.managed_bin.clone());
+            let p = find_program(&offer.command.command, &dirs)?;
+            (p == Path::new(&resolved.command) && offer.command.args == resolved.args)
+                .then_some(offer.health_args)
+                .flatten()
+        })
     }
 
     /// Whether `name` (a code fence tag, an injection name) means this language.
@@ -113,8 +224,45 @@ impl Languages {
 
     /// Adds what a plugin offers, with the languages that are new.
     pub fn offer(&mut self, servers: Vec<crate::api::LanguageServer>) {
+        self.offer_managed(
+            servers
+                .into_iter()
+                .map(|server| crate::api::ManagedServer {
+                    server,
+                    bin: None,
+                    health_args: None,
+                    named_only: false,
+                })
+                .collect(),
+        );
+    }
+
+    /// The same, for servers that are each installed in a folder of their own.
+    pub fn offer_managed(&mut self, servers: Vec<crate::api::ManagedServer>) {
         let strings = |l: &[&str]| l.iter().map(|s| s.to_string()).collect();
-        for s in servers {
+        // languages.toml may name any of them, for any language.
+        for lang in self.list.iter_mut().filter(|l| l.server_bin.is_none()) {
+            let Some(set) = &lang.server else { continue };
+            let known = servers.iter().find(|s| s.server.command == set.command);
+            lang.server_bin = known.and_then(|s| s.bin.clone());
+        }
+        for lang in &mut self.list {
+            if lang.server.is_none() && lang.formatter.is_none() {
+                continue;
+            }
+            for bin in servers.iter().filter_map(|s| s.bin.as_ref()) {
+                if !lang.managed_bins.contains(bin) {
+                    lang.managed_bins.push(bin.clone());
+                }
+            }
+        }
+        for crate::api::ManagedServer {
+            server: s,
+            bin,
+            health_args,
+            named_only: _,
+        } in servers.into_iter().filter(|s| !s.named_only)
+        {
             let at = self.list.iter().position(|l| l.name == s.language).unwrap_or_else(|| {
                 self.list.push(Language {
                     name: s.language.into(),
@@ -138,6 +286,8 @@ impl Languages {
                     args: strings(s.args),
                     config: s.config.map(str::to_string),
                 },
+                managed_bin: bin,
+                health_args,
                 roots: strings(s.roots),
                 hint: s.hint,
             });
@@ -164,6 +314,22 @@ impl Languages {
                 if let Some(l) = self.list.iter().find(|l| l.extensions.iter().any(|e| e == ext)) {
                     return Some(l);
                 }
+                // Exact case wins first (.C is C++); otherwise use the lower-case extension.
+                let lower = ext.to_ascii_lowercase();
+                if lower != ext {
+                    if let Some(l) = self.list.iter().find(|l| l.extensions.iter().any(|e| e == &lower)) {
+                        return Some(l);
+                    }
+                }
+            }
+            // `Dockerfile.*` comes last: Dockerfile.md is Markdown.
+            if let Some(l) = self.list.iter().find(|l| {
+                l.filenames.iter().any(|f| {
+                    f.strip_suffix('*')
+                        .is_some_and(|prefix| !prefix.is_empty() && file.starts_with(prefix))
+                })
+            }) {
+                return Some(l);
             }
         }
         let interpreter = shebang(first_line)?;
@@ -201,6 +367,10 @@ const KEYS: &[&str] = &[
     "highlights",
     "injections",
     "server",
+    "initialize_timeout_ms",
+    "lsp_id",
+    "lsp_ids",
+    "lsp_zsh",
     "formatter",
     "tab_width",
     "shift_width",
@@ -287,6 +457,37 @@ fn apply(lang: &mut Language, t: &toml::Table) -> Result<(), String> {
             "highlights" => lang.highlights = list()?,
             "injections" => lang.injections = list()?,
             "server" => lang.server = Some(command(v).map_err(|e| format!("server: {e}"))?),
+            "initialize_timeout_ms" => {
+                lang.initialize_timeout_ms = Some(
+                    v.as_integer()
+                        .filter(|n| (1..=3_600_000).contains(n))
+                        .ok_or("initialize_timeout_ms must be between 1 and 3600000")? as u64,
+                );
+            }
+            "lsp_id" => {
+                let id = string()?;
+                if id.trim().is_empty() {
+                    return Err("lsp_id must not be empty".into());
+                }
+                lang.lsp_id = Some(id);
+            }
+            "lsp_ids" => {
+                let ids = v.as_table().ok_or("lsp_ids must map file names to language IDs")?;
+                lang.lsp_ids = ids
+                    .iter()
+                    .map(|(file, value)| {
+                        let id = value
+                            .as_str()
+                            .filter(|id| !id.trim().is_empty())
+                            .ok_or("lsp_ids values must be nonempty strings")?;
+                        if file.is_empty() || file.contains('/') || file.contains('\\') {
+                            return Err("lsp_ids keys must be file basenames");
+                        }
+                        Ok((file.clone(), id.to_string()))
+                    })
+                    .collect::<Result<_, _>>()?;
+            }
+            "lsp_zsh" => lang.lsp_zsh = v.as_bool().ok_or("lsp_zsh must be true or false")?,
             "formatter" => lang.formatter = Some(command(v).map_err(|e| format!("formatter: {e}"))?),
             "tab_width" => lang.tab_width = Some(number()?),
             "shift_width" => lang.shift_width = Some(number()?),
@@ -348,7 +549,7 @@ pub fn find_program(cmd: &str, first: &[std::path::PathBuf]) -> Option<std::path
     let cmd = expand_home(cmd);
     if cmd.contains('/') {
         let p = std::path::PathBuf::from(cmd);
-        return p.is_file().then_some(p);
+        return executable(&p).then(|| absolute_program(p));
     }
     let path = std::env::var_os("PATH").unwrap_or_default();
     first
@@ -356,16 +557,41 @@ pub fn find_program(cmd: &str, first: &[std::path::PathBuf]) -> Option<std::path
         .cloned()
         .chain(std::env::split_paths(&path))
         .map(|d| d.join(&cmd))
-        .find(|p| p.is_file())
+        .find(|p| executable(p))
+        .map(absolute_program)
 }
 
-/// Runs `program --version` for at most two seconds. `Err` holds the first
-/// line it printed when it failed: a rustup stub for a component that isn't
-/// installed, say.
-pub fn check_runs(program: &std::path::Path) -> Result<(), String> {
+fn absolute_program(p: std::path::PathBuf) -> std::path::PathBuf {
+    if p.is_absolute() {
+        p
+    } else {
+        std::env::current_dir().map_or(p.clone(), |dir| dir.join(p))
+    }
+}
+
+fn executable(p: &Path) -> bool {
+    let Ok(meta) = p.metadata() else { return false };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Runs `program --version`, or with other `args`, for at most two seconds: whether it
+/// was done by then. `Err` holds the first line it printed when it failed: a rustup stub
+/// for a component that isn't installed, say.
+pub fn check_runs(program: &std::path::Path, args: &[&str]) -> Result<bool, String> {
     use std::process::{Command, Stdio};
     let mut child = Command::new(program)
-        .arg("--version")
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -374,7 +600,7 @@ pub fn check_runs(program: &std::path::Path) -> Result<(), String> {
     let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
     loop {
         match child.try_wait() {
-            Ok(Some(s)) if s.success() => return Ok(()),
+            Ok(Some(s)) if s.success() => return Ok(true),
             Ok(Some(_)) => {
                 let mut err = String::new();
                 if let Some(mut e) = child.stderr.take() {
@@ -386,11 +612,11 @@ pub fn check_runs(program: &std::path::Path) -> Result<(), String> {
                     .unwrap_or("exited with an error");
                 return Err(line.trim().to_string());
             }
-            // Still running after two seconds: it started, which is what matters.
+            // It started, but some are slow to, or take no notice of --version.
             Ok(None) if std::time::Instant::now() > until => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Ok(());
+                return Ok(false);
             }
             Ok(None) => std::thread::sleep(std::time::Duration::from_millis(10)),
             Err(e) => return Err(e.to_string()),
@@ -435,6 +661,9 @@ mod tests {
         let l = Languages::load(None).unwrap();
         let name = |p: &str, first: &str| l.detect(Some(Path::new(p)), first).map(|l| l.name.as_str());
         assert_eq!(name("src/main.rs", ""), Some("rust"));
+        assert_eq!(name("MAIN.PY", ""), Some("python"));
+        assert_eq!(name("source.C", ""), Some("cpp"));
+        assert_eq!(name("source.c", ""), Some("c"));
         assert_eq!(name("Cargo.lock", ""), Some("toml"));
         assert_eq!(name("/home/u/.zshrc", ""), Some("bash"));
         assert_eq!(name("script", "#!/usr/bin/env python3"), Some("python"));
@@ -442,6 +671,110 @@ mod tests {
         assert_eq!(name("notes.txt", "hello"), None);
         assert_eq!(l.find("JS").map(|l| l.name.as_str()), Some("javascript"));
         assert_eq!(l.find("sh").map(|l| l.name.as_str()), Some("bash"));
+    }
+
+    #[test]
+    fn protocol_identity_is_independent_of_grammar() {
+        let l = Languages::load(None).unwrap();
+        for (name, id) in [
+            ("settings.jsonc", "jsonc"),
+            ("SETTINGS.JSONC", "jsonc"),
+            ("tsconfig.json", "jsonc"),
+            ("tsconfig.build.json", "jsonc"),
+            ("jsconfig.json", "jsonc"),
+            (".vscode/settings.json", "jsonc"),
+            ("strict.json", "json"),
+            ("settings.json", "json"),
+            ("tsconfiguration.json", "json"),
+        ] {
+            let path = Path::new(name);
+            let lang = l.detect(Some(path), "").unwrap();
+            assert_eq!(lang.name, "json", "{name} keeps its grammar");
+            assert_eq!(lang.lsp_language_id(path), id, "{name}");
+        }
+        let l = Languages::load(Some(
+            r#"
+            [[language]]
+            name = "json"
+            lsp_ids = { "custom.json" = "jsonc", "tsconfig.json" = "json" }
+            [[language]]
+            name = "markdown"
+            lsp_id = "markdown-custom"
+        "#,
+        ))
+        .unwrap();
+        let json = l.get("json").unwrap();
+        assert_eq!(json.lsp_language_id(Path::new("custom.json")), "jsonc");
+        assert_eq!(json.lsp_language_id(Path::new("tsconfig.json")), "json");
+        assert_eq!(json.lsp_language_id(Path::new("strict.json")), "json");
+        assert_eq!(
+            l.get("markdown").unwrap().lsp_language_id(Path::new("README.md")),
+            "markdown-custom"
+        );
+    }
+
+    #[test]
+    fn zsh_keeps_highlighting_but_requires_lsp_opt_in() {
+        let l = Languages::load(None).unwrap();
+        for (name, shebang) in [
+            ("test.zsh", ""),
+            ("test.ZSH", ""),
+            (".zshrc", ""),
+            (".zprofile", ""),
+            (".zshenv", ""),
+            (".zlogin", ""),
+            (".zlogout", ""),
+            ("script", "#!/usr/bin/env zsh"),
+            ("script.sh", "#!/bin/zsh"),
+            ("script.sh", "#!/usr/bin/env -S zsh -f"),
+        ] {
+            let path = Path::new(name);
+            let lang = l.detect(Some(path), shebang).unwrap();
+            assert_eq!(lang.name, "bash", "{name} keeps its grammar");
+            assert!(!lang.lsp_allowed(path, shebang), "{name} should not run Bash LSP");
+        }
+        let bash = l.get("bash").unwrap();
+        assert!(bash.lsp_allowed(Path::new(".bashrc"), ""));
+        assert!(bash.lsp_allowed(Path::new("script.sh"), "#!/bin/bash"));
+        let override_l = Languages::load(Some(
+            r#"
+            [[language]]
+            name = "bash"
+            server = { command = "bash-language-server", args = ["start"] }
+        "#,
+        ))
+        .unwrap();
+        assert!(!override_l.get("bash").unwrap().lsp_allowed(Path::new(".zshrc"), ""));
+        let opted = Languages::load(Some(
+            r#"
+            [[language]]
+            name = "bash"
+            lsp_zsh = true
+        "#,
+        ))
+        .unwrap();
+        assert!(opted.get("bash").unwrap().lsp_allowed(Path::new(".zshrc"), ""));
+    }
+
+    #[test]
+    fn a_name_with_any_extension_comes_last() {
+        let docker = "[[language]]\nname = \"dockerfile\"\nfilenames = [\"Dockerfile\", \"Dockerfile.*\"]\n";
+        let l = Languages::load(Some(docker)).unwrap();
+        let name = |p: &str| l.detect(Some(Path::new(p)), "").map(|l| l.name.as_str());
+        assert_eq!(name("Dockerfile"), Some("dockerfile"));
+        assert_eq!(name("Dockerfile.dev"), Some("dockerfile"));
+        assert_eq!(name("Dockerfile.md"), Some("markdown"));
+        assert_eq!(name("Dockerfile.PY"), Some("python"));
+        assert_eq!(name("Dockerfiles"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_slow_program_is_not_a_broken_one() {
+        let sh = |script: &str| check_runs(Path::new("/bin/sh"), &["-c", script]);
+        assert_eq!(sh("exit 0"), Ok(true));
+        assert_eq!(sh("exec sleep 30"), Ok(false));
+        assert_eq!(sh("echo no component >&2; exit 1"), Err("no component".into()));
     }
 
     #[test]

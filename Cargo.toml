@@ -1,6 +1,6 @@
 [package]
 name = "mmte"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 rust-version = "1.86"
 description = "A batteries loaded terminal IDE"

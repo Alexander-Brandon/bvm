@@ -129,6 +129,9 @@ impl Editor {
     /// The pointer moved with no button held. Returns whether that changed
     /// anything on screen.
     pub fn pointer_moved(&mut self, at: Position) -> bool {
+        if self.lsp.trust.pending.is_some() {
+            return false;
+        }
         if !self.gui() {
             return false;
         }

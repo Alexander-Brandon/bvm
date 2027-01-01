@@ -356,15 +356,21 @@ impl Editor {
         let files: Vec<(u64, String)> = files.map(|p| (p.doc.id, p.doc.display_name())).collect();
         let mut written = 0;
         let mut notes = String::new();
+        let mut reattach = Vec::new();
         for (id, name) in files {
-            let write = |ed: &mut Editor| {
+            let mut write = |ed: &mut Editor| {
                 if !force && ed.doc.changed_on_disk() {
                     return Err(format!(
                         "W12: \"{name}\" changed on disk since it was read (:wa! overwrites it)"
                     ));
                 }
                 ed.may_write(force, "wa!")?;
+                // One without a server may have waited for its folder to be made.
+                let waited = ed.doc.disk_stamp().is_none() && !ed.lsp.owners.contains_key(&id);
                 let w = ed.write_with_hooks()?;
+                if w.reattach || waited {
+                    reattach.push(id);
+                }
                 ed.plugin_write_event(false);
                 Ok(w.notes
                     .into_iter()
@@ -386,6 +392,12 @@ impl Editor {
                 // Closed by a plugin while another file was written.
                 None => {}
             }
+        }
+        if !reattach.is_empty() {
+            if reattach.contains(&self.doc.id) {
+                self.lsp_attach();
+            }
+            self.lsp_reattach_parked(&reattach);
         }
         match &failed[..] {
             [] if written > 0 => {
@@ -422,13 +434,7 @@ impl Editor {
         };
         swap(self, i);
         let (attached, was_attached) = self.borrow_attached();
-        let uri = self
-            .doc
-            .path
-            .as_deref()
-            .map(crate::lsp::path_to_uri)
-            .unwrap_or_default();
-        let open = self.lsp.running().find(|s| s.open.contains_key(&uri)).map(|s| s.id);
+        let open = self.lsp.owners.get(&self.doc.id).copied();
         let server = std::mem::replace(&mut self.ide.server, open);
         let mode = std::mem::replace(&mut self.mode, Mode::Normal);
         let (view, want_col) = (self.view, self.want_col);

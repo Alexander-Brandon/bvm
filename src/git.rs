@@ -365,15 +365,19 @@ fn own_filters(ran: &Ran) -> bool {
     }
 }
 
-/// What changed in the repository `folder` is in. `allowed` are the top folders
-/// whose filters may run.
-pub fn look(folder: &Path, allowed: &[PathBuf]) -> Result<Status, Problem> {
+fn worktree_root(folder: &Path) -> Result<PathBuf, Problem> {
     let top = git(folder, &["rev-parse", "--show-toplevel"])?;
     let top = String::from_utf8_lossy(&top).trim_end_matches('\n').to_string();
     if top.is_empty() {
         return Err(Problem::NotARepository);
     }
-    let root = PathBuf::from(top);
+    Ok(PathBuf::from(top))
+}
+
+/// What changed in the repository `folder` is in. `allowed` are the top folders
+/// whose filters may run.
+pub fn look(folder: &Path, allowed: &[PathBuf]) -> Result<Status, Problem> {
+    let root = worktree_root(folder)?;
     if !allowed.contains(&root) {
         let names = r"^filter\..*\.(clean|smudge|process)$";
         let args = [
@@ -766,6 +770,12 @@ impl Do {
 
 /// Changes the repository at `root`.
 pub fn carry_out(root: &Path, what: &Do) -> Result<(), Problem> {
+    // A missing nested .git would silently redirect the command to its parent.
+    if worktree_root(root)? != root {
+        return Err(Problem::Failed(
+            "the working tree changed; refresh the Git panel".into(),
+        ));
+    }
     match what {
         Do::Discard(c) if c.state == State::Untracked => {
             return std::fs::remove_file(root.join(&c.path)).map_err(|e| Problem::Failed(e.to_string()));

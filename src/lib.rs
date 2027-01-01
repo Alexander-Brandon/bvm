@@ -64,6 +64,7 @@ pub mod textobj;
 pub mod theme;
 pub mod theme_files;
 pub mod theme_view;
+pub mod trust;
 pub mod ui;
 pub mod undo;
 pub mod windows;

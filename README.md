@@ -44,6 +44,21 @@ In Normal mode, press Space and pause to see available commands. The letters bel
 
 In Live Grep, use Ctrl-J and Ctrl-K to move between matches, Enter to open one, and Esc to cancel. In a control panel page, press `?` for its keys.
 
+## Working with multiple Git repositories
+
+Open a folder containing your projects and press Space then `G` (or run `:Git`).
+The Git panel checks the workspace and its immediate subfolders for working
+trees. Press `R` to rescan. To add another project for this session, click
+`+ Add` or press `+`, type its folder, and press Enter. You can also run
+`:Git ../other-project` directly.
+
+Click a repository or select it with `j` and `k` and press Enter. The filled
+circle and panel title identify the active project. Press `g` to return to the
+list. Until you choose one, the panel opens on the current file's project; a
+project you chose stays. Use `a` on a file or the Changes heading to stage, or on Staged to
+unstage. You can also click the `+` and `-` marks. Press `c` to commit, then
+`P` to push to that project's remote. Switch projects to work on the next one.
+
 ## Two ways to edit
 
 ### Mouse editing
@@ -76,7 +91,25 @@ Press Space `fg` in Normal mode to find `scroll_margin` with Live Grep. The demo
 
 Add the [mmte-lsp-config](https://github.com/Alexander-Brandon/mmte-lsp-config) plugin and MMTE starts the usual server for each language, like nvim-lspconfig does for Neovim. Its README has the steps. With it, `:LspInstall` installs the usual server for the current file.
 
-Without the plugin, or for another server, name it in [languages.toml](examples/config/languages.toml), which always comes first. `:lsp` says what is running.
+Without the plugin, or for another server, name it in [languages.toml](examples/config/languages.toml), which always comes first. `:lsp` says what is running. A server must answer the initialize handshake within 30 seconds; if it does not, MMTE terminates it and tries the next configured offer, if any. Set `initialize_timeout_ms` in the language entry to override this. Indexing after initialization has no such deadline.
+
+### Workspace trust
+
+Before starting a language server in a new workspace, MMTE asks whether to trust
+the project. Language servers may execute local project code with your
+permissions. Press Tab and then Enter (or click Trust) to allow and remember it,
+or Enter or Esc (Restricted) to keep editing without LSP. The answer covers the
+whole Git repository, or the server's project directory outside one; a repository
+inside it is asked about separately. The home folder never counts as one project,
+even with a repository or a `package.json` in it. A file you reach through go to definition,
+such as a dependency's source, stays with the server that is running already.
+MMTE doesn't ask while you may be typing, such as when an install finishes: a
+message says so instead, and `:lsp trust` asks.
+Restricted decisions last for the editor session. Use `:lsp trust` to reconsider,
+or `:lsp restrict` to revoke trust and stop language servers. Trust is stored in
+the user's state directory, never read from a project. This is an automatic LSP
+launch gate, not a sandbox: explicit terminal commands, plugins and separately
+configured formatters are outside it.
 
 ## Configure
 

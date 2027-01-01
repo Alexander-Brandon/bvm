@@ -727,6 +727,11 @@ impl Host for PluginHost<'_> {
     fn language(&self) -> Option<&str> {
         self.ed.language.as_deref()
     }
+    fn configured_language_server(&self) -> Option<&str> {
+        let lang = self.ed.language.as_deref()?;
+        let server = self.ed.runtime.as_ref()?.languages.get(lang)?.server.as_ref()?;
+        Some(&server.command)
+    }
     fn edit(&mut self, f: &mut dyn FnMut(&mut dyn Edit)) {
         let ed = &mut *self.ed;
         // Inside an open step (Insert mode), the edit joins it.
@@ -824,7 +829,10 @@ impl Host for PluginHost<'_> {
             .is_some_and(|p| crate::buffers::same_file(p, path))
     }
     fn terminal(&mut self, program: Program) -> Result<u32, String> {
-        self.ed.run_program(&program)
+        self.ed.run_program(&program, self.index)
+    }
+    fn refresh_lsp(&mut self) {
+        self.ed.lsp_refresh();
     }
     fn hover(&mut self, text: &str) {
         self.ed.show_hover(text);
@@ -1070,6 +1078,15 @@ impl Editor {
             if e.enabled && e.spec.events.contains(&kind) && !matches!(e.state, State::Failed(_)) {
                 self.call_plugin(i, |p, h| p.event(ev, h));
             }
+        }
+    }
+
+    /// Completion belongs to the plugin that started the program, not to all plugins.
+    pub(crate) fn plugin_program_finished(&mut self, i: usize, pid: u32, status: i32) {
+        // Idle when its settings changed since: the new instance is told.
+        let state = self.plugins.entries.get(i).map(|e| &e.state);
+        if matches!(state, Some(State::Live(_) | State::Idle)) {
+            self.call_plugin(i, |p, h| p.program_finished(pid, status, h));
         }
     }
 

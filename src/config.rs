@@ -334,15 +334,24 @@ impl Config {
         }
 
         for name in &cfg.plugins {
-            let Some(servers) = specs.iter().find(|s| s.name == name).and_then(|s| s.servers) else {
+            let Some(spec) = specs.iter().find(|s| s.name == name) else {
                 continue;
             };
-            match servers(&cfg.plugin_config.get(name).cloned().unwrap_or_default()) {
-                Ok(s) => {
-                    cfg.tool_path.extend(s.folders);
-                    cfg.languages.offer(s.list);
+            let settings = cfg.plugin_config.get(name).cloned().unwrap_or_default();
+            if let Some(servers) = spec.servers {
+                match servers(&settings) {
+                    Ok(s) => {
+                        cfg.tool_path.extend(s.folders);
+                        cfg.languages.offer(s.list);
+                    }
+                    Err(e) => errors.push(format!("config.toml: plugin.{name}: {e}")),
                 }
-                Err(e) => errors.push(format!("config.toml: plugin.{name}: {e}")),
+            }
+            if let Some(servers) = spec.managed_servers {
+                match servers(&settings) {
+                    Ok(s) => cfg.languages.offer_managed(s),
+                    Err(e) => errors.push(format!("config.toml: plugin.{name}: {e}")),
+                }
             }
         }
 

@@ -196,6 +196,7 @@ impl Unit {
 pub struct Mouse {
     /// Where things are in the frame last drawn; later ones are on top.
     spots: Vec<(Rect, Spot)>,
+    pub(crate) trust_buttons: Option<(Rect, Rect)>,
     drag: Option<Drag>,
     /// The position option a drag has changed, saved when it ends.
     moved: Option<&'static str>,
@@ -222,6 +223,18 @@ pub struct Mouse {
 impl Mouse {
     pub(crate) fn clear_spots(&mut self) {
         self.spots.clear();
+        self.trust_buttons = None;
+    }
+
+    pub(crate) fn trust_choice(&self, at: Position) -> Option<bool> {
+        let (yes, no) = self.trust_buttons?;
+        if yes.contains(at) {
+            Some(true)
+        } else if no.contains(at) {
+            Some(false)
+        } else {
+            None
+        }
     }
 
     pub(crate) fn add_spot(&mut self, rect: Rect, spot: Spot) {
@@ -283,6 +296,15 @@ fn scroll_list(top: &mut usize, selected: &mut usize, len: usize, rows: usize, d
 
 impl Editor {
     pub fn handle_mouse(&mut self, ev: MouseEvent) {
+        if self.lsp.trust.pending.is_some() {
+            if ev.kind == MouseEventKind::Down(MouseButton::Left) {
+                // The buttons are drawn by the trust overlay, not ordinary mouse spots.
+                if let Some(answer) = self.mouse.trust_choice(Position::new(ev.column, ev.row)) {
+                    self.answer_workspace_trust(answer);
+                }
+            }
+            return;
+        }
         // A command line or a `:s///c` question is for the keys to finish.
         self.settle_style();
         if !(self.opts.mouse || self.gui()) || self.confirm.is_some() || matches!(self.mode, Mode::CmdLine { .. }) {

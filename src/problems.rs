@@ -96,6 +96,23 @@ impl Problems {
         self.files.get(path).map_or(&[], |(_, l)| l)
     }
 
+    pub(crate) fn get_for(&self, server: usize, path: &Path) -> &[Problem] {
+        self.files
+            .get(path)
+            .filter(|(s, _)| *s == server)
+            .map_or(&[], |(_, l)| l)
+    }
+
+    pub(crate) fn remove_path(&mut self, path: &Path) {
+        let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        if let Some((_, old)) = self.files.remove(&path) {
+            self.kept -= old.len();
+        }
+        if self.files.is_empty() {
+            self.full = false;
+        }
+    }
+
     /// The files with problems that `is` holds for.
     pub fn under(&self, is: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
         self.files.keys().filter(|p| is(p)).cloned().collect()

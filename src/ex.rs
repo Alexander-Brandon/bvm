@@ -240,6 +240,7 @@ impl Cursor<'_> {
 
 /// What [`Editor::write_with_hooks`] wrote, and what went wrong beside it.
 pub(crate) struct Written {
+    pub(crate) reattach: bool,
     lines: usize,
     bytes: usize,
     pub(crate) notes: Vec<String>,
@@ -264,16 +265,20 @@ impl Editor {
     /// Runs a command line (without the `:`): one command, or several with `|` between
     /// them. One that fails is the last.
     pub fn run_ex(&mut self, line: &str) {
+        self.run_ex_at(line, None);
+    }
+
+    pub(crate) fn run_ex_at(&mut self, line: &str, target: Option<&crate::git_view::GitTarget>) {
         let failed = std::mem::take(&mut self.failed);
         let mut next = Some(line.to_string());
         while let Some(line) = next.take() {
-            next = self.run_command(&line);
+            next = self.run_command(&line, target);
             if self.failed || self.quit {
                 break;
             }
             // A `:s///c` still asks; what follows waits for the last answer.
             if let Some(confirm) = self.confirm.as_mut() {
-                confirm.then = next;
+                confirm.then = next.map(|line| (line, target.cloned()));
                 break;
             }
         }
@@ -281,7 +286,7 @@ impl Editor {
     }
 
     /// Runs the first command in `line`. Returns the ones after its `|`.
-    fn run_command(&mut self, line: &str) -> Option<String> {
+    fn run_command(&mut self, line: &str, target: Option<&crate::git_view::GitTarget>) -> Option<String> {
         let chars: Vec<char> = line.chars().collect();
         let mut c = Cursor { s: &chars, i: 0 };
         // Leading colons and white space are allowed.
@@ -308,7 +313,12 @@ impl Editor {
             c.i += 1;
         }
         // Plugin commands start with a capital, and so aren't looked for here.
-        let (args, next) = c.args(full_name(&name).unwrap_or(&name));
+        let full = full_name(&name).unwrap_or(&name);
+        if matches!(full, "Commit" | "Amend" | "Rewrite" | "Stash") && target.is_some_and(|t| !self.check_git_target(t))
+        {
+            return None;
+        }
+        let (args, next) = c.args(full);
         self.run_named(line, range, &name, bang, &args);
         next
     }
@@ -560,7 +570,11 @@ impl Editor {
             "Themes" => self.pick_theme(),
             "Theme_Copy" => self.copy_theme(c.rest().trim()),
             "Theme_Save" => self.save_theme(c.rest().trim(), bang),
-            "Git" => self.toggle_git(),
+            "Git" => match self.typed_name(c.rest().trim()) {
+                Ok(Some(path)) => self.add_repository(&path),
+                Ok(None) => self.toggle_git(),
+                Err(why) => self.error(why),
+            },
             "Diff" => self.diff_action("diff.toggle"),
             "Commit" => self.commit(c.rest().trim()),
             "Amend" => self.amend(c.rest().trim()),
@@ -745,6 +759,10 @@ impl Editor {
         if other {
             // Another file: what was on disk for the old name says nothing about it.
             self.doc.forget_disk();
+            // The new path can be in a different, untrusted workspace. Never
+            // send it through the provider that owned the old path.
+            self.lsp_close(id);
+            self.ide.server = None;
         }
         self.doc.path = Some(p.into());
         self.regs.file_name = Some(p.display().to_string());
@@ -754,6 +772,11 @@ impl Editor {
             if !ok {
                 self.doc.restore_name(old, disk);
                 self.regs.file_name = old_name;
+                if other {
+                    let message = self.message.take();
+                    self.lsp_attach();
+                    self.message = message;
+                }
             } else if other {
                 // What was open of the file is what it said before.
                 for (other, modified) in self.also_open(p) {
@@ -783,14 +806,15 @@ impl Editor {
     fn named(&mut self) {
         let new = self.attach_options().0;
         let (wrap, chosen) = (self.opts.wrap, self.opts.wrap_chosen);
+        let written = self.message.take();
         if new.language != self.language {
-            let written = self.message.take();
-            self.lsp_close(self.doc.id);
             self.attach_language();
-            // That it was written matters more than how highlighting went.
-            if !self.message.as_ref().is_some_and(|m| m.error) {
-                self.message = written;
-            }
+        } else {
+            self.lsp_attach();
+        }
+        // That it was written matters more than how highlighting went.
+        if !self.message.as_ref().is_some_and(|m| m.error) {
+            self.message = written;
         }
         if chosen {
             // `:set wrap` was for this text.
@@ -832,6 +856,10 @@ impl Editor {
             Ok(w) => {
                 let notes: String = w.notes.iter().map(|n| format!(" ({n})")).collect();
                 let name = self.doc.display_name();
+                // Its folder is there now.
+                if self.lsp.no_folder || w.reattach {
+                    self.lsp_attach();
+                }
                 self.info(format!("\"{name}\" {}L, {}B written{notes}", w.lines, w.bytes));
                 self.plugin_write_event(false);
                 true
@@ -863,6 +891,7 @@ impl Editor {
         if let Err(e) = self.format_before_save() {
             notes.push(format!("not formatted: {e}"));
         }
+        let first_save = self.doc.disk_stamp().is_none();
         let saved = self
             .doc
             .save()
@@ -871,9 +900,11 @@ impl Editor {
             notes.push(format!("undo history not saved: {e}"));
         }
         self.save_global_marks();
+        let reattach = first_save && self.lsp_check_first_save();
         self.lsp_sync();
         self.lsp_did_save();
         Ok(Written {
+            reattach,
             lines: saved.lines,
             bytes: saved.bytes,
             notes,
@@ -910,7 +941,12 @@ impl Editor {
         self.save_global_marks();
         match Document::open(std::path::Path::new(path), self.undo_dir.clone()) {
             Ok(doc) => {
+                let old = self.doc.id;
                 self.replace_doc(doc);
+                // Read again, a dependency's source stays with the server that led to it.
+                if let Some(origin) = self.lsp.origins.remove(&old) {
+                    self.lsp.origins.insert(self.doc.id, origin);
+                }
                 self.close_popups();
                 self.regs.file_name = Some(path.to_string());
                 self.mode = self.rest_mode();

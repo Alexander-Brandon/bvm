@@ -27,6 +27,11 @@ theme = "default"            # or "terminal", which uses your terminal's colours
 # Language servers: the mmte-lsp-config plugin sets up the usual one for each language, and
 # https://github.com/Alexander-Brandon/mmte-lsp-config says how to add it. Without it, name
 # them in languages.toml here. That file also has a server's settings, and comes first.
+# MMTE asks for workspace trust before a language server can start.
+# Choose Restricted to continue editing without LSP. :lsp trust and :lsp restrict
+# reconsider or revoke the current workspace decision.
+# Servers have 30 seconds to initialize (not to finish indexing); override per language
+# with initialize_timeout_ms in languages.toml.
 
 # Folders searched before PATH for language servers and formatters.
 # tool_path = ["~/.local/bin"]

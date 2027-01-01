@@ -258,7 +258,7 @@ impl Editor {
                 let found = complete_path(&word, false).into_iter();
                 found.map(|p| p.replace('%', "\\%").replace('|', "\\|")).collect()
             }
-            "Explore" => complete_path(&word, true),
+            "Explore" | "Git" => complete_path(&word, true),
             "set" => complete_option(&word),
             "colorscheme" => {
                 let mut names: Vec<String> = self.themes().into_iter().map(|(n, _)| n).collect();

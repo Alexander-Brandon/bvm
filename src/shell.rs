@@ -312,6 +312,8 @@ pub struct Shell {
     pub(crate) command: Option<String>,
     /// It is instead the name of a program run without a shell, once.
     direct: bool,
+    /// Plugin that started a direct program, if any.
+    owner: Option<usize>,
     /// Rows scrolled back from the newest.
     pub back: usize,
     /// Selected with the mouse, until something is typed.
@@ -819,7 +821,7 @@ impl Editor {
 
     /// Runs a program in the terminal pane for a plugin, shown but without the keys.
     /// Returns its process.
-    pub(crate) fn run_program(&mut self, p: &Program) -> Result<u32, String> {
+    pub(crate) fn run_program(&mut self, p: &Program, owner: usize) -> Result<u32, String> {
         let (program, args) = p.args.split_first().ok_or("no program was named")?;
         if self.shell.under.is_some() {
             // It may be over without the pane knowing yet.
@@ -838,6 +840,7 @@ impl Editor {
         let pid = running.pty.id();
         self.cover_shell(&p.name);
         self.shell.direct = true;
+        self.shell.owner = Some(owner);
         self.shell.running = Some(running);
         self.shell.shown = true;
         Ok(pid)
@@ -847,6 +850,14 @@ impl Editor {
     /// to the code.
     fn end_command(&mut self) {
         let Some(under) = self.shell.under.take() else { return };
+        // A new command may replace an ended program before terminal_tick sees it.
+        if self.shell.ended.is_none() {
+            if let (Some(owner), Some(r)) = (self.shell.owner, &mut self.shell.running) {
+                if let Some(status) = r.pty.ended() {
+                    self.finished_programs.push((owner, r.pty.id(), status));
+                }
+            }
+        }
         let shown = self.shell.shown && under.shown;
         self.shell = *under;
         self.shell.shown = shown;
@@ -1044,6 +1055,9 @@ impl Editor {
         for id in agents {
             self.tick_shell(Some(id));
         }
+        for (owner, pid, status) in std::mem::take(&mut self.finished_programs) {
+            self.plugin_program_finished(owner, pid, status);
+        }
     }
 
     /// Does that for the terminal, or the agent with an id.
@@ -1065,14 +1079,14 @@ impl Editor {
             return;
         }
         if shell.under.is_some() {
-            // The end of its output can come just before its status.
-            let last = Instant::now() + Duration::from_millis(50);
-            let mut status = status;
-            while status.is_none() && Instant::now() < last {
-                thread::sleep(Duration::from_millis(1));
-                status = r.pty.ended();
+            // EOF is not an exit status. A program can close its streams and
+            // continue running; wait for the actual status on a later tick.
+            let Some(status) = status else { return };
+            if shell.ended.is_none() {
+                if let Some(owner) = shell.owner {
+                    self.finished_programs.push((owner, r.pty.id(), status));
+                }
             }
-            let status = status.unwrap_or(0);
             self.redraw |= shell.ended != Some(status);
             shell.ended = Some(status);
             if status == 0 && all_read && shell.blank() {

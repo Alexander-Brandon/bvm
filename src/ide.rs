@@ -69,41 +69,23 @@ pub enum MenuAction {
         actions: Vec<(char, String)>,
     },
     /// `diagnostic.list`: the server that reported each, and where it is.
-    Problems {
-        places: Vec<(usize, Location)>,
-    },
+    Problems { places: Vec<(usize, Location)> },
     /// The buffer list: the document each item shows.
-    Buffers {
-        ids: Vec<u64>,
-    },
+    Buffers { ids: Vec<u64> },
     /// Quitting would end what runs in a pane.
-    Running {
-        restart: bool,
-    },
+    Running { restart: bool },
     /// Closing an agent's tab would end what runs in it.
-    CloseAgent {
-        id: u64,
-    },
+    CloseAgent { id: u64 },
     /// `:session`: the session each item opens.
-    Sessions {
-        list: Vec<crate::session::Info>,
-    },
+    Sessions { list: Vec<crate::session::Info> },
     /// The theme each item is.
-    Themes {
-        names: Vec<String>,
-    },
+    Themes { names: Vec<String> },
     /// `dock.pick`: the view each item opens.
-    Views {
-        views: Vec<crate::panel::View>,
-    },
+    Views { views: Vec<crate::panel::View> },
     /// Keep the session or delete it.
-    DeleteSession {
-        info: crate::session::Info,
-    },
+    DeleteSession { info: crate::session::Info },
     /// Move this file or folder to the Trash, or keep it.
-    Trash {
-        path: PathBuf,
-    },
+    Trash { path: PathBuf },
     /// Leave the files as they are, or replace `query` in them, `count` times in so many.
     Replace {
         query: String,
@@ -112,24 +94,23 @@ pub enum MenuAction {
     },
     /// Leave the repository as it is, or have git do this.
     Git {
+        target: crate::git_view::GitTarget,
         what: crate::git::Do,
     },
     Discard {
+        target: crate::git_view::GitTarget,
         change: crate::git::Change,
     },
     /// Save, don't save or cancel, before closing this file or quitting.
-    Unsaved {
-        quit: bool,
-    },
+    Unsaved { quit: bool },
     /// A push stopped by commits that aren't here: cancel, or one of these.
     Behind {
+        target: crate::git_view::GitTarget,
         pull: crate::git::Do,
         force: crate::git::Do,
     },
     /// `find.files`: the file each item opens; several when marked.
-    Files {
-        paths: Vec<std::path::PathBuf>,
-    },
+    Files { paths: Vec<std::path::PathBuf> },
     /// `find.grep`: each hit's file, line and column, 0-based.
     Grep {
         root: std::path::PathBuf,
@@ -214,6 +195,8 @@ pub struct Ide {
     pub server: Option<usize>,
     /// It has none because none of those a plugin offers is installed.
     pub server_wanted: bool,
+    /// A configured candidate failed; retry only on an explicit recovery trigger.
+    pub server_failed: bool,
     pub popup: Option<Popup>,
     pub menu: Option<Menu>,
     pub completion: Option<Completion>,
@@ -238,16 +221,6 @@ const FORMAT_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn is_word(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
-}
-
-/// LSP's language identifiers where they differ from mmte's language names.
-fn language_id(name: &str) -> &str {
-    match name {
-        "bash" => "shellscript",
-        "tsx" => "typescriptreact",
-        "markdown_inline" => "markdown",
-        n => n,
-    }
 }
 
 fn kind_name(k: u64) -> &'static str {
@@ -811,26 +784,199 @@ impl Editor {
     pub(crate) fn lsp_attach(&mut self) {
         self.ide.server = None;
         self.ide.server_wanted = false;
-        let (Some(rt), Some(lang), Some(path)) = (self.runtime.clone(), self.language.clone(), self.doc.path.clone())
-        else {
+        self.ide.server_failed = false;
+        self.lsp.trust.reset_prompt();
+        self.lsp.no_folder = false;
+        let id = self.doc.id;
+        let from = self.lsp.sent_by.take().or_else(|| {
+            self.lsp
+                .owners
+                .get(&id)
+                .copied()
+                .filter(|_| self.lsp.dependencies.contains(&id))
+        });
+        let attached = self
+            .runtime
+            .as_ref()
+            .and_then(|rt| rt.languages.get(self.language.as_deref()?))
+            .cloned()
+            .zip(self.doc.path.clone());
+        let Some((lang, path)) = attached else {
+            self.lsp_set_owner(id, None, "");
             return;
         };
-        let Some(lang) = rt.languages.get(&lang).cloned() else {
+        let first_line: String = self.doc.text.line(0).chars().take(200).collect();
+        if !lang.lsp_allowed(&path, &first_line) {
+            self.lsp_set_owner(id, None, "");
             return;
-        };
-        match self.lsp.server_for(&lang, &path) {
-            Ok(id) => self.ide.server = id,
-            Err(e) => self.error(e),
         }
-        if self.ide.server.is_none() && self.lsp.enabled() && lang.server_in(&self.lsp.tool_path).is_none() {
-            if let Some(o) = lang.offered.first() {
-                self.ide.server_wanted = true;
-                if self.lsp.hinted.insert(lang.name.clone()) && !self.message.as_ref().is_some_and(|m| m.error) {
-                    self.info(format!("no language server for {}: {}", lang.name, o.hint));
+        let mut selected = match self.lsp.server_for(&lang, &path) {
+            Ok(id) => id,
+            Err(e) => {
+                self.error(e);
+                None
+            }
+        };
+        // The source of a dependency stays with the server that led to it, which needs
+        // no new answer.
+        let mut dependency = false;
+        if self.lsp.trust.pending.is_some() {
+            let from = from.filter(|f| self.lsp.takes(*f, &lang));
+            if let Some(from) = from.or_else(|| self.lsp.origin_server(id, &lang)) {
+                self.lsp.trust.reset_prompt();
+                selected = Some(from);
+                dependency = true;
+            }
+        }
+        self.lsp_set_owner(id, selected, lang.lsp_language_id(&path));
+        let origin = selected.filter(|_| dependency).and_then(|s| self.lsp.get(s));
+        if let Some(origin) = origin.map(|s| (s.command.clone(), s.root.clone())) {
+            self.lsp.dependencies.insert(id);
+            self.lsp.origins.insert(id, origin);
+        } else {
+            self.lsp.dependencies.remove(&id);
+            self.lsp.origins.remove(&id);
+        }
+        self.ide.server = selected;
+        if self.lsp.trust.restricted.is_some() {
+            self.redraw = true;
+            return;
+        }
+        if self.lsp.no_folder {
+            return;
+        }
+        if selected.is_none() && self.lsp.enabled() {
+            if lang.server_in(&self.lsp.tool_path).is_none() {
+                if let Some(o) = lang.offered.first() {
+                    self.ide.server_wanted = true;
+                    if self.lsp.hinted.insert(lang.name.clone()) && !self.message.as_ref().is_some_and(|m| m.error) {
+                        self.info(format!("no language server for {}: {}", lang.name, o.hint));
+                    }
                 }
+            } else {
+                self.ide.server_failed = true;
             }
         }
         self.lsp_sync();
+    }
+
+    /// [`Editor::lsp_attach`] when it isn't for something the user just did. They may be in
+    /// the middle of typing, so what would be a question is a message, returned as well.
+    pub(crate) fn lsp_attach_quietly(&mut self) -> Option<String> {
+        let asked = self.lsp.trust.pending.clone();
+        self.lsp_attach();
+        if self.lsp.trust.pending == asked {
+            return None;
+        }
+        let root = self.lsp.trust.defer()?;
+        let hint = format!(
+            "{} isn't trusted yet: :lsp trust starts its language server",
+            rel_path(&root)
+        );
+        self.info(hint.clone());
+        Some(hint)
+    }
+
+    /// Files in the background that lost their server when they were saved, as they now
+    /// belong to another project. Those on screen get its server at once if it is
+    /// trusted; the rest wait until they are gone to.
+    pub(crate) fn lsp_reattach_parked(&mut self, ids: &[u64]) {
+        let Some(rt) = self.runtime.clone() else {
+            return;
+        };
+        for p in self.parked.iter().filter(|p| ids.contains(&p.doc.id)) {
+            if !self.windows.shows(p.doc.id) {
+                continue;
+            }
+            let Some(path) = p.doc.path.as_deref() else { continue };
+            let first: String = p.doc.text.line(0).chars().take(200).collect();
+            let lang = rt.languages.detect(Some(path), &first);
+            if let Some(lang) = lang.filter(|l| l.lsp_allowed(path, &first)) {
+                self.lsp.start_trusted(lang, path);
+            }
+        }
+        self.lsp_reconcile_parked();
+    }
+
+    /// Change ownership atomically: close the old document before opening the new
+    /// one, clear stale diagnostics/encoding and drop outstanding replies.
+    fn lsp_set_owner(&mut self, id: u64, selected: Option<usize>, wire_id: &str) {
+        let previous = self.lsp.owners.get(&id).copied();
+        let same_id = self.lsp.wire_ids.get(&id).is_some_and(|s| s == wire_id);
+        if previous == selected && (selected.is_none() || same_id) {
+            return;
+        }
+        if let Some(old) = previous {
+            if let Some(server) = self.lsp.get(old) {
+                server.cancel_like(|p| !matches!(p, Pending::Initialize | Pending::Shutdown));
+            }
+            if let Some(path) = std::iter::once(&self.doc)
+                .chain(self.parked.iter().map(|p| &p.doc))
+                .find(|d| d.id == id)
+                .and_then(|d| d.path.clone())
+            {
+                self.ide.problems.remove_path(&path);
+            }
+            self.lsp_close(id);
+            if Some(old) != selected && self.lsp.retire_if_unused(old) {
+                self.ide.problems.remove_server(old);
+            }
+            if id == self.doc.id {
+                self.close_popups();
+            }
+        }
+        if let Some(selected) = selected {
+            self.lsp.owners.insert(id, selected);
+            self.lsp.wire_ids.insert(id, wire_id.to_string());
+        }
+    }
+
+    /// A reload can change the selected provider of a parked buffer as well.
+    /// Reuse already-started approved servers, otherwise reopen on focus.
+    pub(crate) fn lsp_reconcile_parked(&mut self) {
+        let Some(rt) = self.runtime.clone() else {
+            return;
+        };
+        let choices: Vec<_> = self
+            .parked
+            .iter()
+            .map(|p| {
+                let d = &p.doc;
+                let first: String = d.text.line(0).chars().take(200).collect();
+                let found = d.path.as_deref().and_then(|path| {
+                    let lang = rt.languages.detect(Some(path), &first)?;
+                    if !lang.lsp_allowed(path, &first) {
+                        return None;
+                    }
+                    let owner = self.lsp.owners.get(&d.id).copied();
+                    let library =
+                        owner.filter(|o| self.lsp.dependencies.contains(&d.id) && self.lsp.library(*o, lang, path));
+                    let server = self.lsp.existing_for(lang, path).or(library)?;
+                    Some((server, lang.lsp_language_id(path).to_string()))
+                });
+                (d.id, found)
+            })
+            .collect();
+        for (id, choice) in choices {
+            let (server, wire) = choice.map_or((None, String::new()), |(s, w)| (Some(s), w));
+            self.lsp_set_owner(id, server, &wire);
+        }
+        self.lsp_sync();
+    }
+
+    /// Only called by a real key or a click on a button.
+    pub(crate) fn answer_workspace_trust(&mut self, yes: bool) {
+        let Some(result) = self.lsp.trust.answer(yes) else {
+            return;
+        };
+        self.lsp_attach();
+        self.lsp_reconcile_parked();
+        if let Err(e) = result {
+            self.error(format!("could not save workspace trust decision: {e}"));
+        } else if !yes {
+            self.info("Restricted workspace: language servers disabled (:lsp trust to reconsider)");
+        }
+        self.redraw = true;
     }
 
     /// Starts the server this file had none of, once it has been installed.
@@ -843,13 +989,45 @@ impl Editor {
             .as_ref()
             .and_then(|l| self.runtime.as_ref()?.languages.get(l));
         if lang.is_some_and(|l| l.server_in(&self.lsp.tool_path).is_some()) {
-            self.lsp_attach();
+            self.lsp_attach_quietly();
             self.redraw = true;
         }
     }
 
+    /// A successful plugin installation is a separate trigger from the periodic
+    /// missing-server poll. Allow previously failed programs to be tried once again.
+    pub(crate) fn lsp_refresh(&mut self) {
+        self.lsp.retry_failed();
+        if self.ide.server.is_none() && (self.ide.server_wanted || self.ide.server_failed) {
+            self.lsp_attach_quietly();
+            self.redraw = true;
+        }
+    }
+
+    /// Whether the current file is Zsh, left without Bash's server.
+    fn zsh_only(&self) -> bool {
+        let lang = self
+            .language
+            .as_deref()
+            .and_then(|l| self.runtime.as_ref()?.languages.get(l));
+        let first: String = self.doc.text.line(0).chars().take(200).collect();
+        lang.zip(self.doc.path.as_deref())
+            .is_some_and(|(l, path)| !l.lsp_allowed(path, &first))
+    }
+
     /// That the current file has no language server, and how to get one.
     fn no_server(&self) -> String {
+        if self.lsp.trust.restricted.is_some() {
+            return "Restricted workspace: :lsp trust to enable language servers".to_string();
+        }
+        if self.lsp.no_folder {
+            return "no language server until the file is saved, as its folder doesn't exist".to_string();
+        }
+        if self.zsh_only() {
+            return "no language server for Zsh: Bash's reports false errors (lsp_zsh = true for bash in \
+                    languages.toml uses it anyway)"
+                .to_string();
+        }
         let name = self.language.as_deref().unwrap_or("this file");
         let lang = self.runtime.as_ref().and_then(|r| r.languages.get(name));
         match lang.and_then(|l| l.offered.first()).filter(|_| self.ide.server_wanted) {
@@ -865,71 +1043,78 @@ impl Editor {
         if self.sub_preview.is_some() {
             return;
         }
-        if let Some(id) = self.ide.server {
-            let uri = self.current_uri();
-            let lang = self.language.clone().unwrap_or_default();
-            if let (Some(server), Some(uri)) = (self.lsp.get(id), uri) {
-                if server.ready {
-                    match server.open.get(&uri).copied() {
-                        None => {
-                            self.doc.lsp_encoding = Some(server.encoding);
-                            self.doc.take_lsp_changes();
-                            // Known from before it was open, until the server sends them again.
-                            if let Some(path) = lsp::uri_to_path(&uri) {
-                                let known = self.ide.problems.get(&path).iter();
-                                self.doc.diagnostics = known.map(|p| p.in_doc(&self.doc, server.encoding)).collect();
-                                self.doc.diagnostics.sort_by_key(|d| (d.start, d.severity));
-                            }
-                            server.open.insert(uri.clone(), (self.doc.id, 0));
-                            server.notify(
-                                "textDocument/didOpen",
-                                json!({"textDocument": {
-                                    "uri": uri,
-                                    "languageId": language_id(&lang),
-                                    "version": 0,
-                                    "text": self.doc.full_text(),
-                                }}),
-                            );
-                        }
-                        // The file was read again (`:e!`): send all of it.
-                        Some((doc_id, version)) if doc_id != self.doc.id => {
-                            self.doc.lsp_encoding = Some(server.encoding);
-                            self.doc.take_lsp_changes();
-                            server.open.insert(uri.clone(), (self.doc.id, version + 1));
-                            server.notify(
-                                "textDocument/didChange",
-                                json!({
-                                    "textDocument": {"uri": uri, "version": version + 1},
-                                    "contentChanges": [{"text": self.doc.full_text()}],
-                                }),
-                            );
-                        }
-                        Some(_) => {}
-                    }
-                }
-            }
+        // Close evicted, deleted, or reread documents. Slots may be reused by
+        // another document of the same URI, but never by two providers at once.
+        if self.lsp.owners.is_empty() {
+            return;
         }
+        let gone: Vec<_> = self
+            .lsp
+            .owners
+            .keys()
+            .copied()
+            .filter(|id| *id != self.doc.id && !self.parked.iter().any(|p| p.doc.id == *id))
+            .collect();
+        for id in gone {
+            self.lsp_close(id);
+        }
+
         let docs = std::iter::once(&mut self.doc).chain(self.parked.iter_mut().map(|p| &mut p.doc));
         for doc in docs {
-            if doc.lsp_encoding.is_none() {
+            let Some(id) = self.lsp.owners.get(&doc.id).copied() else {
                 continue;
-            }
+            };
+            // Most keypresses do not edit; avoid URI canonicalization on those.
             let changes = doc.take_lsp_changes();
-            if changes.is_empty() {
+            if doc.lsp_encoding.is_some() && changes.is_empty() {
                 continue;
             }
             let Some(uri) = doc.path.as_deref().map(lsp::path_to_uri) else {
                 continue;
             };
-            let Some(server) = self
-                .lsp
-                .servers
-                .iter_mut()
-                .flatten()
-                .find(|s| s.open.get(&uri).is_some_and(|(id, _)| *id == doc.id))
-            else {
+            let wire_id = self.lsp.wire_ids.get(&doc.id).cloned().unwrap_or_default();
+            let Some(server) = self.lsp.get(id).filter(|s| s.ready) else {
                 continue;
             };
+            match server.open.get(&uri).copied() {
+                None => {
+                    doc.lsp_encoding = Some(server.encoding);
+                    if let Some(path) = lsp::uri_to_path(&uri) {
+                        doc.diagnostics = self
+                            .ide
+                            .problems
+                            .get_for(id, &path)
+                            .iter()
+                            .map(|p| p.in_doc(doc, server.encoding))
+                            .collect();
+                        doc.diagnostics.sort_by_key(|d| (d.start, d.severity));
+                    }
+                    server.open.insert(uri.clone(), (doc.id, 0));
+                    server.notify(
+                        "textDocument/didOpen",
+                        json!({"textDocument": {
+                            "uri": uri, "languageId": wire_id, "version": 0, "text": doc.full_text()
+                        }}),
+                    );
+                    continue;
+                }
+                Some((other, version)) if other != doc.id => {
+                    doc.lsp_encoding = Some(server.encoding);
+                    server.open.insert(uri.clone(), (doc.id, version + 1));
+                    server.notify(
+                        "textDocument/didChange",
+                        json!({
+                            "textDocument": {"uri": uri, "version": version + 1},
+                            "contentChanges": [{"text": doc.full_text()}]
+                        }),
+                    );
+                    continue;
+                }
+                Some(_) => {}
+            }
+            if changes.is_empty() {
+                continue;
+            }
             let entry = server.open.get_mut(&uri).expect("found above");
             entry.1 += 1;
             let version = entry.1;
@@ -956,6 +1141,10 @@ impl Editor {
     /// The open document `id` is no longer the file it was: servers forget it, and
     /// what they said of it goes.
     pub(crate) fn lsp_close(&mut self, id: u64) {
+        self.lsp.owners.remove(&id);
+        self.lsp.dependencies.remove(&id);
+        self.lsp.origins.remove(&id);
+        self.lsp.wire_ids.remove(&id);
         for server in self.lsp.servers.iter_mut().flatten() {
             let uris: Vec<String> = server
                 .open
@@ -974,6 +1163,39 @@ impl Editor {
             doc.lsp_encoding = None;
             doc.diagnostics.clear();
         }
+    }
+
+    /// A new directory may have acquired a repository or project marker since open.
+    /// Drop a stale owner before sending changes or didSave, even during :wall.
+    pub(crate) fn lsp_check_first_save(&mut self) -> bool {
+        let id = self.doc.id;
+        let Some(&owner) = self.lsp.owners.get(&id) else {
+            return false;
+        };
+        let current = self.runtime.as_ref().and_then(|rt| {
+            let lang = rt.languages.get(self.language.as_deref()?)?;
+            self.lsp.existing_for(lang, self.doc.path.as_deref()?)
+        });
+        if current == Some(owner) {
+            // A newly created symlink can change the URI within the same workspace.
+            // Close the old registration before the save's sync opens the new one.
+            let uri = self.current_uri();
+            let stale = self.lsp.get(owner).is_some_and(|server| {
+                server
+                    .open
+                    .iter()
+                    .any(|(old, (doc, _))| *doc == id && Some(old) != uri.as_ref())
+            });
+            if stale {
+                let wire = self.lsp.wire_ids.get(&id).cloned().unwrap_or_default();
+                self.lsp_close(id);
+                self.lsp_set_owner(id, Some(owner), &wire);
+            }
+            return false;
+        }
+        self.lsp_set_owner(id, None, "");
+        self.ide.server = None;
+        true
     }
 
     pub(crate) fn lsp_did_save(&mut self) {
@@ -996,11 +1218,7 @@ impl Editor {
     pub fn handle_lsp(&mut self, incoming: Incoming) {
         for event in self.lsp.receive(incoming) {
             match event {
-                Event::Ready { server } => {
-                    if self.ide.server == Some(server) {
-                        self.lsp_sync();
-                    }
-                }
+                Event::Ready { server: _ } => self.lsp_sync(),
                 Event::Reply {
                     server,
                     pending,
@@ -1044,25 +1262,62 @@ impl Editor {
                     name,
                     language,
                     early,
+                    reason,
                     docs,
                 } => {
                     self.ide.problems.remove_server(server);
+                    let lost: Vec<_> = self
+                        .lsp
+                        .owners
+                        .iter()
+                        .filter(|(_, s)| **s == server)
+                        .map(|(id, _)| *id)
+                        .collect();
+                    for id in lost {
+                        self.lsp.owners.remove(&id);
+                        self.lsp.dependencies.remove(&id);
+                        self.lsp.wire_ids.remove(&id);
+                    }
                     let all = std::iter::once(&mut self.doc).chain(self.parked.iter_mut().map(|p| &mut p.doc));
                     // The other servers still need what changes in theirs.
                     for doc in all.filter(|d| docs.contains(&d.id)) {
                         doc.lsp_encoding = None;
+                        doc.diagnostics.clear();
                     }
                     if self.ide.server == Some(server) {
                         self.ide.server = None;
+                        self.ide.server_failed = true;
                         self.doc.diagnostics.clear();
                         self.ide.completion = None;
                         let log = self.lsp.log_dir.as_ref().map(|d| d.join(format!("{language}.log")));
                         // A server that dies while starting usually says why last.
-                        let last = log
+                        let text = log.as_ref().and_then(|p| std::fs::read_to_string(p).ok());
+                        let last = text
                             .as_ref()
-                            .and_then(|p| std::fs::read_to_string(p).ok())
                             .and_then(|t| t.lines().rev().find(|l| !l.trim().is_empty()).map(str::to_string));
-                        let at = log.map_or(String::new(), |p| format!(" (log: {})", rel_path(&p)));
+                        let last = match (reason, last) {
+                            (Some(reason), Some(line)) => Some(format!("{reason}; {}", line.trim())),
+                            (Some(reason), None) => Some(reason),
+                            (None, last) => last,
+                        };
+                        let at = log
+                            .as_ref()
+                            .map_or(String::new(), |p| format!(" (log: {})", rel_path(p)));
+                        // Failed candidates are excluded until a deliberate retry,
+                        // so this can advance to the next offer without respawn loops.
+                        if early {
+                            // Preserve the log before attempting fallback. Starting a candidate
+                            // opens the language log even when spawning that candidate fails.
+                            if let (Some(dir), Some(path)) = (&self.lsp.log_dir, &log) {
+                                let _ = std::fs::copy(path, dir.join(format!("{language}-{name}.log")));
+                            }
+                            self.lsp_attach_quietly();
+                            if self.ide.server.is_some() {
+                                let why = last.map_or(String::new(), |l| format!(": {}", l.trim()));
+                                self.info(format!("trying another server, as {name} failed to start{why}"));
+                                continue;
+                            }
+                        }
                         match (early, last) {
                             (true, Some(line)) => self.error(format!("{name} failed to start: {}", line.trim())),
                             _ => self.error(format!("{name} stopped{at}; :lsp restart starts it again")),
@@ -1074,6 +1329,27 @@ impl Editor {
     }
 
     fn on_diagnostics(&mut self, server: usize, uri: &str, list: &[Value]) {
+        // A previous provider may still publish results after didClose. Never
+        // allow it to replace the active document's diagnostics.
+        let open = std::iter::once(&self.doc)
+            .chain(self.parked.iter().map(|p| &p.doc))
+            .find(|d| d.path.as_deref().map(lsp::path_to_uri).as_deref() == Some(uri));
+        if let Some(doc) = open {
+            if self.lsp.owners.get(&doc.id) != Some(&server) {
+                return;
+            }
+            // Ignore diagnostics during the handoff until didOpen was sent.
+            if self
+                .lsp
+                .servers
+                .get(server)
+                .and_then(Option::as_ref)
+                .and_then(|s| s.open.get(uri))
+                .is_none_or(|(id, _)| *id != doc.id)
+            {
+                return;
+            }
+        }
         let list: Vec<Problem> = list.iter().filter_map(Problem::parse).collect();
         if let Some(path) = lsp::uri_to_path(uri) {
             self.ide.problems.set(server, path, &list);
@@ -1439,7 +1715,9 @@ impl Editor {
                 &cmd,
                 &self.doc.full_text(),
                 self.doc.path.as_deref(),
-                &self.lsp.tool_path,
+                &lang
+                    .as_ref()
+                    .map_or_else(Vec::new, |l| l.formatter_dirs(&self.lsp.tool_path)),
             ) {
                 Ok(out) => self.set_text_minimal(&out, &cmd.command),
                 Err(e) => self.error(e),
@@ -1476,15 +1754,14 @@ impl Editor {
             .language
             .clone()
             .and_then(|l| self.runtime.as_ref()?.languages.get(&l).cloned());
-        let Some(cmd) = lang.filter(|l| l.format_on_save).and_then(|l| l.formatter) else {
+        let Some(lang) = lang.filter(|l| l.format_on_save) else {
             return Ok(());
         };
-        let out = run_formatter(
-            &cmd,
-            &self.doc.full_text(),
-            self.doc.path.as_deref(),
-            &self.lsp.tool_path,
-        )?;
+        let dirs = lang.formatter_dirs(&self.lsp.tool_path);
+        let Some(cmd) = lang.formatter else {
+            return Ok(());
+        };
+        let out = run_formatter(&cmd, &self.doc.full_text(), self.doc.path.as_deref(), &dirs)?;
         self.doc.begin(self.cursor);
         let mut cursor = self.cursor;
         replace_minimal(&mut self.doc, &out, &mut cursor);
@@ -1653,8 +1930,8 @@ impl Editor {
                 let places = lsp::locations(&value);
                 match places.len() {
                     0 => self.info(format!("no {what} found")),
-                    1 if beside => self.in_other_window(|ed| ed.jump_to(&places[0], enc)),
-                    1 => self.jump_to(&places[0], enc),
+                    1 if beside => self.in_other_window(|ed| ed.jump_to(server, &places[0], enc)),
+                    1 => self.jump_to(server, &places[0], enc),
                     _ => {
                         let title = format!("{}{}s", what[..1].to_uppercase(), &what[1..]);
                         self.location_menu(&title, server, places, beside)
@@ -1883,15 +2160,20 @@ impl Editor {
         ));
     }
 
-    fn jump_to(&mut self, loc: &Location, enc: PosEncoding) {
+    fn jump_to(&mut self, server: usize, loc: &Location, enc: PosEncoding) {
         let Some(path) = lsp::uri_to_path(&loc.uri) else {
             return self.error(format!("can't open {}", loc.uri));
         };
         self.leave_versions();
         self.push_jump();
         let here = self.doc.path.as_deref().map(lsp::path_to_uri);
-        if here.as_deref() != Some(loc.uri.as_str()) && !self.switch_file(&path.display().to_string(), false) {
-            return;
+        if here.as_deref() != Some(loc.uri.as_str()) {
+            self.lsp.sent_by = Some(server);
+            let there = self.switch_file(&path.display().to_string(), false);
+            self.lsp.sent_by = None;
+            if !there {
+                return;
+            }
         }
         let pos = self.doc.from_lsp_position(loc.start.0, loc.start.1, enc);
         self.set_cursor(pos);
@@ -2144,6 +2426,18 @@ impl Editor {
         self.ide.grep.stop();
         self.ide.loader.clear();
         self.ide.preview = None;
+        if i != 0 {
+            match &menu.action {
+                MenuAction::Discard { target, .. }
+                | MenuAction::Git { target, .. }
+                | MenuAction::Behind { target, .. }
+                    if !self.check_git_target(target) =>
+                {
+                    return;
+                }
+                _ => {}
+            }
+        }
         let chosen = menu.chosen();
         match menu.action {
             MenuAction::Plugin { index, id, .. } => {
@@ -2168,11 +2462,11 @@ impl Editor {
             MenuAction::Trash { .. } => {}
             MenuAction::Replace { query, new, count } if i == 1 => self.replace_found(&query, &new, count),
             MenuAction::Replace { .. } => {}
-            MenuAction::Discard { change } if i == 1 => self.discard(change),
+            MenuAction::Discard { change, .. } if i == 1 => self.discard(change),
             MenuAction::Discard { .. } => {}
-            MenuAction::Git { what } if i == 1 => self.do_git(what),
+            MenuAction::Git { what, .. } if i == 1 => self.do_git(what),
             MenuAction::Git { .. } => {}
-            MenuAction::Behind { pull, force } => match i {
+            MenuAction::Behind { pull, force, .. } => match i {
                 1 => self.do_git(pull),
                 2 => self.do_git(force),
                 _ => {}
@@ -2193,19 +2487,19 @@ impl Editor {
             MenuAction::Locations { server, places, beside } => {
                 let enc = self.lsp.get(server).map_or(PosEncoding::Utf16, |s| s.encoding);
                 if beside {
-                    self.in_other_window(|ed| ed.jump_to(&places[i], enc));
+                    self.in_other_window(|ed| ed.jump_to(server, &places[i], enc));
                 } else {
-                    self.jump_to(&places[i], enc);
+                    self.jump_to(server, &places[i], enc);
                 }
             }
             MenuAction::Symbols { server, places, .. } => {
                 let enc = self.lsp.get(server).map_or(PosEncoding::Utf16, |s| s.encoding);
-                self.jump_to(&places[i], enc);
+                self.jump_to(server, &places[i], enc);
             }
             MenuAction::Problems { places } => {
                 let (server, place) = &places[i];
                 let enc = self.lsp.get(*server).map_or(PosEncoding::Utf16, |s| s.encoding);
-                self.jump_to(place, enc);
+                self.jump_to(*server, place, enc);
             }
             MenuAction::CodeActions { server, actions, seen } => {
                 let a = &actions[i];
@@ -2829,6 +3123,9 @@ impl Editor {
 
     /// For the status line: the server's progress or state, when there's any.
     pub fn lsp_status(&self) -> Option<String> {
+        if self.lsp.trust.restricted.is_some() {
+            return Some("Restricted workspace".into());
+        }
         let id = self.ide.server?;
         self.lsp.servers.get(id)?.as_ref()?.status()
     }
@@ -2838,12 +3135,52 @@ impl Editor {
         match arg.trim() {
             "" | "info" => {
                 let list = self.lsp.describe();
-                if self.ide.server_wanted {
+                let none = self.lsp.trust.restricted.is_some() || self.lsp.no_folder || self.zsh_only();
+                if none || self.ide.server_wanted {
                     self.info(self.no_server());
+                } else if self.ide.server_failed {
+                    self.error(format!(
+                        "{} language server failed; :lsp restart retries it",
+                        self.language.as_deref().unwrap_or("current")
+                    ));
                 } else if list.is_empty() {
                     self.info("no language servers running");
                 } else {
                     self.info(list.join(" | "));
+                }
+            }
+            "trust" => {
+                if let Some(root) = self.lsp.trust.restricted.clone() {
+                    self.lsp.trust.ask_again(&root);
+                    self.lsp_attach();
+                } else {
+                    self.info("No restricted workspace for the current file");
+                }
+            }
+            "restrict" => {
+                let root = self.lsp.trust.restricted.clone().or_else(|| {
+                    let lang = self.runtime.as_ref()?.languages.get(self.language.as_deref()?)?;
+                    self.lsp
+                        .document_scope(lang, self.doc.path.as_deref()?, self.ide.server)
+                });
+                if let Some(root) = root {
+                    let result = self.lsp.trust.deny(&root);
+                    self.lsp.origins.remove(&self.doc.id);
+                    self.lsp.restart();
+                    self.ide.problems.clear();
+                    for doc in std::iter::once(&mut self.doc).chain(self.parked.iter_mut().map(|p| &mut p.doc)) {
+                        doc.lsp_encoding = None;
+                        doc.diagnostics.clear();
+                    }
+                    self.close_popups();
+                    self.lsp_attach();
+                    if let Err(e) = result {
+                        self.error(format!("could not remove saved trust: {e}"));
+                    } else {
+                        self.info("Restricted workspace: language servers stopped");
+                    }
+                } else {
+                    self.info("No active language server workspace");
                 }
             }
             "restart" => {
@@ -2864,6 +3201,7 @@ impl Editor {
                 self.ide.problems.clear();
                 self.ide.server = None;
                 self.ide.server_wanted = false;
+                self.ide.server_failed = false;
                 for doc in std::iter::once(&mut self.doc).chain(self.parked.iter_mut().map(|p| &mut p.doc)) {
                     doc.lsp_encoding = None;
                     doc.diagnostics.clear();
@@ -2871,7 +3209,9 @@ impl Editor {
                 self.close_popups();
                 self.info("language servers stopped");
             }
-            other => self.error(format!("unknown :lsp command {other:?} (info, restart, stop)")),
+            other => self.error(format!(
+                "unknown :lsp command {other:?} (info, restart, stop, trust, restrict)"
+            )),
         }
     }
 }

@@ -9,7 +9,8 @@ step. Its first argument picks the position encoding: utf-8 or utf-16 (default).
                    hint from source "mirror" whose message is the server's copy
                    of the whole document; a file with `break_other` in it also
                    gets another.rs an error at `other`
-  definition       the line `fn <word>` (in another.rs for the word `other`)
+  definition       the line `fn <word>` (in another.rs for the word `other`, and in
+                   dep/lib.rs for `library`)
   typeDefinition   the line `struct <word>`
   implementation   every line `impl <word>`
   references       every occurrence of the word
@@ -152,6 +153,8 @@ def handle(msg):
         }})
     elif method == "textDocument/didOpen":
         td = p["textDocument"]
+        sys.stderr.write("opened languageId %s\n" % td["languageId"])
+        sys.stderr.flush()
         docs[td["uri"]] = td["text"]
         publish(td["uri"])
     elif method == "textDocument/didChange":
@@ -184,6 +187,9 @@ def handle(msg):
         text = docs[uri]
         word = word_at(text, offset(text, p["position"]))
         if method == "textDocument/definition":
+            if word == "library":
+                reply({"uri": uri.rsplit("/", 1)[0] + "/dep/lib.rs", "range": rng("fn library() {}", 3, 10)})
+                return
             if word == "other":
                 reply({"uri": other_uri(uri), "range": rng("fn other() {}", 3, 8)})
                 return

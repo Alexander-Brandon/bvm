@@ -29,7 +29,7 @@ pub(crate) struct ConfirmSub {
     last_changed: Option<usize>,
     saved_cursor: usize,
     /// The commands after its `|`, for when every match is answered.
-    pub(crate) then: Option<String>,
+    pub(crate) then: Option<(String, Option<crate::git_view::GitTarget>)>,
 }
 
 impl Editor {
@@ -226,8 +226,8 @@ impl Editor {
         if let Err(e) = st.re.finished() {
             return self.error(e);
         }
-        if let Some(then) = st.then.filter(|_| !quit) {
-            self.run_ex(&then);
+        if let Some((then, target)) = st.then.filter(|_| !quit) {
+            self.run_ex_at(&then, target.as_ref());
         }
     }
 }

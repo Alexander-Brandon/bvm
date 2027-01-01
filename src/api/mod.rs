@@ -65,6 +65,9 @@ pub struct PluginSpec {
     /// Language servers for mmte to use while the plugin is on, from its `[plugin.<name>]`
     /// table. Called whenever the config is read, without creating the plugin.
     pub servers: Option<ServersFn>,
+    /// Like servers, but each offer has its own optional installation directory.
+    /// Prefer this when installing servers into isolated package prefixes.
+    pub managed_servers: Option<ManagedServersFn>,
 }
 
 /// See [`PluginSpec::servers`].
@@ -85,7 +88,8 @@ pub struct Servers {
 pub struct LanguageServer {
     /// mmte's name for the language, as `mmte grammar list` has it, or a new one.
     pub language: &'static str,
-    /// The files of a new language: `"*.rb"` for an extension, else a whole name.
+    /// The files of a new language: `"*.rb"` for an extension, `"Dockerfile.*"`
+    /// for a filename prefix when no language has the extension, else a whole name.
     pub files: &'static [&'static str],
     pub command: &'static str,
     pub args: &'static [&'static str],
@@ -96,6 +100,22 @@ pub struct LanguageServer {
     /// How to get one, shown when none is installed: `":Get installs it"`.
     pub hint: String,
 }
+
+/// A server with a private executable directory. Existing Servers offers remain
+/// supported, but this directory is never added to the shared tool search path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManagedServer {
+    pub server: LanguageServer,
+    /// User tool_path still has priority, then this directory, then PATH.
+    pub bin: Option<PathBuf>,
+    /// Optional noninteractive version/health command arguments. None means
+    /// only executable discovery is checked; not all LSPs implement --version.
+    pub health_args: Option<&'static [&'static str]>,
+    /// Never used by itself, only found in `bin` when languages.toml names its command.
+    pub named_only: bool,
+}
+
+pub type ManagedServersFn = fn(&toml::Table) -> Result<Vec<ManagedServer>, String>;
 
 /// A plugin's page in the control panel, and its icon in the dock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -156,6 +176,7 @@ impl PluginSpec {
         themes: &[],
         formats: &[],
         servers: None,
+        managed_servers: None,
     };
 }
 
@@ -225,6 +246,12 @@ pub trait Plugin {
     /// One of the spec's events happened.
     fn event(&mut self, ev: &Event, h: &mut dyn Host) {
         let _ = (ev, h);
+    }
+    /// A program started by this plugin through Host::terminal has exited.
+    /// Called once, with its process ID and exit code (-1 for a signal). When its settings
+    /// changed in the meantime, this is a new instance that didn't start the program.
+    fn program_finished(&mut self, pid: u32, status: i32, h: &mut dyn Host) {
+        let _ = (pid, status, h);
     }
     /// A value sent through [`Host::sender`], usually from another thread.
     fn message(&mut self, msg: Box<dyn Any + Send>, h: &mut dyn Host) {
@@ -386,6 +413,11 @@ pub trait Host {
     fn mode(&self) -> Mode;
     fn path(&self) -> Option<&Path>;
     fn language(&self) -> Option<&str>;
+    /// The command explicitly set for this file's language in languages.toml,
+    /// not an offered server, resolved executable, or running process.
+    fn configured_language_server(&self) -> Option<&str> {
+        None
+    }
 
     /// Runs `f` to change the text; all its changes are one undo step.
     fn edit(&mut self, f: &mut dyn FnMut(&mut dyn Edit));
@@ -410,6 +442,9 @@ pub trait Host {
     /// Runs a program in the terminal pane, in place of the shell there until it is over
     /// and closed. The keys stay where they are. Returns its process, or why it can't.
     fn terminal(&mut self, program: Program) -> Result<u32, String>;
+    /// Retry missing/failed language servers after a successful tool installation.
+    /// Leaves healthy servers and an explicitly stopped current server alone.
+    fn refresh_lsp(&mut self) {}
     /// Shows text beside the pointer, for [`Plugin::hover`]; nothing once it has moved.
     fn hover(&mut self, text: &str);
 

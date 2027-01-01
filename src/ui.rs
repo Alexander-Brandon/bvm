@@ -37,6 +37,7 @@ pub fn draw(frame: &mut Frame, ed: &mut Editor) {
         tab.visible = false;
     }
     if area.height < 3 || area.width < 8 {
+        ed.lsp.trust.presented = false;
         return;
     }
     let mut text_area = Rect {
@@ -143,7 +144,7 @@ pub fn draw(frame: &mut Frame, ed: &mut Editor) {
         }
         pane = inner;
         if let Some(ex) = ed.explore.as_mut() {
-            let git = ed.git_view.status();
+            let git = ed.git_view.status_of(&ex.dir);
             list_cursor = draw_listing(buf, &ed.theme, ex, inner, true, (current.as_deref(), git), Rule::None);
             ed.mouse.add_spot(inner, Spot::Listing { tree: false });
         } else if ed.diff_viewer() {
@@ -208,6 +209,10 @@ pub fn draw(frame: &mut Frame, ed: &mut Editor) {
             ..area
         },
     );
+    if ed.lsp.trust.pending.is_some() {
+        draw_trust(frame.buffer_mut(), ed, area);
+        return;
+    }
     if let Some(pane) = ed.focused_pane() {
         let pane_cursor = match pane {
             Pane::Terminal => shell_cursor,
@@ -251,6 +256,61 @@ pub fn draw(frame: &mut Frame, ed: &mut Editor) {
     draw_pointer(frame.buffer_mut(), ed, text_area, text_pos);
     if in_view || cursor.is_some() {
         frame.set_cursor_position(cursor.unwrap_or(text_pos));
+    }
+}
+
+/// Always above workbench panes; only a key or a click answers.
+fn draw_trust(buf: &mut Buffer, ed: &mut Editor, area: Rect) {
+    let Some(root) = ed.lsp.trust.pending.as_ref() else {
+        return;
+    };
+    let width = area.width.min(76);
+    let style = ed.popup_style();
+    let path = root.display().to_string().escape_default().to_string();
+    let inside = width.saturating_sub(2).max(1) as usize;
+    let text: Vec<String> = [
+        "Trust this workspace?",
+        "Language servers can execute project code with your permissions.",
+        "Only trust projects whose code you trust. This covers all of:",
+        &path,
+    ]
+    .iter()
+    .flat_map(|line| {
+        let chars: Vec<char> = line.chars().collect();
+        chars
+            .chunks(inside)
+            .map(|chunk| chunk.iter().collect::<String>())
+            .collect::<Vec<_>>()
+    })
+    .collect();
+    let height = area.height.min((text.len() + 3) as u16);
+    let rect = Rect::new(
+        area.x + (area.width - width) / 2,
+        area.y + (area.height - height) / 2,
+        width,
+        height,
+    );
+    fill(buf, rect, style);
+    for (i, t) in text.iter().take(height.saturating_sub(1) as usize).enumerate() {
+        buf.set_stringn(rect.x + 1, rect.y + i as u16, t, inside, style);
+    }
+    let y = rect.bottom().saturating_sub(1);
+    let fully_shown = text.len() < height as usize && width >= 20;
+    ed.lsp.trust.presented = fully_shown;
+    if !fully_shown {
+        ed.lsp.trust.yes = false;
+        buf.set_stringn(rect.x, y, "Enlarge to trust / Esc", width as usize, style);
+    } else {
+        let chosen = style.patch(ed.theme.ui("menu.selected"));
+        let of = |on: bool| if on { chosen } else { style };
+        let (no, yes) = (Rect::new(rect.x, y, 12, 1), Rect::new(rect.x + 13, y, 7, 1));
+        buf.set_stringn(no.x, y, " Restricted ", 12, of(!ed.lsp.trust.yes));
+        buf.set_stringn(yes.x, y, " Trust ", 7, of(ed.lsp.trust.yes));
+        ed.mouse.trust_buttons = Some((yes, no));
+        let help = "Tab chooses, Enter confirms";
+        if width as usize >= 22 + help.len() {
+            buf.set_stringn(rect.x + 22, y, help, help.len(), style);
+        }
     }
 }
 
@@ -1598,7 +1658,18 @@ fn draw_git(buf: &mut Buffer, ed: &mut Editor, rect: Rect, side: Rule) -> Option
     if width < 4 || rows == 0 {
         return None;
     }
-    let end = buf.set_stringn(x + 1, rect.y, "Git", width, title).0;
+    let heading = ed
+        .git_view
+        .active
+        .as_deref()
+        .and_then(std::path::Path::file_name)
+        .map_or_else(|| "Git".to_string(), |n| format!("Git · {}", n.to_string_lossy()));
+    let mut end = buf.set_stringn(x + 1, rect.y, cut(&heading, width), width, title).0;
+    ed.git_view.add_x = None;
+    if ed.git_view.active.is_none() && width >= 10 {
+        ed.git_view.add_x = Some(end + 2);
+        end = buf.set_stringn(end + 2, rect.y, "+ Add", 5, base).0;
+    }
     let hint = "? keys";
     let hint_x = (x + 1 + width as u16).saturating_sub(hint.len() as u16);
     // A box has it in its bottom border.
@@ -1632,6 +1703,19 @@ fn draw_git(buf: &mut Buffer, ed: &mut Editor, rect: Rect, side: Rule) -> Option
         let (first, style, then) = match row {
             Row::Title(text) => (text.to_string(), title, ""),
             Row::Note(text) => (text.clone(), dim, ""),
+            Row::Repository(root) => {
+                let active = Some(root) == v.active.as_ref();
+                let marker = if active { "●" } else { "○" };
+                let name = root.file_name().unwrap_or_default().to_string_lossy();
+                let parent = root
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("");
+                (format!("{marker} {name}"), if active { title } else { base }, parent)
+            }
+            Row::AddRepository => ("+ Add repository…".into(), dim, ""),
+            Row::Push(to) => (format!("↑ Push to {to}"), base, ""),
             Row::Write(n) => {
                 let files = if *n == 1 { "file" } else { "files" };
                 (format!("✓ Commit {n} {files}…"), base, "")

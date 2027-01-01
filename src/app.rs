@@ -412,11 +412,14 @@ fn reload(ed: &mut Editor, old: Config, plugins: &[&'static PluginSpec]) -> Conf
             ..old
         };
     }
+    ed.message = None;
     ed.apply_config(&cfg);
     if cfg.errors.is_empty() {
+        // What applying it had to say still counts, such as how to trust a project.
+        let said = ed.message.take();
         ed.message = Some(crate::editor::Message {
-            text: "config reloaded".into(),
-            error: false,
+            error: said.as_ref().is_some_and(|m| m.error),
+            text: said.map_or("config reloaded".into(), |m| format!("config reloaded; {}", m.text)),
         });
     }
     ed.plugin_event(&crate::api::Event::ConfigReloaded);
@@ -506,7 +509,7 @@ fn main_loop(
             terminal.draw(|f| ui::draw(f, ed))?;
             mouse::capture(if ed.gui() {
                 mouse::Capture::Motion
-            } else if ed.opts.mouse {
+            } else if ed.opts.mouse || ed.lsp.trust.pending.is_some() {
                 mouse::Capture::Buttons
             } else {
                 mouse::Capture::Off
@@ -656,5 +659,26 @@ mod start_tests {
         assert_eq!(start("a.txt"), Some(Start::File("a.txt".into())));
         assert_eq!(start("a.txt b.txt"), None);
         assert_eq!(start("--new x y"), None);
+    }
+
+    #[test]
+    fn a_reload_still_says_what_is_not_trusted() {
+        let dir = env::temp_dir().join(format!("mmte-reload-{}", process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        std::fs::write(dir.join("a.toml"), "a = 1\n").unwrap();
+        let old = Config::load(&dir);
+        let mut ed = Editor::new(crate::document::Document::open(&dir.join("a.toml"), None).unwrap());
+        ed.lsp.set_notify(Arc::new(|_| {}));
+        ed.apply_config(&old);
+        let text = |ed: &Editor| ed.message.as_ref().unwrap().text.clone();
+        let old = reload(&mut ed, old, &[]);
+        assert_eq!(text(&ed), "config reloaded");
+        let server = "[[language]]\nname = \"toml\"\nserver = \"sh\"\n";
+        std::fs::write(dir.join("languages.toml"), server).unwrap();
+        reload(&mut ed, old, &[]);
+        assert!(text(&ed).starts_with("config reloaded; "), "{}", text(&ed));
+        assert!(text(&ed).contains(":lsp trust"), "{}", text(&ed));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
