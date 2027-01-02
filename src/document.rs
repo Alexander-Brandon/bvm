@@ -165,6 +165,23 @@ pub(crate) fn is_crlf(text: &str) -> bool {
     found
 }
 
+/// Files up to this size are hashed when read and written, so that one whose permissions
+/// were changed needn't count as changed.
+const HASHED: usize = 8 * 1024 * 1024;
+
+fn content_hash(bytes: &[u8]) -> Option<u64> {
+    (bytes.len() <= HASHED).then(|| hash_bytes(bytes))
+}
+
+/// What [`stream_text`] wrote.
+struct Streamed {
+    bytes: usize,
+    /// What the undo history is kept for.
+    history: u64,
+    /// The hash of the bytes, as [`content_hash`] has it.
+    hash: Option<u64>,
+}
+
 /// Preserve CRs already present before a newline, including across rope chunks.
 /// The undo fingerprint covers exactly the bytes sent to disk.
 fn stream_text<'a>(
@@ -172,7 +189,7 @@ fn stream_text<'a>(
     chunks: impl Iterator<Item = &'a str>,
     crlf: bool,
     history: bool,
-) -> io::Result<(usize, u64)> {
+) -> io::Result<Streamed> {
     let (mut bytes, mut hash) = (0, hash_bytes(&[]));
     let mut emit = |data: &[u8]| -> io::Result<()> {
         out.write_all(data)?;
@@ -212,13 +229,18 @@ fn stream_text<'a>(
         }
         emit(&data[start..])?;
     }
+    let disk = (history && bytes <= HASHED).then_some(hash);
     if !crlf && found && all_crlf {
         hash ^= KEEPS_CR;
     } else if crlf && kept_cr {
         // The history includes CRs that won't be present on reload.
         hash = !hash;
     }
-    Ok((bytes, hash))
+    Ok(Streamed {
+        bytes,
+        history: hash,
+        hash: disk,
+    })
 }
 
 /// Undo files are named after the absolute path with `/` turned into `%`,
@@ -263,6 +285,8 @@ pub struct Document {
     /// The file on disk when last read or written, to notice another
     /// program changing it.
     disk: Option<crate::fsutil::Stamp>,
+    /// The hash of its bytes then, if they weren't too many.
+    disk_hash: Option<u64>,
     /// A change on disk last seen by [`Document::disk_change`], and whether it
     /// was reported.
     disk_seen: Option<(crate::fsutil::Stamp, bool)>,
@@ -311,6 +335,7 @@ impl Document {
             final_newline: true,
             undo_dir: None,
             disk: None,
+            disk_hash: None,
             disk_seen: None,
             marks: HashMap::new(),
             carets: Vec::new(),
@@ -347,6 +372,7 @@ impl Document {
             }
             Err(e) => return Err(e),
         };
+        doc.disk_hash = content_hash(&bytes);
         let raw = doc.decode(bytes)?;
         if doc.load_undo(&raw) {
             doc.drop_crs(raw);
@@ -393,10 +419,16 @@ impl Document {
     /// once for each change, on the second look that finds it the same.
     pub fn disk_change(&mut self) -> bool {
         let now = self.path.as_deref().and_then(crate::fsutil::stamp);
-        let Some(now) = now.filter(|n| Some(*n) != self.disk) else {
+        let Some(now) = now.filter(|n| self.disk.is_none_or(|then| !n.same(then))) else {
             self.disk_seen = None;
             return false;
         };
+        if self.same_content(now) {
+            // Only its permissions, say. Known from now on without reading it.
+            self.disk = Some(now);
+            self.disk_seen = None;
+            return false;
+        }
         let settled = self.disk_seen.is_some_and(|(s, told)| s == now && !told);
         if settled || self.disk_seen.is_none_or(|(s, _)| s != now) {
             self.disk_seen = Some((now, settled));
@@ -414,13 +446,16 @@ impl Document {
     pub fn reload(&mut self, cursor: &mut usize) -> io::Result<bool> {
         let path = self.path.clone().ok_or_else(|| io::Error::other("no file name"))?;
         let disk = crate::fsutil::stamp(&path);
-        let raw = self.decode(fs::read(&path)?)?;
+        let bytes = fs::read(&path)?;
+        let hash = content_hash(&bytes);
+        let raw = self.decode(bytes)?;
         let text = self.normalize(raw);
         self.commit();
         self.begin(*cursor);
         let changed = crate::ide::replace_minimal(self, &text, cursor) > 0;
         self.commit();
         self.disk = disk;
+        self.disk_hash = hash;
         self.saved_node = Some(self.undo.current);
         Ok(changed)
     }
@@ -457,10 +492,14 @@ impl Document {
         self.disk
     }
 
+    pub(crate) fn disk_hash(&self) -> Option<u64> {
+        self.disk_hash
+    }
+
     /// Puts back text that was never saved, as one change to the file just read:
-    /// undoing it shows the file. `disk` is what the file was when that text was
-    /// typed, so that saving won't quietly undo what another program did since.
-    pub(crate) fn recover(&mut self, text: &str, disk: Option<crate::fsutil::Stamp>) {
+    /// undoing it shows the file. `disk` and `hash` are what the file was when that text
+    /// was typed, so that saving won't quietly undo what another program did since.
+    pub(crate) fn recover(&mut self, text: &str, disk: Option<crate::fsutil::Stamp>, hash: Option<u64>) {
         let same = self.text.chars().zip(text.chars()).take_while(|(a, b)| a == b).count();
         let (old, new) = (self.text.len_chars(), text.chars().count());
         if same == old && same == new {
@@ -475,6 +514,7 @@ impl Document {
         self.insert(same, &added);
         self.commit();
         self.disk = disk;
+        self.disk_hash = hash;
     }
 
     /// The file is to be written under a new name: nothing is known of it.
@@ -498,9 +538,20 @@ impl Document {
     /// Whether another program changed, replaced or created the file since
     /// mmte read or wrote it.
     pub fn changed_on_disk(&self) -> bool {
-        self.path
-            .as_deref()
-            .is_some_and(|p| crate::fsutil::changed_since(p, self.disk))
+        self.path.as_deref().is_some_and(|p| {
+            crate::fsutil::changed_since(p, self.disk)
+                && !crate::fsutil::stamp(p).is_some_and(|now| self.same_content(now))
+        })
+    }
+
+    /// For a file with a new inode, or a change to it, but the same time and size: whether
+    /// it still says what it did. Not when that isn't known, as it is too long to have
+    /// been hashed.
+    fn same_content(&self, now: crate::fsutil::Stamp) -> bool {
+        let (Some(path), Some(then), Some(hash)) = (&self.path, self.disk, self.disk_hash) else {
+            return false;
+        };
+        now.looks_like(then) && fs::read(path).is_ok_and(|bytes| content_hash(&bytes) == Some(hash))
     }
 
     pub fn is_modified(&self) -> bool {
@@ -514,18 +565,28 @@ impl Document {
     }
 
     /// Writes the file, then its undo history. Once the file is written this
-    /// has worked, whatever becomes of the history.
+    /// has worked, whatever becomes of the history. Refuses to write over what another
+    /// program did to the file, up to the moment it is replaced.
     pub fn save(&mut self) -> io::Result<Saved> {
+        self.save_over(false)
+    }
+
+    /// The same; with `force`, whatever is there.
+    pub(crate) fn save_over(&mut self, force: bool) -> io::Result<Saved> {
         self.commit();
         let path = self.path.clone().ok_or_else(|| io::Error::other("no file name"))?;
         let newline = self.final_newline || self.text.len_chars() > 0;
-        let (bytes, hash) = self.write_text(&path, self.text.slice(..), newline, self.undo_dir.is_some())?;
-        self.disk = crate::fsutil::stamp(&path);
+        let changed = || self.changed_on_disk();
+        let changed: crate::fsutil::IfChanged = if force { None } else { Some(&changed) };
+        let (written, disk) = self.write_text(&path, self.text.slice(..), newline, changed)?;
+        let Streamed { bytes, history, hash } = written;
+        self.disk = disk;
+        self.disk_hash = hash;
         self.saved_node = Some(self.undo.current);
         Ok(Saved {
             lines: self.len_lines(),
             bytes,
-            undo_error: self.write_undo(hash).err(),
+            undo_error: self.write_undo(history).err(),
         })
     }
 
@@ -534,30 +595,39 @@ impl Document {
         path: &Path,
         text: ropey::RopeSlice<'_>,
         newline: bool,
-        history: bool,
-    ) -> io::Result<(usize, u64)> {
-        crate::fsutil::write_with(path, |file| {
+        changed: crate::fsutil::IfChanged,
+    ) -> io::Result<(Streamed, Option<crate::fsutil::Stamp>)> {
+        let hashed = self.undo_dir.is_some() || text.len_bytes() <= HASHED;
+        crate::fsutil::write_with(path, changed, |file| {
             let mut out = BufWriter::with_capacity((text.len_bytes() + 2).min(64 * 1024), file);
             let chunks = text.chunks().chain(newline.then_some("\n"));
-            let result = stream_text(&mut out, chunks, self.crlf, history)?;
+            let result = stream_text(&mut out, chunks, self.crlf, hashed)?;
             out.flush()?;
             Ok(result)
         })
     }
 
     /// Writes lines `l1..=l2` to `path`, leaving this document as it is.
-    /// Returns lines and bytes written.
-    pub(crate) fn save_lines(&self, path: &Path, l1: usize, l2: usize) -> io::Result<(usize, usize)> {
+    /// Returns lines and bytes written. Without `force`, only to a new file.
+    pub(crate) fn save_lines(
+        &self,
+        path: &Path,
+        l1: usize,
+        l2: usize,
+        force: bool,
+    ) -> io::Result<(usize, usize, Option<crate::fsutil::Stamp>)> {
         let end = self.line_start(l2) + self.line_len(l2);
         let text = self.text.slice(self.line_start(l1)..end);
-        let (bytes, _) = self.write_text(path, text, true, false)?;
-        Ok((l2 - l1 + 1, bytes))
+        let exists = || path.exists();
+        let (written, disk) = self.write_text(path, text, true, if force { None } else { Some(&exists) })?;
+        Ok((l2 - l1 + 1, written.bytes, disk))
     }
 
     /// Only some of the lines were written to the document's own file: the
     /// text here counts as unsaved, and that file as known.
-    pub(crate) fn partly_saved(&mut self) {
-        self.disk = self.path.as_deref().and_then(crate::fsutil::stamp);
+    pub(crate) fn partly_saved(&mut self, disk: Option<crate::fsutil::Stamp>) {
+        self.disk = disk;
+        self.disk_hash = None;
         self.saved_node = None;
     }
 
@@ -1019,8 +1089,10 @@ mod tests {
                         };
                         let chunks = [&input[..i], &input[i..j], &input[j..]];
                         let mut output = Vec::new();
-                        let (bytes, hash) = stream_text(&mut output, chunks.into_iter(), crlf, true).unwrap();
-                        assert_eq!(bytes, expected.len());
+                        let written = stream_text(&mut output, chunks.into_iter(), crlf, true).unwrap();
+                        assert_eq!(written.bytes, expected.len());
+                        assert_eq!(written.hash, content_hash(&output));
+                        let hash = written.history;
                         assert_eq!(output, expected.as_bytes());
                         let original = hash_bytes(&output);
                         let want = if !crlf && is_crlf(input) {
@@ -1260,6 +1332,50 @@ mod tests {
         assert_eq!(d.text.to_string(), "a\r\nb\r");
         d.undo().unwrap();
         assert_eq!(d.text.to_string(), "a\r\nb");
+    }
+
+    #[test]
+    fn recovered_text_knows_the_file_it_was_for() {
+        let p = scratch("recover").join("f.txt");
+        fs::write(&p, "ours\n").unwrap();
+        let time = fs::metadata(&p).unwrap().modified().unwrap();
+        let d = Document::open(&p, None).unwrap();
+        let (disk, hash) = (d.disk_stamp(), d.disk_hash());
+        // As long, and with the same time.
+        fs::remove_file(&p).unwrap();
+        fs::write(&p, "them\n").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&p)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+        let mut d = Document::open(&p, None).unwrap();
+        d.recover("ours, edited", disk, hash);
+        assert!(d.changed_on_disk());
+        assert!(crate::fsutil::was_changed(&d.save().map(|_| ()).unwrap_err()));
+        assert_eq!(fs::read_to_string(&p).unwrap(), "them\n");
+        d.save_over(true).unwrap();
+        assert_eq!(fs::read_to_string(&p).unwrap(), "ours, edited\n");
+        assert!(!d.changed_on_disk());
+    }
+
+    #[test]
+    fn some_lines_are_written_only_to_a_new_file() {
+        let p = scratch("lines").join("f.txt");
+        let mut d = Document::empty();
+        d.text = Rope::from_str("a\nb\nc");
+        fs::write(&p, "theirs\n").unwrap();
+        assert!(d.save_lines(&p, 0, 1, false).is_err());
+        assert_eq!(fs::read_to_string(&p).unwrap(), "theirs\n");
+        d.path = Some(p.clone());
+        let (_, _, stamp) = d.save_lines(&p, 0, 1, true).unwrap();
+        assert_eq!(fs::read_to_string(&p).unwrap(), "a\nb\n");
+        fs::write(&p, "someone else\n").unwrap();
+        d.partly_saved(stamp);
+        assert!(d.is_modified());
+        assert!(d.save().is_err());
+        assert_eq!(fs::read_to_string(&p).unwrap(), "someone else\n");
     }
 
     #[test]

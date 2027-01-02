@@ -357,6 +357,7 @@ impl Editor {
                 "copy": copy,
                 // What the file was when the changes were made to it.
                 "disk": copy.and(doc.disk_stamp()).map(|s| s.to_numbers()),
+                "disk_hash": copy.and(doc.disk_hash()),
             }));
         }
         if files.is_empty() && session.is_none_or(|s| s.name.is_none()) {
@@ -718,7 +719,7 @@ impl Editor {
             };
             docs.push(doc.map(|mut doc| {
                 if let Some((name, text)) = text {
-                    doc.recover(&text, Stamp::from_numbers(&f["disk"]));
+                    doc.recover(&text, Stamp::from_numbers(&f["disk"]), f["disk_hash"].as_u64());
                     if doc.is_modified() {
                         copies.insert(doc.id, (name.to_string(), doc.version));
                     }

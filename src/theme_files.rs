@@ -178,8 +178,9 @@ impl Editor {
     fn keep_theme(&mut self, name: &str) -> Result<(), String> {
         let dir = self.themes_dir().ok_or("there is no config folder")?;
         let path = dir.with_file_name("config.toml");
-        let text = match std::fs::read_to_string(&path) {
-            Ok(t) => t,
+        let old = std::fs::read_to_string(&path);
+        let text = match &old {
+            Ok(t) => t.clone(),
             // Without one, mmte runs with the default config. A link to nowhere isn't that.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && !path.is_symlink() => {
                 crate::config::DEFAULT_CONFIG.to_string()
@@ -191,7 +192,7 @@ impl Editor {
             if crate::fsutil::read_only(&path) {
                 return Err("it is read-only".into());
             }
-            crate::fsutil::write_file(&path, new.as_bytes()).map_err(|e| e.to_string())?;
+            crate::fsutil::replace_text(&path, old.ok().as_deref(), &new).map_err(|e| e.to_string())?;
         }
         self.config_written = true;
         Ok(())
@@ -293,8 +294,9 @@ impl Editor {
         let path = dir.join(format!("{to}.toml"));
         let shown = crate::app::home_relative(&path);
         let draft = &self.theme_view.draft;
-        let expected = match std::fs::read_to_string(&path) {
-            Ok(text) => origin == Origin::File && text == draft.text,
+        let old = std::fs::read_to_string(&path);
+        let expected = match &old {
+            Ok(text) => origin == Origin::File && *text == draft.text,
             Err(e) => e.kind() == std::io::ErrorKind::NotFound,
         };
         if !expected && !force {
@@ -309,7 +311,10 @@ impl Editor {
             _ => return self.error(format!("{to} can't be written as a theme file")),
         };
         theme.origin = Origin::File;
-        let done = std::fs::create_dir_all(&dir).and_then(|()| crate::fsutil::write_file(&path, text.as_bytes()));
+        let done = std::fs::create_dir_all(&dir).and_then(|()| match force {
+            true => crate::fsutil::write_file(&path, text.as_bytes()),
+            false => crate::fsutil::replace_text(&path, old.ok().as_deref(), &text),
+        });
         if let Err(e) = done {
             return self.error(format!("can't save {shown}: {e}"));
         }

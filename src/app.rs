@@ -330,7 +330,7 @@ fn watch_exe(exe: PathBuf, tx: mpsc::Sender<Msg>) {
 }
 
 /// `$XDG_STATE_HOME/mmte`, falling back to `~/.local/state/mmte`. Holds undo files, global marks and command-line history.
-fn state_dir() -> Option<PathBuf> {
+pub(crate) fn state_dir() -> Option<PathBuf> {
     let state = env::var_os("XDG_STATE_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
@@ -507,7 +507,8 @@ fn main_loop(
                 queue!(stdout(), BeginSynchronizedUpdate)?;
             }
             terminal.draw(|f| ui::draw(f, ed))?;
-            mouse::capture(if ed.gui() {
+            let motion = ed.active_pane().is_some_and(|p| ed.pane(p).wants_motion());
+            mouse::capture(if ed.gui() || ed.opts.mouse && motion {
                 mouse::Capture::Motion
             } else if ed.opts.mouse || ed.lsp.trust.pending.is_some() {
                 mouse::Capture::Buttons

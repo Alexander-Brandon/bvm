@@ -23,7 +23,7 @@ use crate::panel::{self, View};
 use crate::pointer;
 use crate::screen::Part;
 use crate::search;
-use crate::shell::{Pane, Shell};
+use crate::shell::{NO_ROOM, Pane, Shell};
 use crate::syntax::Highlights;
 use crate::theme::Theme;
 use crate::wrap::Piece;
@@ -194,12 +194,18 @@ pub fn draw(frame: &mut Frame, ed: &mut Editor) {
         Focus::Agent => agent_area.is_some(),
         _ => panel_area.is_some() || box_drawn,
     };
-    if !room {
-        if let Some(pane) = ed.focused_pane().filter(|p| ed.pane_shown(*p)) {
-            ed.error(format!("Not enough room for the {}", pane.title().to_lowercase()));
-        }
+    let crowded_out = ed.focused_pane().filter(|p| !room && ed.pane_shown(*p));
+    if !room && crowded_out.is_none() {
         // Too small a screen to show it: give the keys back to the file.
         ed.focus = Focus::Editor;
+    }
+    // A pane keeps them: what is typed for its program must not change the file.
+    if crowded_out != std::mem::replace(&mut ed.crowded_out, crowded_out) {
+        match crowded_out {
+            Some(pane) => ed.say_crowded_out(pane),
+            None if ed.message.as_ref().is_some_and(|m| m.text.starts_with(NO_ROOM)) => ed.message = None,
+            None => {}
+        }
     }
     draw_keymap_help(
         frame.buffer_mut(),
@@ -2029,6 +2035,10 @@ fn draw_overlays(buf: &mut Buffer, ed: &mut Editor, area: Rect, gutter: u16, cur
         }
     }
 
+    if ed.ide.completion.as_ref().is_some_and(|m| m.start > ed.cursor) {
+        // The word it completes is gone.
+        ed.ide.completion = None;
+    }
     if ed.ide.completion.as_ref().is_some_and(|m| !m.shown.is_empty()) {
         draw_completion(buf, ed, area, gutter, cursor, base);
     }

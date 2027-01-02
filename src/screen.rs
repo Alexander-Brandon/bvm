@@ -158,7 +158,7 @@ struct Cursor {
 }
 
 /// Which mouse events the program asked for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Default)]
 pub enum MouseMode {
     #[default]
     Off,

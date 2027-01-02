@@ -604,3 +604,17 @@ fn hovering_over_words_for_a_plugin() {
     ed.plugin_action("says.late");
     assert!(!screen(&mut ed).concat().contains("late"));
 }
+
+/// The mouse style's cursor can be after the last character, the keyboard style's can't.
+#[test]
+fn leaving_the_mouse_style_at_the_end_of_the_file() {
+    for keys in ["ciw", "ysiw)", "x", "yiw"] {
+        let mut ed = Editor::new(Document::empty());
+        ed.doc.text = ropey::Rope::from_str("abc");
+        ed.regs.use_clipboard = false;
+        ed.run_ex("set editorstyle=mouse");
+        ed.type_keys("<End><C-e>set editorstyle=keyboard<CR>");
+        assert_eq!(ed.cursor, 2);
+        ed.type_keys(keys);
+    }
+}

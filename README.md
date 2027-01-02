@@ -111,6 +111,24 @@ the user's state directory, never read from a project. This is an automatic LSP
 launch gate, not a sandbox: explicit terminal commands, plugins and separately
 configured formatters are outside it.
 
+### Saving
+
+`:w` writes a new file beside the old one, flushes it to disk and renames it into
+place. It checks for changes again after formatting and before replacing the file.
+If MMTE detects a change, `:e!` loads the disk copy and discards your edits.
+Use `:w!` to overwrite the disk copy. MMTE follows symlinks and refuses to
+replace a dangling link. Other programs can still write after the final check.
+
+A file with other hard links, one owned by someone else, or one in a folder you can't
+create files in is written in place. MMTE prepares the new text in a temporary
+file and keeps a copy of the old file to restore if the write fails. If MMTE is killed in the middle, the copy
+stays beside the file as `.name.mmte-PID.old`, or in `saving/` in the state directory.
+
+If a formatter prints nothing, MMTE keeps the buffer text and warns you.
+
+`:Rename` refuses an existing destination. On filesystems without exclusive
+rename support, MMTE can move files using hard links and refuses directory moves.
+
 ## Configure
 
 MMTE creates `~/.config/mmte/config.toml` on first launch and reloads it when saved. If you set `XDG_CONFIG_HOME`, look under `$XDG_CONFIG_HOME/mmte` instead. MMTE used to be called BVM: if you have a `bvm` folder there and no `mmte` one, it is still used, and so are its sessions and undo history.

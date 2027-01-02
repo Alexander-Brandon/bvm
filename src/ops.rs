@@ -708,6 +708,7 @@ impl Editor {
                     kind: InsertKind::Plain,
                     start: self.cursor,
                     visual: None,
+                    lines: self.doc.len_lines(),
                 });
             }
             Act::ToggleCaseChar => {

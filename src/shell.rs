@@ -7,7 +7,9 @@
 //! `[keys.panes]`, which are, unless the config has others: Cmd-J, which hides it,
 //! Cmd-Up, which goes back to the code, Shift-Cmd with H, J, K and L, which resize
 //! the panes, and Ctrl keys bound to `window.left` and the like, when there is
-//! something that way. Hiding it leaves the shell running. [`crate::pty`] runs it, [`crate::screen`] keeps what it has drawn.
+//! something that way. On a screen too small to show it, it takes none until there is
+//! room again or the code gets the keys. A program that asks for the mouse gets that too,
+//! but with Shift, which selects text here. Hiding it leaves the shell running. [`crate::pty`] runs it, [`crate::screen`] keeps what it has drawn.
 
 use std::io::{Read, Write};
 use std::path::Path;
@@ -19,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use crate::api::Program;
 use ratatui_core::layout::{Position, Rect};
-use ratatui_crossterm::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui_crossterm::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 
 use crate::chord::Chord;
 use crate::editor::{Editor, Mode};
@@ -37,6 +39,8 @@ const MIN_TEXT: u16 = 4;
 /// The same for the agent's columns, its line included.
 pub(crate) const MIN_WIDTH: u16 = 20;
 pub(crate) const MIN_TEXT_WIDTH: u16 = 30;
+/// How the message about a pane that has the keys but doesn't fit starts.
+pub(crate) const NO_ROOM: &str = "Not enough room for the";
 /// Output waiting to be shown; past this the program waits too.
 const MAX_WAITING: usize = 256 * 1024;
 
@@ -591,6 +595,35 @@ impl Shell {
         text_of(screen, ((top - screen.history_len(), 0), (top + rows, cols)))
     }
 
+    /// The program asked for the mouse, and what it shows now is in view.
+    pub(crate) fn wants_mouse(&self) -> bool {
+        self.back == 0 && self.ended.is_none() && self.modes().mouse != MouseMode::Off
+    }
+
+    /// It asked for movement with no button held too.
+    pub(crate) fn wants_motion(&self) -> bool {
+        self.wants_mouse() && self.modes().mouse == MouseMode::Motion
+    }
+
+    /// Sends a button or a movement in the pane's text, `area`, to the program, as far
+    /// as it asked for that.
+    pub(crate) fn pass_mouse(&mut self, ev: MouseEvent, area: Rect) {
+        let Some(r) = &self.running else { return };
+        let (modes, (rows, cols)) = (&r.emulator.screen.modes, r.emulator.screen.size());
+        let wanted = match ev.kind {
+            MouseEventKind::Down(_) | MouseEventKind::Up(_) => MouseMode::Clicks,
+            MouseEventKind::Drag(_) => MouseMode::Drags,
+            _ => MouseMode::Motion,
+        };
+        if modes.mouse < wanted {
+            return;
+        }
+        self.selected = None;
+        let row = (ev.row.saturating_sub(area.y) as usize).min(rows - 1);
+        let col = (ev.column.saturating_sub(area.x) as usize).min(cols - 1);
+        r.send(encode_mouse(ev, row, col, modes));
+    }
+
     /// The wheel turned at `at`, in the pane's text, `area`.
     pub(crate) fn wheel(&mut self, down: bool, area: Rect, at: Position) {
         let Some(r) = &self.running else { return };
@@ -603,7 +636,18 @@ impl Shell {
             let (rows, cols) = screen.size();
             let row = (at.y.saturating_sub(area.y) as usize).min(rows - 1);
             let col = (at.x.saturating_sub(area.x) as usize).min(cols - 1);
-            return r.send(encode_wheel(down, row, col, &screen.modes));
+            let kind = if down {
+                MouseEventKind::ScrollDown
+            } else {
+                MouseEventKind::ScrollUp
+            };
+            let turned = MouseEvent {
+                kind,
+                column: at.x,
+                row: at.y,
+                modifiers: KeyModifiers::NONE,
+            };
+            return r.send(encode_mouse(turned, row, col, &screen.modes));
         }
         if screen.modes.alt_scroll {
             let code = if down { KeyCode::Down } else { KeyCode::Up };
@@ -627,12 +671,31 @@ impl Drop for Shell {
     }
 }
 
-/// The bytes for one step of the wheel over a cell, counted from 0, for a program that
-/// asked for the mouse. Without its newer format, a cell too far away has none.
-fn encode_wheel(down: bool, row: usize, col: usize, modes: &Modes) -> Vec<u8> {
-    let button = if down { 65 } else { 64 };
+/// The bytes for what the mouse did over a cell, counted from 0, for a program that
+/// asked for that. Without its newer format, a cell too far away has none.
+fn encode_mouse(ev: MouseEvent, row: usize, col: usize, modes: &Modes) -> Vec<u8> {
+    let number = |b| match b {
+        MouseButton::Left => 0,
+        MouseButton::Middle => 1,
+        MouseButton::Right => 2,
+    };
+    let up = matches!(ev.kind, MouseEventKind::Up(_));
+    let button = match ev.kind {
+        // The older format doesn't say which one was let go.
+        MouseEventKind::Up(_) if !modes.sgr_mouse => 3,
+        MouseEventKind::Down(b) | MouseEventKind::Up(b) => number(b),
+        MouseEventKind::Drag(b) => 32 + number(b),
+        MouseEventKind::Moved => 32 + 3,
+        MouseEventKind::ScrollUp => 64,
+        MouseEventKind::ScrollDown => 65,
+        MouseEventKind::ScrollLeft => 66,
+        MouseEventKind::ScrollRight => 67,
+    };
+    let held = |m, n| if ev.modifiers.contains(m) { n } else { 0 };
+    let button = button + held(KeyModifiers::SHIFT, 4) + held(KeyModifiers::ALT, 8) + held(KeyModifiers::CONTROL, 16);
     if modes.sgr_mouse {
-        return format!("\x1b[<{button};{};{}M", col + 1, row + 1).into_bytes();
+        let end = if up { 'm' } else { 'M' };
+        return format!("\x1b[<{button};{};{}{end}", col + 1, row + 1).into_bytes();
     }
     match (u8::try_from(col + 33), u8::try_from(row + 33)) {
         (Ok(x), Ok(y)) => vec![0x1b, b'[', b'M', button + 32, x, y],
@@ -960,6 +1023,11 @@ impl Editor {
         true
     }
 
+    pub(crate) fn say_crowded_out(&mut self, pane: Pane) {
+        let name = pane.title().to_lowercase();
+        self.error(format!("{NO_ROOM} {name}: make the screen bigger, or hide it"));
+    }
+
     /// A key for the program in a pane.
     pub(crate) fn pane_key(&mut self, pane: Pane, key: KeyEvent, raw: bool) {
         self.message = None;
@@ -986,6 +1054,9 @@ impl Editor {
             if self.leave_pane(pane, dx, dy) {
                 return self.mouse.key_typed();
             }
+        }
+        if self.crowded_out == Some(pane) {
+            return self.say_crowded_out(pane);
         }
         let shell = self.pane_mut(pane);
         let page = match key.code {
@@ -1037,6 +1108,9 @@ impl Editor {
     }
 
     pub(crate) fn pane_paste(&mut self, pane: Pane, text: &str) {
+        if self.crowded_out == Some(pane) {
+            return self.say_crowded_out(pane);
+        }
         let shell = self.pane_mut(pane);
         // A line at a time, as Enter would send them.
         let mut text = text.replace("\r\n", "\r").replace('\n', "\r");

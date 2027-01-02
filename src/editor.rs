@@ -109,6 +109,8 @@ pub(crate) struct InsertSession {
     pub kind: InsertKind,
     pub start: usize,
     pub visual: Option<VisualSpan>,
+    /// How many lines there were. A block is the same lines only while there still are.
+    pub lines: usize,
 }
 
 /// Where the command line came from, so Enter knows what to do with it.
@@ -215,6 +217,9 @@ pub struct Editor {
     /// The control panel's search, and whether its selected result was opened.
     pub finds: crate::search::SearchView,
     pub shell: crate::shell::Shell,
+    /// The pane with the keys, when the screen is too small to show it. They go nowhere
+    /// then: its program would get them unseen, and the file isn't what they are for.
+    pub(crate) crowded_out: Option<crate::shell::Pane>,
     pub(crate) finished_programs: Vec<(usize, u32, i32)>,
     pub agent: crate::agents::Agents,
     pub(crate) finds_opened: bool,
@@ -377,6 +382,7 @@ impl Editor {
             copied_line: None,
             finds: Default::default(),
             shell: Default::default(),
+            crowded_out: None,
             finished_programs: Vec::new(),
             agent: Default::default(),
             finds_opened: false,
@@ -1204,9 +1210,9 @@ impl Editor {
                 }
                 self.noremap -= 1;
             }
-            Action::Ex(cmd) => self.run_ex(&cmd),
+            Action::Ex(cmd) => self.run_bound(&cmd),
             Action::Named(name) => match crate::keymap::builtin(name) {
-                Some(Builtin::Ex(cmd)) => self.run_ex(cmd),
+                Some(Builtin::Ex(cmd)) => self.run_bound(cmd),
                 Some(Builtin::ReloadConfig) => self.reload_requested = true,
                 Some(Builtin::Ide) => self.ide_action(name),
                 Some(Builtin::FileTree) => self.filetree_action(name),
@@ -1238,6 +1244,15 @@ impl Editor {
                 }
             }
         }
+    }
+
+    /// Runs a command that a key is bound to. As with `:`, that ends Visual mode, and
+    /// the selection is `'<,'>`: the text it is in may be gone after the command.
+    fn run_bound(&mut self, cmd: &str) {
+        if let Mode::Visual(kind) = self.mode {
+            self.exit_visual(kind);
+        }
+        self.run_ex(cmd);
     }
 
     /// Runs a shell command in mmte's folder, with no screen.
@@ -1520,6 +1535,7 @@ impl Editor {
             kind,
             start: self.cursor,
             visual: None,
+            lines: self.doc.len_lines(),
         });
     }
 
@@ -1569,13 +1585,19 @@ impl Editor {
             c if c == ctrl('r') => self.insert_pending = Some('r'),
             c if c == ctrl('v') => self.insert_pending = Some('v'),
             keys::ENTER | '\n' => self.insert_newline(),
-            keys::BS => self.insert_backspace(),
+            keys::BS => {
+                self.insert_backspace();
+                self.block_start_moved();
+            }
             keys::DEL => {
                 if self.cursor < self.doc.text.len_chars() {
                     self.doc.remove(self.cursor, self.cursor + 1);
                 }
             }
-            c if c == ctrl('w') => self.delete_word_before(),
+            c if c == ctrl('w') => {
+                self.delete_word_before();
+                self.block_start_moved();
+            }
             c if c == ctrl('u') => {
                 let line = self.line();
                 let start = self.doc.line_start(line);
@@ -1592,6 +1614,7 @@ impl Editor {
                 };
                 self.doc.remove(from, self.cursor);
                 self.cursor = from;
+                self.block_start_moved();
             }
             c if c == ctrl('t') || c == ctrl('d') => {
                 let line = self.line();
@@ -1601,6 +1624,7 @@ impl Editor {
                 self.cursor = (self.cursor + after)
                     .saturating_sub(before)
                     .max(self.doc.line_start(line));
+                self.block_start_moved();
             }
             keys::TAB => {
                 if self.opts.expandtab {
@@ -1732,6 +1756,18 @@ impl Editor {
         self.cursor = ls + indent.chars().count();
     }
 
+    /// Deleting went past where a block's typing started: it starts there now.
+    fn block_start_moved(&mut self) {
+        let at = self.cursor;
+        if let Some(s) = self
+            .insert
+            .as_mut()
+            .filter(|s| matches!(s.kind, InsertKind::Block { .. }))
+        {
+            s.start = s.start.min(at);
+        }
+    }
+
     fn insert_backspace(&mut self) {
         if self.mode == Mode::Replace {
             if self.cursor == 0 {
@@ -1788,6 +1824,7 @@ impl Editor {
     }
 
     pub(crate) fn finish_insert(&mut self) {
+        self.ide.completion = None;
         let Some(sess) = self.insert.take() else {
             self.mode = Mode::Normal;
             return;
@@ -1834,7 +1871,9 @@ impl Editor {
             ..
         } = sess.kind
         {
-            self.finish_block_insert(sess.start, (first, last), vcol, to_end, append);
+            if self.doc.len_lines() == sess.lines {
+                self.finish_block_insert(sess.start, (first, last), vcol, to_end, append);
+            }
         }
         self.regs.last_inserted = Some(sess.keys.clone());
         self.doc.marks.insert('^', self.cursor);
@@ -1854,6 +1893,7 @@ impl Editor {
             }
         }
         if let InsertKind::Block { first, home, .. } = sess.kind {
+            let first = first.min(self.last_line());
             let max = self.max_col(first);
             let col = self.col_for_display(first, home, max);
             self.set_cursor(self.doc.line_start(first) + col);

@@ -180,6 +180,20 @@ fn double_and_triple_click() {
     assert_eq!(at(&ed), (3, 1), "no word on an empty line");
 }
 
+/// Two clicks with the text moved in between are on two different words.
+#[test]
+fn clicks_around_a_scroll_are_no_double_click() {
+    let (mut ed, _dir) = files("scrolled");
+    click(&mut ed, 1, 5);
+    mouse(&mut ed, Kind::ScrollDown, 1, 5);
+    click(&mut ed, 1, 5);
+    assert_eq!((ed.mode.clone(), at(&ed)), (Mode::Normal, (9, 2)));
+    ed.type_keys("<C-e>");
+    screen(&mut ed);
+    click(&mut ed, 1, 5);
+    assert_eq!((ed.mode.clone(), at(&ed)), (Mode::Normal, (10, 2)));
+}
+
 #[test]
 fn clicking_in_insert_mode() {
     let mut ed = editor("one\ntwo\n");

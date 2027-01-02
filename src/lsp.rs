@@ -23,6 +23,11 @@ use serde_json::{Value, json};
 use crate::document::PosEncoding;
 use crate::languages::Language;
 
+/// A longer message is a broken one: a big project's symbols are a few MB.
+const MAX_MESSAGE: u64 = 256 * 1024 * 1024;
+/// The longest header, or line of something else, that is taken at once.
+const MAX_LINE: u64 = 64 * 1024;
+
 /// What reader threads send to the main loop.
 #[derive(Debug)]
 pub enum Incoming {
@@ -32,6 +37,10 @@ pub enum Incoming {
     },
     /// The server's stdout closed: it exited or crashed.
     Exited {
+        server: usize,
+    },
+    /// It sent something that isn't the protocol, after which nothing can be read.
+    Garbled {
         server: usize,
     },
     /// The initialization deadline expired. Ignore if the server is now ready or gone.
@@ -588,6 +597,9 @@ impl Client {
         let (id, msg) = match incoming {
             Incoming::Message { server, msg } => (server, msg),
             Incoming::Exited { server } => return self.exit_server(server, None),
+            Incoming::Garbled { server } => {
+                return self.exit_server(server, Some("sent a message mmte can't read".into()));
+            }
             Incoming::InitializeTimeout { server } => {
                 let Some(s) = self.get(server).filter(|s| !s.ready) else {
                     return Vec::new();
@@ -887,8 +899,11 @@ fn read_loop(server: usize, stdout: impl Read, notify: Notify) {
         match read_message(&mut r) {
             Ok(Some(msg)) => notify(Incoming::Message { server, msg }),
             Ok(None) => continue, // a frame that wasn't JSON: skip it
-            Err(_) => {
-                notify(Incoming::Exited { server });
+            Err(e) => {
+                notify(match e.kind() {
+                    std::io::ErrorKind::InvalidData => Incoming::Garbled { server },
+                    _ => Incoming::Exited { server },
+                });
                 return;
             }
         }
@@ -896,16 +911,18 @@ fn read_loop(server: usize, stdout: impl Read, notify: Notify) {
 }
 
 /// Reads one `Content-Length` framed message. `Ok(None)` for a body that isn't
-/// JSON; `Err` at end of stream.
+/// JSON; `Err` at end of stream, or for a length that is missing or more than any
+/// message has. Memory is only taken for what was sent, not for what the length says.
 pub fn read_message(r: &mut impl BufRead) -> std::io::Result<Option<Value>> {
     let mut len = None;
-    let mut line = String::new();
+    let mut line = Vec::new();
     loop {
         line.clear();
-        if r.read_line(&mut line)? == 0 {
+        if r.by_ref().take(MAX_LINE).read_until(b'\n', &mut line)? == 0 {
             return Err(std::io::ErrorKind::UnexpectedEof.into());
         }
-        let l = line.trim_end();
+        let l = String::from_utf8_lossy(&line);
+        let l = l.trim_end();
         if l.is_empty() {
             if len.is_some() {
                 break;
@@ -914,12 +931,16 @@ pub fn read_message(r: &mut impl BufRead) -> std::io::Result<Option<Value>> {
         }
         if let Some((k, v)) = l.split_once(':') {
             if k.eq_ignore_ascii_case("content-length") {
-                len = v.trim().parse::<usize>().ok();
+                let n = v.trim().parse::<u64>().ok().filter(|n| *n <= MAX_MESSAGE);
+                len = Some(n.ok_or(std::io::ErrorKind::InvalidData)?);
             }
         }
     }
-    let mut body = vec![0; len.unwrap_or(0)];
-    r.read_exact(&mut body)?;
+    let len = len.unwrap_or(0);
+    let mut body = Vec::new();
+    if r.by_ref().take(len).read_to_end(&mut body)? as u64 != len {
+        return Err(std::io::ErrorKind::UnexpectedEof.into());
+    }
     Ok(serde_json::from_slice(&body).ok())
 }
 
@@ -1300,6 +1321,33 @@ mod tests {
         assert_eq!(read_message(&mut r).unwrap().unwrap()["id"], 1);
         assert_eq!(read_message(&mut r).unwrap().unwrap()["params"]["s"], "é");
         assert!(read_message(&mut r).is_err());
+    }
+
+    /// Each of these took the memory the length asked for, which ended the editor.
+    #[test]
+    fn broken_framing() {
+        let read = |raw: &str| read_message(&mut raw.as_bytes()).map_err(|e| e.kind());
+        let garbled = Err(std::io::ErrorKind::InvalidData);
+        for len in [
+            "18446744073709551615",
+            "4611686018427387904",
+            "9999999999999",
+            "99999999999999999999999",
+            "-1",
+            "x",
+            "",
+        ] {
+            assert_eq!(read(&format!("Content-Length: {len}\r\n\r\n{{}}")), garbled, "{len:?}");
+        }
+        // Cut short, by an exit.
+        let ended = Err(std::io::ErrorKind::UnexpectedEof);
+        assert_eq!(read(&format!("Content-Length: {MAX_MESSAGE}\r\n\r\n{{}}")), ended);
+        assert_eq!(read("Content-Length: 9"), ended);
+        // Something else printed first is passed over, whatever it is.
+        let noise = "x".repeat(MAX_LINE as usize * 2);
+        let raw = [noise.as_bytes(), b"\xff\n\r\nContent-Length: 2\r\n\r\n{}"].concat();
+        assert_eq!(read_message(&mut &raw[..]).unwrap(), Some(json!({})));
+        assert_eq!(read("Content-Length: 2\r\n\r\n{x"), Ok(None));
     }
 
     #[test]

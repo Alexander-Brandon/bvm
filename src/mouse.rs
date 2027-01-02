@@ -174,6 +174,16 @@ enum Drag {
     Dock(Option<View>),
 }
 
+/// A button held since it was pressed over a program that asked for the mouse.
+#[derive(Debug, Clone, Copy)]
+struct Passed {
+    pane: Pane,
+    /// Which agent's tab it was.
+    tab: u64,
+    area: Rect,
+    button: MouseButton,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Unit {
     Char,
@@ -198,6 +208,8 @@ pub struct Mouse {
     spots: Vec<(Rect, Spot)>,
     pub(crate) trust_buttons: Option<(Rect, Rect)>,
     drag: Option<Drag>,
+    /// The press that went to a program in a pane, which gets the rest of it too.
+    passed: Option<Passed>,
     /// The position option a drag has changed, saved when it ends.
     moved: Option<&'static str>,
     /// The screen without the status and command lines, and what the dock
@@ -258,6 +270,7 @@ impl Mouse {
 
     /// A key was typed.
     pub(crate) fn key_typed(&mut self) {
+        self.last = None;
         self.hold = false;
         self.adrift = None;
         self.drag = None;
@@ -296,6 +309,9 @@ fn scroll_list(top: &mut usize, selected: &mut usize, len: usize, rows: usize, d
 
 impl Editor {
     pub fn handle_mouse(&mut self, ev: MouseEvent) {
+        if self.pass_held(ev) {
+            return;
+        }
         if self.lsp.trust.pending.is_some() {
             if ev.kind == MouseEventKind::Down(MouseButton::Left) {
                 // The buttons are drawn by the trust overlay, not ordinary mouse spots.
@@ -313,6 +329,9 @@ impl Editor {
             return;
         }
         let at = Position::new(ev.column, ev.row);
+        if self.pass_mouse(ev) {
+            return self.settle_style();
+        }
         match ev.kind {
             MouseEventKind::Down(MouseButton::Left) => self.mouse_down(at, ev.modifiers),
             MouseEventKind::Down(MouseButton::Right) if self.gui() => self.right_click(at),
@@ -326,6 +345,90 @@ impl Editor {
             _ => {}
         }
         self.settle_style();
+    }
+
+    /// What a button does until it is let go belongs to the program it was pressed over,
+    /// wherever the pointer is by then. Returns whether it was that.
+    fn pass_held(&mut self, ev: MouseEvent) -> bool {
+        let Some(held) = self.mouse.passed else { return false };
+        let ours = match ev.kind {
+            MouseEventKind::Drag(b) | MouseEventKind::Up(b) => b == held.button,
+            MouseEventKind::Down(_) => false,
+            _ => return false,
+        };
+        let shell = match held.pane {
+            Pane::Terminal => Some(&mut self.shell),
+            Pane::Agent => self.agent.tabs_mut().iter_mut().find(|t| t.id == held.tab),
+        };
+        let kind = if ours { ev.kind } else { MouseEventKind::Up(held.button) };
+        if let Some(shell) = shell {
+            shell.pass_mouse(MouseEvent { kind, ..ev }, held.area);
+        }
+        if !matches!(kind, MouseEventKind::Drag(_)) {
+            self.mouse.passed = None;
+        }
+        ours
+    }
+
+    /// Tells the program with the keys that the pointer is over it, if it asked for that.
+    pub(crate) fn pass_motion(&mut self, at: Position) -> bool {
+        let Some((area, Spot::Pane(pane))) = self.mouse.spot_at(at) else {
+            return false;
+        };
+        if self.active_pane() != Some(pane) || !self.pane(pane).wants_motion() {
+            return false;
+        }
+        let ev = MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: at.x,
+            row: at.y,
+            modifiers: KeyModifiers::NONE,
+        };
+        self.mouse.close_pointer();
+        self.pane_mut(pane).pass_mouse(ev, area);
+        true
+    }
+
+    /// Gives a press over a pane to its program, if that asked for the mouse.
+    /// With Shift it is mmte's, to select text. Returns whether it went there.
+    fn pass_mouse(&mut self, ev: MouseEvent) -> bool {
+        let MouseEventKind::Down(button) = ev.kind else {
+            return false;
+        };
+        let at = Position::new(ev.column, ev.row);
+        let (pane, half, area) = match self.mouse.spot_at(at) {
+            Some((area, Spot::Pane(pane))) => (pane, None, area),
+            Some((area, Spot::AgentHalf(i))) => (Pane::Agent, Some(i), area),
+            _ => return false,
+        };
+        if ev.modifiers.contains(KeyModifiers::SHIFT) || self.ide.menu.is_some() || self.mouse.context.is_some() {
+            return false;
+        }
+        let shell = match half {
+            Some(i) => &mut self.agent.tabs_mut()[i],
+            None => self.pane_mut(pane),
+        };
+        if !shell.wants_mouse() {
+            return false;
+        }
+        let tab = shell.id;
+        self.mouse.drag = None;
+        self.mouse.last = None;
+        self.failed = false;
+        self.message = None;
+        self.keys_help = None;
+        self.focus_pane(pane);
+        if let Some(i) = half {
+            self.agent.select(i);
+        }
+        self.pane_mut(pane).pass_mouse(ev, area);
+        self.mouse.passed = Some(Passed {
+            pane,
+            tab,
+            area,
+            button,
+        });
+        true
     }
 
     /// Opens the menu, at the selection or else moving the cursor there.
@@ -942,6 +1045,8 @@ impl Editor {
             return;
         }
         self.mouse.close_pointer();
+        // Something else is under the pointer now.
+        self.mouse.last = None;
         if let Some(menu) = &mut self.ide.menu {
             if spot == Spot::PickerRows {
                 let rows = rect.height as usize;

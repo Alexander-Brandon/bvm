@@ -178,6 +178,9 @@ def handle(msg):
         # To the log, for tests to read.
         sys.stderr.write("saved %s\n" % p["textDocument"]["uri"].rsplit("/", 1)[1])
         sys.stderr.flush()
+    elif method == "textDocument/hover" and ENC == "garbled":
+        sys.stdout.buffer.write(b"Content-Length: 9999999999999\r\n\r\n{}")
+        sys.stdout.buffer.flush()
     elif method == "textDocument/hover":
         text = docs[p["textDocument"]["uri"]]
         word = word_at(text, offset(text, p["position"]))

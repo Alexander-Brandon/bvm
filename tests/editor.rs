@@ -1216,3 +1216,206 @@ fn formatters_get_the_files_path() {
         Ok("found\n".into())
     );
 }
+
+/// An editor whose toml files are formatted by `script`, run as `sh -c script FILE`.
+fn formatting(dir: &Path, script: &str) -> Editor {
+    fs::write(dir.join("a.toml"), "a = 1\n").unwrap();
+    let args = format!("[\"-c\", {script:?}, \"{{file}}\"]");
+    let language = format!(
+        "[[language]]\nname = \"toml\"\nformat_on_save = true\nformatter = {{ command = \"sh\", args = {args} }}\n"
+    );
+    fs::write(dir.join("languages.toml"), language).unwrap();
+    let cfg = mmte::config::Config::load(dir);
+    assert!(cfg.errors.is_empty(), "{:?}", cfg.errors);
+    let mut ed = open(dir, "a.toml");
+    ed.apply_config(&cfg);
+    ed.regs.use_clipboard = false;
+    ed
+}
+
+/// A formatter takes time, in which another program may write the file.
+#[test]
+fn a_write_during_the_save_is_kept() {
+    for all in [false, true] {
+        let dir = scratch("during");
+        let mut ed = formatting(&dir, "cat; echo 'theirs = 1' >> \"$0\"");
+        ed.type_keys("ggOmine = 1<Esc>");
+        ed.run_ex(if all { "wa" } else { "w" });
+        assert!(message_text(&ed).contains("W12:"), "{}", message_text(&ed));
+        let read = || fs::read_to_string(dir.join("a.toml")).unwrap();
+        assert_eq!(read(), "a = 1\ntheirs = 1\n");
+        assert!(ed.doc.is_modified(), "ours is still here, unsaved");
+        assert!(ed.doc.text.to_string().contains("mine = 1"));
+        ed.run_ex("wq");
+        assert!(!ed.quit);
+        ed.run_ex(if all { "wa!" } else { "w!" });
+        assert_eq!(read(), "mine = 1\na = 1\n");
+    }
+}
+
+/// One that changes the file itself prints nothing, which isn't an empty file.
+#[test]
+fn a_formatter_that_prints_nothing_empties_nothing() {
+    let dir = scratch("prints-nothing");
+    for script in ["cat > /dev/null", "cat > /dev/null; echo"] {
+        let mut ed = formatting(&dir, script);
+        ed.type_keys("ggOmine = 1<Esc>");
+        ed.run_ex("w");
+        assert!(message_text(&ed).contains("printed nothing"), "{}", message_text(&ed));
+        assert_eq!(ed.doc.text.to_string(), "mine = 1\na = 1");
+        assert_eq!(fs::read_to_string(dir.join("a.toml")).unwrap(), "mine = 1\na = 1\n");
+    }
+    // An empty file may stay one.
+    let mut ed = formatting(&dir, "cat");
+    ed.run_ex("%d");
+    ed.run_ex("w");
+    assert!(!message_text(&ed).contains("not formatted"), "{}", message_text(&ed));
+}
+
+/// Another file with the same time and size is another file; the same one with other
+/// permissions isn't.
+#[test]
+fn what_counts_as_changed_on_disk() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = scratch("twins");
+    let path = dir.join("a.txt");
+    fs::write(&path, "ours\n").unwrap();
+    let time = fs::metadata(&path).unwrap().modified().unwrap();
+    let mut ed = open(&dir, "a.txt");
+    ed.type_keys("Ax<Esc>");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    for _ in 0..3 {
+        ed.check_disk();
+    }
+    ed.run_ex("w");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "oursx\n", "{}", message_text(&ed));
+    assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o755);
+
+    fs::write(&path, "ours\n").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(time)
+        .unwrap();
+    let mut ed = open(&dir, "a.txt");
+    ed.type_keys("Ax<Esc>");
+    fs::write(dir.join("new"), "them\n").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(dir.join("new"))
+        .unwrap()
+        .set_modified(time)
+        .unwrap();
+    fs::rename(dir.join("new"), &path).unwrap();
+    ed.run_ex("w");
+    assert!(message_text(&ed).starts_with("W12:"), "{}", message_text(&ed));
+    assert_eq!(fs::read_to_string(&path).unwrap(), "them\n");
+}
+
+/// Deleting past where the typing started, or joining the lines, before Esc.
+#[test]
+fn block_insert_after_deleting_more_than_was_typed() {
+    for (text, keys, want) in [
+        ("one two", "$<C-v>A<BS><Esc>", "one tw"),
+        ("one two", "$<C-v>s<C-u><Esc>", ""),
+        ("one two", "$<C-v>c<C-w><Esc>", "one "),
+        ("one two\nthree four", "j$<C-v>A<BS><BS><Esc>", "one two\nthree fo"),
+        ("abc\nabc", "$<C-v>jA<Del>x<Esc>", "abcxabc"),
+        // Taking the indent away moves it too.
+        ("  a", "$<C-v>A<C-d><Esc>", "a"),
+        ("    ", "<C-v>$A<C-d><Esc>", ""),
+        ("abc\nabc", "j<C-v>I<BS><Esc>", "abcabc"),
+        // What is typed after that goes to the other lines too, and no more of it.
+        ("abc\nabc", "$<C-v>jA<BS>xy<Esc>", "abxy\nabcxy"),
+        ("abc\nabc", "$<C-v>jAxy<BS>z<Esc>", "abcxz\nabcxz"),
+    ] {
+        let mut ed = Editor::new(Document::empty());
+        ed.doc.text = ropey::Rope::from_str(text);
+        ed.regs.use_clipboard = false;
+        ed.type_keys(keys);
+        assert_eq!(ed.doc.text.to_string(), want, "{keys}");
+        ed.type_keys("u");
+        assert_eq!(ed.doc.text.to_string(), text, "{keys}u");
+    }
+}
+
+fn draw(ed: &mut Editor) {
+    let mut term = ratatui_core::terminal::Terminal::new(ratatui_core::backend::TestBackend::new(60, 20)).unwrap();
+    term.draw(|f| mmte::ui::draw(f, ed)).unwrap();
+}
+
+fn bound(table: &str, key: &str, action: &str) -> mmte::keymap::Keymap {
+    let table = toml::from_str(&format!("[{table}]\n\"{key}\" = \"{action}\"\n")).unwrap();
+    let mut errors = Vec::new();
+    let keys = mmte::keymap::Keymap::parse(&table, &mut errors);
+    assert!(errors.is_empty(), "{errors:?}");
+    keys
+}
+
+/// A command bound in Visual mode ends it, with the selection in `'<,'>`.
+#[test]
+fn commands_bound_in_visual_mode() {
+    let text = "foo a\nfoo b\nbar c\nfoo d\n";
+    for (command, keys, want) in [
+        // What was selected is gone after it.
+        (":g/foo/d", "GVggQ", "bar c"),
+        (":%d", "GVggQ", ""),
+        (":'<,'>s/foo/new/", "VjQ", "new a\nnew b\nbar c\nfoo d"),
+        (":'<,'>d", "jVjQ", "foo a\nfoo d"),
+        (":s/foo/new/", "VjQ", "foo a\nnew b\nbar c\nfoo d"),
+    ] {
+        let mut ed = Editor::new(Document::empty());
+        ed.doc.text = ropey::Rope::from_str(text.trim_end());
+        ed.regs.use_clipboard = false;
+        ed.keymap = bound("visual", "Q", command);
+        ed.type_keys(keys);
+        draw(&mut ed);
+        assert_eq!(ed.doc.text.to_string(), want, "{command}");
+        assert_eq!(ed.mode, Mode::Normal, "{command}");
+        ed.type_keys("u");
+        assert_eq!(ed.doc.text.to_string(), text.trim_end(), "{command}");
+        ed.type_keys("gv<Esc>");
+        draw(&mut ed);
+    }
+}
+
+/// The completion menu goes when a key leaves Insert mode, or takes the text away.
+#[test]
+fn keys_bound_while_the_completion_menu_is_open() {
+    for (action, after) in [("search.toggle", "<Esc><Esc>ggdG"), (":%d", "")] {
+        let mut ed = Editor::new(Document::empty());
+        ed.doc.text = ropey::Rope::from_str("alphabet one\nalphabet two");
+        ed.regs.use_clipboard = false;
+        ed.opts.set("autocomplete").unwrap();
+        ed.keymap = bound("insert", "<C-t>", action);
+        ed.type_keys("Goalph");
+        draw(&mut ed);
+        assert!(ed.ide.completion.is_some());
+        ed.type_keys("<C-t>");
+        draw(&mut ed);
+        ed.type_keys(after);
+        draw(&mut ed);
+        assert!(ed.ide.completion.is_none(), "{action}");
+        assert_eq!(ed.doc.text.to_string(), "", "{action}");
+    }
+}
+
+/// `]x` means nothing, so it does nothing: it isn't `]` and then `x`.
+#[test]
+fn bracket_keys_without_a_meaning() {
+    for keys in ["]x", "[s", "3]D", "d]d", "]p", "v]d<Esc>", "]<Esc>"] {
+        let mut ed = Editor::new(Document::empty());
+        ed.doc.text = ropey::Rope::from_str("one\ntwo");
+        ed.regs.use_clipboard = false;
+        // `]` starts a binding too.
+        ed.keymap = bound("normal", "]b", "buffer.next");
+        ed.type_keys("yl");
+        ed.type_keys(keys);
+        assert_eq!(ed.doc.text.to_string(), "one\ntwo", "{keys}");
+        assert_eq!(ed.mode, Mode::Normal, "{keys}");
+        // And what comes after is a command again.
+        ed.type_keys("x");
+        assert_eq!(ed.doc.text.to_string(), "ne\ntwo", "{keys}");
+    }
+}

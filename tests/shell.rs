@@ -247,6 +247,112 @@ fn the_wheel_goes_to_a_program_that_asked_for_the_mouse() {
 }
 
 #[test]
+fn buttons_go_to_a_program_that_asked_for_the_mouse() {
+    let left = MouseButton::Left;
+    let mut ed = editor();
+    cmd_j(&mut ed);
+    full_screen(&mut ed, r"\033[?1002h\033[?1006h");
+    mouse(&mut ed, MouseEventKind::Down(left), 5, 18);
+    mouse(&mut ed, MouseEventKind::Drag(left), 6, 18);
+    // Let go over the code: still the program's, at its nearest cell.
+    mouse(&mut ed, MouseEventKind::Up(left), 7, 2);
+    until_row(&mut ed, "^[[<0;6;3M^[[<32;7;3M^[[<0;8;1m");
+    assert_eq!(ed.active_pane(), Some(Pane::Terminal));
+
+    // Keys while it is held don't keep the release from it.
+    line(&mut ed, "");
+    mouse(&mut ed, MouseEventKind::Down(MouseButton::Right), 0, 16);
+    press(&mut ed, KeyCode::Char('k'), Mods::NONE);
+    press(&mut ed, KeyCode::Up, Mods::SUPER);
+    ed.type_keys(":");
+    mouse(&mut ed, MouseEventKind::Up(MouseButton::Right), 1, 16);
+    ed.type_keys("<Esc>");
+    until(&mut ed, "the release", |_, rows| {
+        rows.iter().any(|r| r.ends_with("^[[<2;1;1Mk^[[<2;2;1m"))
+    });
+
+    // With Shift it selects, as without a program that wants it.
+    let y = screen(&mut ed).iter().position(|r| r.starts_with("^[[<0;6")).unwrap() as u16;
+    for (kind, x) in [(MouseEventKind::Down(left), 0), (MouseEventKind::Drag(left), 3)] {
+        ed.handle_mouse(MouseEvent {
+            kind,
+            column: x,
+            row: y,
+            modifiers: Mods::SHIFT,
+        });
+    }
+    assert_eq!(ed.shell.selected_text().as_deref(), Some("^[[<"));
+    mouse(&mut ed, MouseEventKind::Up(left), 3, y);
+    assert_eq!(ed.doc.text.to_string(), "the code\n");
+}
+
+#[test]
+fn a_program_gets_no_more_of_the_mouse_than_it_asked_for() {
+    let left = MouseButton::Left;
+    for (modes, want) in [
+        // Presses only, in the older format, where a release has no button.
+        (r"\033[?1000h", "^[[M !!^[[M#\"!"),
+        (r"\033[?1003h\033[?1006h", "^[[<0;1;1M^[[<32;2;1M^[[<0;2;1m^[[<35;3;1M"),
+    ] {
+        let mut ed = editor();
+        cmd_j(&mut ed);
+        full_screen(&mut ed, modes);
+        mouse(&mut ed, MouseEventKind::Down(left), 0, 16);
+        mouse(&mut ed, MouseEventKind::Drag(left), 1, 16);
+        mouse(&mut ed, MouseEventKind::Up(left), 1, 16);
+        mouse(&mut ed, MouseEventKind::Moved, 2, 16);
+        until_row(&mut ed, want);
+    }
+}
+
+/// On a screen that gets too small for the pane, its keys must not reach the file.
+#[test]
+fn keys_for_a_pane_without_room() {
+    let small = |ed: &mut Editor, height| {
+        let mut term =
+            ratatui_core::terminal::Terminal::new(ratatui_core::backend::TestBackend::new(60, height)).unwrap();
+        term.draw(|f| mmte::ui::draw(f, ed)).unwrap();
+    };
+    let said = |ed: &Editor| ed.message.as_ref().map(|m| m.text.clone()).unwrap_or_default();
+    let mut ed = editor();
+    cmd_j(&mut ed);
+    until(&mut ed, "prompt", |ed, _| at_prompt(ed));
+    small(&mut ed, 8);
+    assert!(
+        said(&ed).starts_with("Not enough room for the terminal"),
+        "{}",
+        said(&ed)
+    );
+    line(&mut ed, "xdd:%d");
+    ed.handle_paste("pasted\n");
+    small(&mut ed, 8);
+    assert!(
+        said(&ed).starts_with("Not enough room for the terminal"),
+        "{}",
+        said(&ed)
+    );
+    assert_eq!(ed.doc.text.to_string(), "the code\n");
+
+    // With room again the keys are the program's, which got none of those.
+    screen(&mut ed);
+    assert_eq!(said(&ed), "");
+    assert!(at_prompt(&ed));
+    command(&mut ed, "echo ba''ck");
+    until_row(&mut ed, "back");
+
+    // Going to the code, by key or by a click, is a choice.
+    small(&mut ed, 8);
+    mouse(&mut ed, MouseEventKind::Down(MouseButton::Left), 0, 0);
+    assert_eq!(ed.focus, Focus::Editor);
+    cmd_j(&mut ed);
+    small(&mut ed, 8);
+    press(&mut ed, KeyCode::Char('j'), Mods::SUPER);
+    assert!(!ed.shell.shown);
+    ed.type_keys("x");
+    assert_eq!(ed.doc.text.to_string(), "he code\n");
+}
+
+#[test]
 fn the_wheel_in_the_older_mouse_format() {
     let mut ed = editor();
     cmd_j(&mut ed);

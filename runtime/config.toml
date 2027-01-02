@@ -61,7 +61,8 @@ smart_indent = true          # indent after {, ( and [ at a line's end
 autopairs = true             # typing a bracket or quote types its closing half too
 sign_column = "yes"          # "no" hides the column for diagnostics and plugin signs
 # Click, drag and scroll in mmte. To select with the terminal instead, hold Shift
-# (in most terminals) while dragging.
+# (in most terminals) while dragging. A program in a pane that uses the mouse itself
+# gets it there.
 mouse = false
 # "keyboard" has modes: Normal for commands, Insert for typing. "mouse" is for editing
 # as in most desktop editors: typing always inserts, Shift with the arrows selects,
@@ -228,7 +229,8 @@ grt = "lsp.type_definition"
 "<leader>b9" = { do = "buffer.9", name = "Buffer 9" }
 "<leader>bd" = { do = "buffer.delete", name = "Delete buffer" }
 
-# Keys while text is selected.
+# Keys while text is selected. A command ends the selection, which is '<,'> in it:
+# "<leader>x" = ":'<,'>s/old/new/"
 [keys.visual]
 "<leader>em" = { do = "lsp.format", name = "Format" }
 "<leader>c" = { name = "Cursors" }

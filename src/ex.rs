@@ -852,7 +852,7 @@ impl Editor {
             self.error(e);
             return false;
         }
-        match self.write_with_hooks() {
+        match self.write_with_hooks(force) {
             Ok(w) => {
                 let notes: String = w.notes.iter().map(|n| format!(" ({n})")).collect();
                 let name = self.doc.display_name();
@@ -873,8 +873,9 @@ impl Editor {
 
     /// Every step of saving the current document: plugins, the formatter, the
     /// file itself and the language server. [`Editor::plugin_write_event`] for
-    /// after the write is left to the caller, as it may show a message.
-    pub(crate) fn write_with_hooks(&mut self) -> Result<Written, String> {
+    /// after the write is left to the caller, as it may show a message. All of that takes
+    /// time, so without `force` the file must still be the one that was read at its end.
+    pub(crate) fn write_with_hooks(&mut self, force: bool) -> Result<Written, String> {
         let id = self.doc.id;
         self.message = None;
         self.plugin_write_event(true);
@@ -892,10 +893,14 @@ impl Editor {
             notes.push(format!("not formatted: {e}"));
         }
         let first_save = self.doc.disk_stamp().is_none();
-        let saved = self
-            .doc
-            .save()
-            .map_err(|e| format!("E212: Can't write \"{}\": {e}", self.doc.display_name()))?;
+        let saved = self.doc.save_over(force).map_err(|e| {
+            let name = self.doc.display_name();
+            let notes: String = notes.iter().map(|n| format!(" ({n})")).collect();
+            if crate::fsutil::was_changed(&e) {
+                return format!("W12: \"{name}\" changed on disk while it was being saved; nothing was written (add ! to overwrite it, :e! loads it){notes}");
+            }
+            format!("E212: Can't write \"{name}\": {e}{notes}")
+        })?;
         if let Some(e) = saved.undo_error {
             notes.push(format!("undo history not saved: {e}"));
         }
@@ -921,10 +926,10 @@ impl Editor {
             return self.error("E13: File exists (add ! to write only these lines to it)");
         }
         let own = self.doc.path.as_deref().is_some_and(|cur| same_file(cur, &path));
-        match self.doc.save_lines(&path, l1, l2) {
-            Ok((lines, bytes)) => {
+        match self.doc.save_lines(&path, l1, l2, force) {
+            Ok((lines, bytes, disk)) => {
                 if own {
-                    self.doc.partly_saved();
+                    self.doc.partly_saved(disk);
                 }
                 self.info(format!("\"{}\" {lines}L, {bytes}B written", path.display()));
             }

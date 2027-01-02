@@ -555,16 +555,16 @@ fn edit_around(doc: &mut Document, cursor: &mut usize, edits: &[lsp::Edit], enc:
     *cursor = doc.marks.remove(&CURSOR).unwrap_or(*cursor);
 }
 
-/// Writes every file, each in one go. When one can't be written, those
-/// before it get their old text back.
+/// Writes every file, each in one go, if it still has its old text. When one can't be
+/// written, those before it get their old text back, unless they changed since.
 fn write_all_or_none(files: &[DiskEdit]) -> Result<(), String> {
     for (i, f) in files.iter().enumerate() {
-        let Err(e) = crate::fsutil::write_file(&f.path, f.new.as_bytes()) else {
+        let Err(e) = crate::fsutil::replace_text(&f.path, Some(&f.old), &f.new) else {
             continue;
         };
         let mut text = format!("{}: {e}; nothing was changed", f.path.display());
         for done in &files[..i] {
-            if let Err(e) = crate::fsutil::write_file(&done.path, done.old.as_bytes()) {
+            if let Err(e) = crate::fsutil::replace_text(&done.path, Some(&done.new), &done.old) {
                 text = format!("{text}, except {}, which can't be put back: {e}", done.path.display());
             }
         }
@@ -633,7 +633,12 @@ pub fn run_formatter(cmd: &Command, text: &str, file: Option<&Path>, tool_path: 
         let first = stderr.lines().find(|l| !l.trim().is_empty()).unwrap_or("failed");
         return Err(format!("{}: {first}", cmd.command));
     }
-    String::from_utf8(stdout).map_err(|_| format!("{}: output is not UTF-8", cmd.command))
+    let out = String::from_utf8(stdout).map_err(|_| format!("{}: output is not UTF-8", cmd.command))?;
+    // One that changes the file itself prints nothing. That isn't an empty file.
+    if out.trim().is_empty() && !text.trim().is_empty() {
+        return Err(format!("{}: printed nothing", cmd.command));
+    }
+    Ok(out)
 }
 
 /// Which chars of a markdown line are markup to leave out when showing it:
@@ -1295,6 +1300,7 @@ impl Editor {
                         let last = text
                             .as_ref()
                             .and_then(|t| t.lines().rev().find(|l| !l.trim().is_empty()).map(str::to_string));
+                        let why = reason.as_ref().map_or(String::new(), |r| format!(": it {r}"));
                         let last = match (reason, last) {
                             (Some(reason), Some(line)) => Some(format!("{reason}; {}", line.trim())),
                             (Some(reason), None) => Some(reason),
@@ -1320,7 +1326,7 @@ impl Editor {
                         }
                         match (early, last) {
                             (true, Some(line)) => self.error(format!("{name} failed to start: {}", line.trim())),
-                            _ => self.error(format!("{name} stopped{at}; :lsp restart starts it again")),
+                            _ => self.error(format!("{name} stopped{why}{at}; :lsp restart starts it again")),
                         }
                     }
                 }
@@ -3219,6 +3225,34 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A rename or `:Replace` in many files doesn't write over what changed meanwhile,
+    /// also when it puts the files before that back.
+    #[test]
+    fn many_files_or_none() {
+        let dir = std::env::temp_dir().join(format!("mmte-ide-{}-many", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let edit = |name: &str| DiskEdit {
+            path: dir.join(name),
+            old: "old".into(),
+            new: "new".into(),
+        };
+        let files = [edit("a"), edit("b")];
+        let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
+        std::fs::write(dir.join("a"), "old").unwrap();
+        std::fs::write(dir.join("b"), "theirs").unwrap();
+        let e = write_all_or_none(&files).unwrap_err();
+        assert!(
+            e.contains("changed on disk") && e.contains("nothing was changed"),
+            "{e}"
+        );
+        assert_eq!((read("a").as_str(), read("b").as_str()), ("old", "theirs"));
+        std::fs::write(dir.join("b"), "old").unwrap();
+        write_all_or_none(&files).unwrap();
+        assert_eq!((read("a").as_str(), read("b").as_str()), ("new", "new"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn diff_finds_small_hunks() {

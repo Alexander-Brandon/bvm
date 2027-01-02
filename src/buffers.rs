@@ -367,7 +367,7 @@ impl Editor {
                 ed.may_write(force, "wa!")?;
                 // One without a server may have waited for its folder to be made.
                 let waited = ed.doc.disk_stamp().is_none() && !ed.lsp.owners.contains_key(&id);
-                let w = ed.write_with_hooks()?;
+                let w = ed.write_with_hooks(force)?;
                 if w.reattach || waited {
                     reattach.push(id);
                 }

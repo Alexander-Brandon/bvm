@@ -6,6 +6,7 @@
 //! its undo history, marks, tab and number stay.
 
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -15,6 +16,7 @@ use serde_json::json;
 use crate::buffers::{Numbered, same_file};
 use crate::editor::Editor;
 use crate::explorer::{Explorer, Focus};
+use crate::fsutil;
 use crate::ide::{Applied, Menu, MenuAction, rel_path};
 use crate::lsp::{Pending, path_to_uri};
 use crate::session::plural;
@@ -339,9 +341,7 @@ impl Editor {
         if old == new {
             return None;
         }
-        // Another name for the same file: only its case changes.
-        let lower = |p: &Path| p.to_string_lossy().to_lowercase();
-        let recased = lower(&old) == lower(&new) && same_file(&old, &new);
+        let recased = recased(&old, &new);
         if exists(to) && !recased {
             return Some(format!("E13: {} exists already", rel_path(to)));
         }
@@ -370,8 +370,16 @@ impl Editor {
         let problems = self.ide.problems.under(|p| place(p).starts_with(&old));
 
         let folder = to.parent().map_or(Ok(()), fs::create_dir_all);
-        if let Err(e) = folder.and_then(|_| fs::rename(&old, to)) {
-            self.error(format!("can't rename {}: {e}", rel_path(from)));
+        let done = folder.and_then(|_| match recased(&old, &place(to)) {
+            true => fs::rename(&old, to),
+            // Something may have made a file there since `can_rename`.
+            false => fsutil::rename_new(&old, to),
+        });
+        if let Err(e) = done {
+            self.error(match e.kind() == ErrorKind::AlreadyExists && exists(to) {
+                true => format!("E13: {} exists already", rel_path(to)),
+                false => format!("can't rename {}: {e}", rel_path(from)),
+            });
             return false;
         }
         let new = place(to);
@@ -519,6 +527,17 @@ impl Editor {
     }
 }
 
+/// Whether `new` is another name for the file at `old`: only its case changes.
+fn recased(old: &Path, new: &Path) -> bool {
+    let lower = |p: &Path| p.to_string_lossy().to_lowercase();
+    use std::os::unix::fs::MetadataExt;
+    // Distinct links can resolve to the same file. Compare the entries themselves.
+    lower(old) == lower(new)
+        && same_file(old, new)
+        && matches!((fs::symlink_metadata(old), fs::symlink_metadata(new)),
+            (Ok(a), Ok(b)) if (a.dev(), a.ino()) == (b.dev(), b.ino()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -530,5 +549,22 @@ mod tests {
         for name in ["plain", "two words", r"back\slash", r"both\ of them"] {
             assert_eq!(split_names(&escape(name)), [name]);
         }
+    }
+
+    /// Something made the file after the editor looked whether it was there.
+    #[test]
+    fn a_rename_never_replaces_a_file() {
+        let dir = std::env::temp_dir().join(format!("mmte-rename-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let (from, to) = (dir.join("a.txt"), dir.join("b.txt"));
+        fs::write(&from, "ours\n").unwrap();
+        fs::write(&to, "theirs\n").unwrap();
+        let mut ed = Editor::new(crate::document::Document::open(&from, None).unwrap());
+        assert!(!ed.move_file(&from, &to));
+        assert!(ed.message.as_ref().unwrap().text.starts_with("E13:"));
+        assert_eq!(fs::read_to_string(&to).unwrap(), "theirs\n");
+        assert_eq!(fs::read_to_string(&from).unwrap(), "ours\n");
+        assert_eq!(ed.doc.path.as_deref(), Some(&*from));
     }
 }

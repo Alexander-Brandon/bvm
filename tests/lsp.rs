@@ -2101,3 +2101,21 @@ fn first_save_reopens_a_changed_uri_on_the_same_server() {
     s.keys("A // updated<Esc>");
     s.in_step();
 }
+
+/// A length no message has stops that server. The text stays, and `:lsp restart` works.
+#[test]
+fn a_garbled_message_stops_only_the_server() {
+    let Some(mut s) = Session::start("garbled", "fn main() {}\n", "garbled") else {
+        return;
+    };
+    s.keys("ofn more() {}<Esc>");
+    s.action("lsp.hover");
+    s.wait("the server to be stopped", |ed| ed.ide.server.is_none());
+    let said = s.ed.message.as_ref().unwrap().text.clone();
+    assert!(said.contains("can't read"), "{said}");
+    assert_eq!(s.ed.doc.text.to_string(), "fn main() {}\nfn more() {}");
+    s.keys(":lsp restart<CR>");
+    s.wait("another server", |ed| {
+        ed.ide.server.is_some() && ed.doc.lsp_encoding.is_some()
+    });
+}

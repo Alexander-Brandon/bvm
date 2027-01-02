@@ -82,6 +82,9 @@ impl Editor {
                 if self.mode == Mode::Insert {
                     self.pause_typing();
                     self.mode = Mode::Normal;
+                }
+                if self.mode == Mode::Normal {
+                    // It may be after the last character, where Normal mode can't be.
                     self.set_cursor(self.cursor);
                 }
             }
@@ -115,6 +118,7 @@ impl Editor {
                 kind: InsertKind::Plain,
                 start: self.cursor,
                 visual: None,
+                lines: self.doc.len_lines(),
             });
         }
         self.doc.begin(self.cursor);

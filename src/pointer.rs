@@ -132,7 +132,7 @@ impl Editor {
         if self.lsp.trust.pending.is_some() {
             return false;
         }
-        if !self.gui() {
+        if self.pass_motion(at) || !self.gui() {
             return false;
         }
         self.mouse.rest = None;

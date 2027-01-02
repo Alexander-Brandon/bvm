@@ -791,6 +791,11 @@ fn motion_from(p: &mut P, c: char) -> Result<Motion, Stop> {
                 return Err(Stop::Bad);
             }
         }
+        // The key after these belongs to them: `]x` must not run `x`.
+        '[' | ']' => {
+            p.next()?;
+            return Err(Stop::Bad);
+        }
         'g' => match p.next()? {
             'g' => FirstLine,
             'e' => WordEndBackward(false),
@@ -894,6 +899,12 @@ mod tests {
         assert_eq!(parse("2", false), Parsed::Incomplete);
         assert_eq!(parse("gU", false), Parsed::Incomplete);
         assert_eq!(parse("dz", false), Parsed::Invalid);
+        for keys in ["]", "[", "3]", "d]", "\"a["] {
+            assert_eq!(parse(keys, false), Parsed::Incomplete, "{keys}");
+            assert_eq!(parse(&format!("{keys}x"), false), Parsed::Invalid, "{keys}x");
+        }
+        assert_eq!(parse("]", true), Parsed::Incomplete);
+        assert_eq!(parse("]d", true), Parsed::Invalid);
         assert_eq!(parse("f\x1b", false), Parsed::Invalid);
     }
 
