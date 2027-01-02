@@ -360,6 +360,11 @@ impl Editor {
         for (id, name) in files {
             let mut write = |ed: &mut Editor| {
                 if !force && ed.doc.changed_on_disk() {
+                    if ed.doc.deleted_on_disk() {
+                        return Err(format!(
+                            "W12: \"{name}\" was deleted or moved (:w! recreates it from its buffer)"
+                        ));
+                    }
                     return Err(format!(
                         "W12: \"{name}\" changed on disk since it was read (:wa! overwrites it)"
                     ));

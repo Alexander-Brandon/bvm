@@ -442,6 +442,19 @@ fn myers(a: &[&str], b: &[&str], max_d: usize) -> Option<Vec<(usize, usize, usiz
     Some(hunks)
 }
 
+/// Don't let a formatter's customary trailing newline change the file's
+/// convention. Preserve a newline explicitly typed into an unterminated buffer.
+fn formatted_text<'a>(doc: &Document, output: &'a str) -> &'a str {
+    if !doc.has_final_newline() && doc.text.get_char(doc.text.len_chars().saturating_sub(1)) != Some('\n') {
+        output
+            .strip_suffix("\r\n")
+            .or_else(|| output.strip_suffix('\n'))
+            .unwrap_or(output)
+    } else {
+        output
+    }
+}
+
 /// Makes `doc` read `new` (a whole file, as [`Document::full_text`] gives it)
 /// by replacing only the lines that differ, so marks, diagnostics and `cursor`
 /// stay put around them. Returns how many line ranges changed.
@@ -555,22 +568,96 @@ fn edit_around(doc: &mut Document, cursor: &mut usize, edits: &[lsp::Edit], enc:
     *cursor = doc.marks.remove(&CURSOR).unwrap_or(*cursor);
 }
 
-/// Writes every file, each in one go, if it still has its old text. When one can't be
-/// written, those before it get their old text back, unless they changed since.
-fn write_all_or_none(files: &[DiskEdit]) -> Result<(), String> {
+/// Store both versions before the first publication. Separate directory
+/// entries cannot be committed atomically, even on a single filesystem.
+/// Never replay on startup: the user may have edited these paths since.
+fn recovery_plan(files: &[DiskEdit], state: &Path) -> std::io::Result<PathBuf> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let dir = state.join("edits");
+    crate::fsutil::private_dir(&dir)?;
+    let name = format!("{}-{}.json", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+    let path = dir.join(name);
+    crate::fsutil::write_private(&path, true, |file| {
+        let mut writer = std::io::BufWriter::new(file);
+        writer.write_all(b"[")?;
+        for (i, edit) in files.iter().enumerate() {
+            if i > 0 {
+                writer.write_all(b",")?;
+            }
+            let absolute = std::path::absolute(&edit.path)?;
+            serde_json::to_writer(&mut writer, &(&absolute, &edit.old, &edit.new))?;
+        }
+        writer.write_all(b"]")?;
+        writer.flush()
+    })?;
+    Ok(path)
+}
+
+fn write_all_or_none(files: &[DiskEdit], state: Option<&Path>) -> Result<(), String> {
+    use crate::fsutil;
+    for f in files {
+        let fail = |why: &str| format!("{}: {why}; nothing was changed", f.path.display());
+        fsutil::writable(&f.path).map_err(|e| fail(&e.to_string()))?;
+        if !f.path.is_file() || !std::fs::read(&f.path).is_ok_and(|data| data == f.old.as_bytes()) {
+            return Err(fail("changed on disk"));
+        }
+    }
+    let plan = if files.len() > 1 {
+        let state = state
+            .map(Path::to_owned)
+            .or_else(crate::app::state_dir)
+            .ok_or("no state directory for recovery; nothing was changed")?;
+        Some(recovery_plan(files, &state).map_err(|e| format!("cannot save recovery plan: {e}; nothing was changed"))?)
+    } else {
+        None
+    };
+    let mut written = Vec::with_capacity(files.len());
     for (i, f) in files.iter().enumerate() {
-        let Err(e) = crate::fsutil::replace_text(&f.path, Some(&f.old), &f.new) else {
-            continue;
-        };
-        let mut text = format!("{}: {e}; nothing was changed", f.path.display());
-        for done in &files[..i] {
-            if let Err(e) = crate::fsutil::replace_text(&done.path, Some(&done.new), &done.old) {
-                text = format!("{text}, except {}, which can't be put back: {e}", done.path.display());
+        match fsutil::replace_checked(&f.path, Some(&f.old), &f.new, None) {
+            Ok(stamp) => written.push(stamp),
+            Err(e) => {
+                let mut report = format!("{}: {e}", f.path.display());
+                let mut incomplete = !std::fs::read(&f.path).is_ok_and(|data| data == f.old.as_bytes());
+                if incomplete {
+                    report += "; check this file on disk";
+                }
+                for (done, stamp) in files[..i].iter().zip(written).rev() {
+                    let restored = fsutil::replace_checked(&done.path, Some(&done.new), &done.old, Some(stamp));
+                    match restored {
+                        Ok(_) => report += &format!("; restored {}", done.path.display()),
+                        Err(e) => {
+                            incomplete = true;
+                            report += &format!("; could not restore {}: {e}", done.path.display());
+                        }
+                    }
+                }
+                if let Some(path) = plan {
+                    if incomplete {
+                        report += &format!("; recovery plan: {}", path.display());
+                    } else if let Err(e) = retire_plan(&path) {
+                        report += &format!("; {e}");
+                    }
+                }
+                return Err(report);
             }
         }
-        return Err(text);
+    }
+    if let Some(path) = plan {
+        // The edits are committed. A leftover plan must not stop the matching
+        // in-memory changes or trigger automatic replay.
+        if let Err(e) = retire_plan(&path) {
+            eprintln!("mmte: {e}");
+        }
     }
     Ok(())
+}
+
+fn retire_plan(path: &Path) -> Result<(), String> {
+    std::fs::remove_file(path)
+        .and_then(|_| crate::fsutil::sync_parent(path))
+        .map_err(|e| format!("cannot retire recovery plan {}: {e}", path.display()))
 }
 
 /// Runs a formatter: the text goes to its stdin, the result comes from stdout.
@@ -589,50 +676,83 @@ pub fn run_formatter(cmd: &Command, text: &str, file: Option<&Path>, tool_path: 
         .and_then(Path::parent)
         .filter(|d| !d.as_os_str().is_empty())
         .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    use std::os::unix::process::CommandExt;
+    let fail = |e: std::io::Error| format!("{}: {e}", cmd.command);
+    // Keep a duplicate of the receiving end so a successful exit with unread
+    // input is detectable even when the whole input fitted in the kernel buffer.
+    let (mut stdin, mut check) = UnixStream::pair().map_err(fail)?;
+    let input = OwnedFd::from(check.try_clone().map_err(fail)?);
     let mut child = std::process::Command::new(program)
         .args(&args)
         .current_dir(dir)
-        .stdin(Stdio::piped())
+        .process_group(0)
+        .stdin(Stdio::from(input))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("{}: {e}", cmd.command))?;
-    let mut stdin = child.stdin.take().expect("piped");
-    let input = text.to_string();
-    let writer = std::thread::spawn(move || {
-        let _ = stdin.write_all(input.as_bytes());
-    });
-    let mut out = child.stdout.take().expect("piped");
-    let mut err = child.stderr.take().expect("piped");
-    let reader = std::thread::spawn(move || {
-        let mut s = Vec::new();
-        let _ = out.read_to_end(&mut s);
-        s
-    });
-    let err_reader = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = err.read_to_string(&mut s);
-        s
-    });
+        .map_err(fail)?;
+    let input = text.to_owned();
+    let writer = std::thread::spawn(move || stdin.write_all(input.as_bytes()));
+    fn drain(stream: impl Read, limit: u64) -> std::io::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        stream.take(limit + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > limit {
+            return Err(std::io::Error::other("formatter output too large"));
+        }
+        Ok(bytes)
+    }
+    let out = child.stdout.take().expect("piped");
+    let err = child.stderr.take().expect("piped");
+    let limit = (text.len() as u64).saturating_mul(4).max(8 * 1024 * 1024);
+    let reader = std::thread::spawn(move || drain(out, limit));
+    let err_reader = std::thread::spawn(move || drain(err, 1024 * 1024));
     let until = Instant::now() + FORMAT_TIMEOUT;
     let status = loop {
-        match child.try_wait() {
-            Ok(Some(s)) => break s,
-            Ok(None) if Instant::now() < until => std::thread::sleep(Duration::from_millis(5)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("{} took too long", cmd.command));
+        // Wait for both output streams before reaping the group leader. A
+        // descendant can keep a pipe open beyond the formatter's exit.
+        if reader.is_finished() && err_reader.is_finished() {
+            if let Some(status) = child.try_wait().map_err(fail)? {
+                break status;
             }
         }
+        if Instant::now() >= until {
+            // SAFETY: the child is its own process group leader and is unreaped.
+            unsafe {
+                libc::kill(-(child.id() as i32), libc::SIGKILL);
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("{} took too long", cmd.command));
+        }
+        std::thread::sleep(Duration::from_millis(5));
     };
-    let _ = writer.join();
-    let stdout = reader.join().unwrap_or_default();
-    let stderr = err_reader.join().unwrap_or_default();
+    let worker = |_| format!("{}: formatter stream worker stopped", cmd.command);
+    let stdout = reader.join().map_err(worker)?.map_err(fail)?;
+    let stderr = err_reader.join().map_err(worker)?.map_err(fail)?;
     if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr);
         let first = stderr.lines().find(|l| !l.trim().is_empty()).unwrap_or("failed");
         return Err(format!("{}: {first}", cmd.command));
     }
+    // No consumer remains. Shut down reads to release a blocked writer if
+    // there is unread input. EOF proves the writer also closed its end.
+    check.set_nonblocking(true).map_err(fail)?;
+    loop {
+        match check.read(&mut [0]) {
+            Ok(0) => break,
+            Ok(_) => {
+                let _ = check.shutdown(std::net::Shutdown::Read);
+                return Err(format!("{}: formatter left input unread", cmd.command));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < until => {
+                std::thread::sleep(Duration::from_millis(1))
+            }
+            Err(e) => return Err(fail(e)),
+        }
+    }
+    writer.join().map_err(worker)?.map_err(fail)?;
     let out = String::from_utf8(stdout).map_err(|_| format!("{}: output is not UTF-8", cmd.command))?;
     // One that changes the file itself prints nothing. That isn't an empty file.
     if out.trim().is_empty() && !text.trim().is_empty() {
@@ -1770,7 +1890,8 @@ impl Editor {
         let out = run_formatter(&cmd, &self.doc.full_text(), self.doc.path.as_deref(), &dirs)?;
         self.doc.begin(self.cursor);
         let mut cursor = self.cursor;
-        replace_minimal(&mut self.doc, &out, &mut cursor);
+        let out = formatted_text(&self.doc, &out);
+        replace_minimal(&mut self.doc, out, &mut cursor);
         self.doc.commit();
         self.set_cursor(cursor);
         Ok(())
@@ -1781,6 +1902,7 @@ impl Editor {
         self.doc.commit();
         self.doc.begin(self.cursor);
         let mut cursor = self.cursor;
+        let new = formatted_text(&self.doc, new);
         let n = replace_minimal(&mut self.doc, new, &mut cursor);
         self.doc.commit();
         self.set_cursor(cursor);
@@ -2276,7 +2398,7 @@ impl Editor {
     /// an error, none.
     pub(crate) fn change_files(&mut self, open: Vec<(u64, String)>, on_disk: &[DiskEdit]) -> Result<(), String> {
         // Files on disk first, as only these can fail.
-        write_all_or_none(on_disk)?;
+        write_all_or_none(on_disk, self.state_dir.as_deref())?;
         for (id, new) in open {
             if self.doc.id == id {
                 self.doc.commit();
@@ -3242,16 +3364,70 @@ mod tests {
         let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
         std::fs::write(dir.join("a"), "old").unwrap();
         std::fs::write(dir.join("b"), "theirs").unwrap();
-        let e = write_all_or_none(&files).unwrap_err();
+        let e = write_all_or_none(&files, Some(&dir)).unwrap_err();
         assert!(
             e.contains("changed on disk") && e.contains("nothing was changed"),
             "{e}"
         );
         assert_eq!((read("a").as_str(), read("b").as_str()), ("old", "theirs"));
         std::fs::write(dir.join("b"), "old").unwrap();
-        write_all_or_none(&files).unwrap();
+        write_all_or_none(&files, Some(&dir)).unwrap();
         assert_eq!((read("a").as_str(), read("b").as_str()), ("new", "new"));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_late_conflict_rolls_back_only_our_own_changes() {
+        use std::fs;
+        let dir = std::env::temp_dir().join(format!("mmte-rollback-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a");
+        fs::write(&file, "old").unwrap();
+        // Two paths for one file pass preflight. The first write makes
+        // the second stale, exercising rollback after publication.
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        let files = [file.clone(), link.clone()].map(|path| DiskEdit {
+            path,
+            old: "old".into(),
+            new: "new".into(),
+        });
+        let error = write_all_or_none(&files, Some(&dir)).unwrap_err();
+        assert!(error.contains("restored"), "{error}");
+        assert_eq!(fs::read(&file).unwrap(), b"old");
+        assert_eq!(fs::read(&link).unwrap(), b"old");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn preflight_and_recovery_protect_all_targets() {
+        use std::fs;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = std::env::temp_dir().join(format!("mmte-preflight-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let files = ["a", "b"].map(|name| DiskEdit {
+            path: dir.join(name),
+            old: "old".into(),
+            new: "new".into(),
+        });
+        for f in &files {
+            fs::write(&f.path, &f.old).unwrap();
+        }
+        let before = fs::metadata(&files[0].path).unwrap().ino();
+        fs::set_permissions(&files[1].path, fs::Permissions::from_mode(0o444)).unwrap();
+        let error = write_all_or_none(&files, Some(&dir)).unwrap_err();
+        assert!(error.contains("read-only"));
+        assert_eq!(before, fs::metadata(&files[0].path).unwrap().ino());
+        for f in &files {
+            assert_eq!(fs::read(&f.path).unwrap(), b"old");
+        }
+        let plan = recovery_plan(&files, &dir).unwrap();
+        let data: Vec<(PathBuf, String, String)> = serde_json::from_slice(&fs::read(&plan).unwrap()).unwrap();
+        assert_eq!(data.len(), 2);
+        assert_eq!(data[1], (files[1].path.clone(), "old".into(), "new".into()));
+        retire_plan(&plan).unwrap();
+        assert!(!plan.exists());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

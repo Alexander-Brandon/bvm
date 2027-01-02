@@ -49,6 +49,8 @@ scrolloff = 8                # lines kept in view above and below the cursor
 # When wrap is on, limit text to this many display columns (e.g. 40 or 140).
 # Zero follows the window width. Wrapping never inserts line breaks in the file.
 # textWrapMaxLength = 0
+# Each save flushes private, path-checked undo history to disk when enabled.
+# Older undo files without a stored path are kept but are no longer loaded.
 undo_file = true             # undo history survives closing a file
 ignore_case = true           # searches ignore case...
 smart_case = true            # ...unless they have a capital
@@ -84,7 +86,7 @@ scrollback = 10000           # rows per terminal or agent tab, 0 disables histor
 # dock = true
 dock_side = "right"          # or "left", "top", "bottom"
 # `mmte` on its own opens what you had open in this folder last time, unsaved changes
-# included: it keeps a private copy of those, and only :w writes to your files.
+# included. New recovery copies are flushed before replacing the session record.
 # In a repository that session is called after the repository's folder.
 #   mmte --new          starts empty, and keeps the last session for later
 #   :Session           shows this folder's sessions in the control panel

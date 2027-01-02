@@ -519,6 +519,11 @@ impl Editor {
                     if !self.write_all(bang) {
                         return;
                     }
+                    if (self.doc.path.is_some() && self.doc.is_modified())
+                        || self.parked.iter().any(|p| p.doc.path.is_some() && p.doc.is_modified())
+                    {
+                        return self.error("E37: Buffer changed during write; not quitting");
+                    }
                     // All that is left is text without a file name.
                     if self.doc.is_modified() || !self.modified_parked().is_empty() {
                         let kept = self.save_session();
@@ -535,6 +540,10 @@ impl Editor {
                     if must && !self.write_as(arg, bang) {
                         return;
                     }
+                }
+                // A Write hook can edit the buffer again after the disk write.
+                if !all && self.doc.is_modified() {
+                    return self.error("E37: Buffer changed during write; not quitting");
                 }
                 if !all && self.windows.count() > 1 {
                     self.close_window();
@@ -741,7 +750,11 @@ impl Editor {
             return self.write_current(force);
         };
         let p = std::path::Path::new(p);
-        let other = self.doc.path.as_deref().is_none_or(|cur| !same_file(cur, p));
+        let other = self
+            .doc
+            .path
+            .as_deref()
+            .is_none_or(|cur| !same_file(cur, p) && crate::file_ops::place(cur) != crate::file_ops::place(p));
         if other && !force && p.exists() {
             self.error("E13: File exists (add ! to override)");
             return false;
@@ -842,6 +855,13 @@ impl Editor {
             return false;
         }
         if !force && self.doc.changed_on_disk() {
+            if self.doc.deleted_on_disk() {
+                self.error(format!(
+                    "W12: \"{}\" was deleted or moved (:w! recreates it, :w NAME saves elsewhere)",
+                    self.doc.display_name()
+                ));
+                return false;
+            }
             self.error(format!(
                 "W12: \"{}\" changed on disk since it was read (:w! overwrites it, :e! loads it)",
                 self.doc.display_name()
@@ -896,6 +916,9 @@ impl Editor {
         let saved = self.doc.save_over(force).map_err(|e| {
             let name = self.doc.display_name();
             let notes: String = notes.iter().map(|n| format!(" ({n})")).collect();
+            if !force && self.doc.deleted_on_disk() {
+                return format!("W12: \"{name}\" was deleted or moved during save (:w! recreates it, :w NAME saves elsewhere){notes}");
+            }
             if crate::fsutil::was_changed(&e) {
                 return format!("W12: \"{name}\" changed on disk while it was being saved; nothing was written (add ! to overwrite it, :e! loads it){notes}");
             }
@@ -925,7 +948,13 @@ impl Editor {
         if !force && path.exists() {
             return self.error("E13: File exists (add ! to write only these lines to it)");
         }
-        let own = self.doc.path.as_deref().is_some_and(|cur| same_file(cur, &path));
+        let own =
+            self.doc.path.as_deref().is_some_and(|cur| {
+                same_file(cur, &path) || crate::file_ops::place(cur) == crate::file_ops::place(&path)
+            });
+        if own && !force && self.doc.deleted_on_disk() {
+            return self.error("W12: File was deleted or moved (add ! to recreate it with these lines)");
+        }
         match self.doc.save_lines(&path, l1, l2, force) {
             Ok((lines, bytes, disk)) => {
                 if own {

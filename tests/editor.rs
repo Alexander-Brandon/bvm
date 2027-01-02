@@ -630,9 +630,15 @@ fn write_refuses_files_changed_on_disk() {
     ed.type_keys(&format!(":w! {}<CR>", dir.join("b.txt").display()));
     assert_eq!(fs::read_to_string(dir.join("b.txt")).unwrap(), "onee\n");
 
-    // A file deleted since is simply written again.
+    // Only an explicit overwrite may recreate an externally deleted file.
     fs::remove_file(dir.join("b.txt")).unwrap();
     ed.type_keys("x:w<CR>");
+    assert!(message_text(&ed).contains("deleted"), "{}", message_text(&ed));
+    assert!(!dir.join("b.txt").exists());
+    ed.run_ex("wq");
+    assert!(!ed.quit && ed.doc.is_modified());
+    assert!(!dir.join("b.txt").exists());
+    ed.run_ex("w!");
     assert_eq!(fs::read_to_string(dir.join("b.txt")).unwrap(), "one\n");
 }
 
@@ -831,6 +837,14 @@ fn writing_a_range() {
     let mut ed = open(&dir, "crlf.txt");
     ed.run_ex(&format!("1w! {part}"));
     assert_eq!(read("part.txt"), "1\r\n");
+    fs::write(dir.join("no-eol.txt"), "1\r\n2").unwrap();
+    let mut ed = open(&dir, "no-eol.txt");
+    ed.run_ex(&format!("1w! {part}"));
+    assert_eq!(read("part.txt"), "1\r\n");
+    ed.run_ex(&format!("2w! {part}"));
+    assert_eq!(read("part.txt"), "2");
+    ed.run_ex(&format!("%w! {part}"));
+    assert_eq!(read("part.txt"), "1\r\n2");
 }
 
 /// Undo files are named after the whole path, which can be longer than a file
@@ -1418,4 +1432,76 @@ fn bracket_keys_without_a_meaning() {
         ed.type_keys("x");
         assert_eq!(ed.doc.text.to_string(), "ne\ntwo", "{keys}");
     }
+}
+
+#[test]
+fn a_formatter_that_reads_a_prefix_cannot_truncate_a_save() {
+    let dir = scratch("short-format");
+    let mut ed = formatting(&dir, "head -c 32");
+    let data = "# payload\n".repeat(131072);
+    ed.doc.insert(0, &data);
+    ed.run_ex("wq");
+    assert_eq!(fs::read_to_string(dir.join("a.toml")).unwrap(), data + "a = 1\n");
+    assert!(message_text(&ed).contains("not formatted"));
+}
+
+#[test]
+fn permissions_changed_by_a_formatter_are_respected() {
+    let dir = scratch("chmod-format");
+    let mut ed = formatting(&dir, "chmod 444 a.toml; cat");
+    ed.type_keys("A0<Esc>:wq<CR>");
+    assert!(!ed.quit && ed.doc.is_modified());
+    assert_eq!(fs::read_to_string(dir.join("a.toml")).unwrap(), "a = 1\n");
+}
+
+#[test]
+fn identical_text_cannot_share_history_across_paths() {
+    let dir = scratch("undo-percent");
+    fs::create_dir(dir.join("a")).unwrap();
+    let files = [("a/b", "first"), ("a%b", "second")];
+    for (file, before) in files {
+        fs::write(dir.join(file), format!("{before}\n")).unwrap();
+        let mut ed = open(&dir, file);
+        ed.type_keys("ccsame<Esc>:w<CR>");
+        assert_eq!(fs::read(dir.join(file)).unwrap(), b"same\n");
+    }
+    for (file, before) in files {
+        let mut ed = open(&dir, file);
+        ed.type_keys("u");
+        assert_eq!(ed.doc.text.to_string(), before);
+    }
+}
+
+#[test]
+fn formatting_respects_a_missing_final_newline() {
+    let dir = scratch("format-no-eol");
+    let _ = formatting(&dir, "cat; echo");
+    let file = dir.join("a.toml");
+    fs::write(&file, "a = 1").unwrap();
+    let mut ed = open(&dir, "a.toml");
+    ed.apply_config(&mmte::config::Config::load(&dir));
+    ed.type_keys("A0<Esc>:w<CR>:w<CR>");
+    assert_eq!(fs::read(&file).unwrap(), b"a = 10");
+    assert_eq!(ed.doc.full_text(), "a = 10");
+    let mut reopened = open(&dir, "a.toml");
+    reopened.type_keys("u");
+    assert_eq!(reopened.doc.full_text(), "a = 1");
+}
+
+#[test]
+fn deletion_during_format_and_parked_saves_needs_consent() {
+    let dir = scratch("removed-during");
+    let mut ed = formatting(&dir, "cat; mv a.toml moved.toml");
+    ed.type_keys("A0<Esc>:wq<CR>");
+    assert!(!ed.quit && ed.doc.is_modified());
+    assert!(message_text(&ed).contains("deleted"), "{}", message_text(&ed));
+    assert_eq!(fs::read(dir.join("moved.toml")).unwrap(), b"a = 1\n");
+    assert!(!dir.join("a.toml").exists());
+    ed.run_ex(&format!("e {}", dir.join("other.txt").display()));
+    ed.run_ex("wa");
+    assert!(!dir.join("a.toml").exists());
+    assert!(message_text(&ed).contains("deleted"));
+    ed.run_ex("bp");
+    ed.run_ex(&format!("w {}", dir.join("saved.txt").display()));
+    assert_eq!(fs::read(dir.join("saved.txt")).unwrap(), b"a = 10\n");
 }

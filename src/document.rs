@@ -7,7 +7,8 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::io::{self, BufWriter, Seek, Write};
+use std::io::{self, BufWriter, Read, Seek, Write};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
 use ropey::Rope;
@@ -144,9 +145,6 @@ pub struct Saved {
     pub undo_error: Option<io::Error>,
 }
 
-/// The longest file name the common file systems take, in bytes.
-const NAME_MAX: usize = 255;
-
 /// Marks the undo file of a text that has a `\r` at the end of every line: opened with
 /// line ends that were not all the same, and then without the ones that differed.
 const KEEPS_CR: u64 = 0x5bd1_e995_9d1b_54a5;
@@ -243,28 +241,91 @@ fn stream_text<'a>(
     })
 }
 
-/// Undo files are named after the absolute path with `/` turned into `%`,
-/// or after its hash when that is too long for a file name. Should two
-/// paths share a hash, the hash of the text in the file tells them apart.
+/// The filename is only an index. Verify the original path, including
+/// non-UTF-8 bytes, before using or replacing any history. Older names
+/// flattened both a slash and a literal percent to the same byte.
 fn undo_name(abs: &Path) -> String {
-    let name = abs.to_string_lossy().replace('/', "%");
-    if name.len() <= NAME_MAX {
-        return name;
-    }
-    format!("long-{:016x}", hash_bytes(name.as_bytes()))
+    format!("v2-{:016x}", hash_bytes(abs.as_os_str().as_bytes()))
 }
 
-/// `old` was renamed to `new`: its undo file in `dir` goes along, and those of the
-/// files in it when it is a folder. One left behind only means no history.
-pub(crate) fn move_undo(dir: &Path, old: &Path, new: &Path) {
-    let _ = fs::rename(dir.join(undo_name(old)), dir.join(undo_name(new)));
-    let flat = |p: &Path| p.to_string_lossy().replace('/', "%") + "%";
-    let (old, new) = (flat(old), flat(new));
-    for e in fs::read_dir(dir).into_iter().flatten().flatten() {
-        let name = e.file_name().to_string_lossy().into_owned();
-        if let Some(rest) = name.strip_prefix(&old) {
-            let _ = fs::rename(e.path(), dir.join(undo_name(Path::new(&(new.clone() + rest)))));
+fn read_identity(reader: &mut impl Read) -> io::Result<(PathBuf, bool)> {
+    let mut header = [0; 3];
+    reader.read_exact(&mut header)?;
+    let len = u16::from_le_bytes([header[0], header[1]]);
+    if header[2] > 1 || len == 0 {
+        return Err(io::Error::other("invalid undo header"));
+    }
+    let mut bytes = vec![0; usize::from(len)];
+    reader.read_exact(&mut bytes)?;
+    Ok((std::ffi::OsString::from_vec(bytes).into(), header[2] == 1))
+}
+
+fn store_history(
+    dir: &Path,
+    abs: &Path,
+    newline: bool,
+    write: impl FnOnce(&mut BufWriter<&mut fs::File>) -> io::Result<()>,
+) -> io::Result<()> {
+    let file = dir.join(undo_name(abs));
+    let exclusive = match fs::File::open(&file) {
+        Ok(mut old) => {
+            if read_identity(&mut old)?.0 != abs {
+                return Err(io::Error::other("undo history belongs to a different path"));
+            }
+            false
         }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => true,
+        Err(e) => return Err(e),
+    };
+    let name = abs.as_os_str().as_bytes();
+    let len = u16::try_from(name.len()).map_err(|_| io::Error::other("undo path too long"))?;
+    crate::fsutil::write_private(&file, exclusive, |file| {
+        let mut w = BufWriter::new(file);
+        w.write_all(&len.to_le_bytes())?;
+        w.write_all(&[u8::from(newline)])?;
+        w.write_all(name)?;
+        write(&mut w)?;
+        w.flush()
+    })
+}
+
+/// A rename changes the path in the undo header as well as its index.
+/// Leave the source intact if the new history cannot be published.
+pub(crate) fn move_undo(dir: &Path, old: &Path, new: &Path) {
+    if old == new {
+        return;
+    }
+    let move_one = |file: PathBuf| -> io::Result<()> {
+        let mut reader = io::BufReader::new(fs::File::open(&file)?);
+        let (from, newline) = read_identity(&mut reader)?;
+        let Ok(rest) = from.strip_prefix(old) else {
+            return Ok(());
+        };
+        if file != dir.join(undo_name(&from)) {
+            return Ok(());
+        }
+        let to = if rest.as_os_str().is_empty() {
+            new.to_owned()
+        } else {
+            new.join(rest)
+        };
+        store_history(dir, &to, newline, |writer| io::copy(&mut reader, writer).map(drop))?;
+        if reader.get_ref().metadata().ok().as_ref().is_some_and(|m| {
+            use std::os::unix::fs::MetadataExt;
+            fs::symlink_metadata(&file).is_ok_and(|current| (m.dev(), m.ino()) == (current.dev(), current.ino()))
+        }) {
+            fs::remove_file(file)?;
+        }
+        Ok(())
+    };
+    if new.is_dir() {
+        for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+            if entry.file_name().as_bytes().starts_with(b"v2-") && entry.file_type().is_ok_and(|t| t.is_file()) {
+                let _ = move_one(entry.path());
+            }
+        }
+    } else {
+        let _ = move_one(dir.join(undo_name(old)));
     }
 }
 
@@ -389,10 +450,13 @@ impl Document {
     /// The text as it was saved, which the undo history goes with, and then without the
     /// `\r`s, as one more step.
     fn drop_crs(&mut self, mut text: String) {
-        text.pop();
+        if self.final_newline {
+            text.pop();
+        }
         self.text = Rope::from_str(&text);
         self.begin(0);
-        for line in (0..self.len_lines()).rev() {
+        let ends = self.len_lines() - usize::from(!self.final_newline);
+        for line in (0..ends).rev() {
             let end = self.line_start(line) + self.line_len(line);
             if end > 0 && self.char_at(end - 1) == Some('\r') {
                 self.remove(end - 1, end);
@@ -462,19 +526,34 @@ impl Document {
 
     /// Load history if present. True means its positions include the CRs.
     fn load_undo(&mut self, raw: &str) -> bool {
-        let Some(file) = self.undo_file() else { return false };
-        let Ok(f) = fs::File::open(file) else { return false };
+        let Some((dir, abs)) = self.undo_location() else {
+            return false;
+        };
+        let Ok(f) = fs::File::open(dir.join(undo_name(&abs))) else {
+            return false;
+        };
         // Only hash the file when there is history to check.
         let hash = hash_bytes(raw.as_bytes());
         let mut reader = io::BufReader::new(f);
+        let Ok((path, newline)) = read_identity(&mut reader) else {
+            return false;
+        };
+        if path != abs || (newline && !self.final_newline) {
+            return false;
+        }
+        let Ok(start) = reader.stream_position() else {
+            return false;
+        };
         let mut keeps_cr = false;
         let mut tree = UndoTree::read_from(hash, &mut reader);
-        if self.crlf && matches!(tree, Ok(None)) && reader.rewind().is_ok() {
+        if self.crlf && matches!(tree, Ok(None)) && reader.seek(io::SeekFrom::Start(start)).is_ok() {
             tree = UndoTree::read_from(hash ^ KEEPS_CR, &mut reader);
             keeps_cr = true;
         }
         // A missing, stale or damaged undo file just means starting with no history.
         if let Ok(Some(tree)) = tree {
+            // An explicitly typed LF can be part of the rope itself.
+            self.final_newline = newline;
             self.saved_node = Some(tree.current);
             self.undo = tree;
             return keeps_cr;
@@ -482,10 +561,10 @@ impl Document {
         false
     }
 
-    fn undo_file(&self) -> Option<PathBuf> {
+    fn undo_location(&self) -> Option<(&Path, PathBuf)> {
         let dir = self.undo_dir.as_ref()?;
         let abs = fs::canonicalize(self.path.as_ref()?).ok()?;
-        Some(dir.join(undo_name(&abs)))
+        Some((dir, abs))
     }
 
     pub(crate) fn disk_stamp(&self) -> Option<crate::fsutil::Stamp> {
@@ -503,6 +582,12 @@ impl Document {
         let same = self.text.chars().zip(text.chars()).take_while(|(a, b)| a == b).count();
         let (old, new) = (self.text.len_chars(), text.chars().count());
         if same == old && same == new {
+            // An empty recovery copy can still belong to a deleted file.
+            if self.disk.is_none() && disk.is_some() {
+                self.disk = disk;
+                self.disk_hash = hash;
+                self.saved_node = None;
+            }
             return;
         }
         let most = old.min(new) - same;
@@ -535,7 +620,11 @@ impl Document {
         self.disk = disk;
     }
 
-    /// Whether another program changed, replaced or created the file since
+    pub(crate) fn deleted_on_disk(&self) -> bool {
+        self.disk.is_some() && self.path.as_ref().is_some_and(|p| matches!(p.try_exists(), Ok(false)))
+    }
+
+    /// Whether another program changed, deleted, replaced or created the file since
     /// mmte read or wrote it.
     pub fn changed_on_disk(&self) -> bool {
         self.path.as_deref().is_some_and(|p| {
@@ -575,7 +664,7 @@ impl Document {
     pub(crate) fn save_over(&mut self, force: bool) -> io::Result<Saved> {
         self.commit();
         let path = self.path.clone().ok_or_else(|| io::Error::other("no file name"))?;
-        let newline = self.final_newline || self.text.len_chars() > 0;
+        let newline = self.final_newline;
         let changed = || self.changed_on_disk();
         let changed: crate::fsutil::IfChanged = if force { None } else { Some(&changed) };
         let (written, disk) = self.write_text(&path, self.text.slice(..), newline, changed)?;
@@ -619,7 +708,8 @@ impl Document {
         let end = self.line_start(l2) + self.line_len(l2);
         let text = self.text.slice(self.line_start(l1)..end);
         let exists = || path.exists();
-        let (written, disk) = self.write_text(path, text, true, if force { None } else { Some(&exists) })?;
+        let newline = l2 + 1 < self.len_lines() || self.final_newline;
+        let (written, disk) = self.write_text(path, text, newline, if force { None } else { Some(&exists) })?;
         Ok((l2 - l1 + 1, written.bytes, disk))
     }
 
@@ -632,34 +722,11 @@ impl Document {
     }
 
     fn write_undo(&self, hash: u64) -> io::Result<()> {
-        let Some(file) = self.undo_file() else {
+        let Some((dir, abs)) = self.undo_location() else {
             return Ok(());
         };
-        if let Some(dir) = file.parent() {
-            crate::fsutil::private_dir(dir)?;
-        }
-        // The history holds the file's text, so it's as private as the file:
-        // it gets its permissions.
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let mode = self
-            .path
-            .as_deref()
-            .and_then(|p| fs::metadata(p).ok())
-            .map_or(0o600, |m| m.permissions().mode() & 0o666);
-        // Write beside it and rename, so a crash never leaves half an undo file.
-        let tmp = file.with_file_name(format!(".{}.tmp", std::process::id()));
-        let f = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(mode)
-            .open(&tmp)?;
-        f.set_permissions(fs::Permissions::from_mode(mode))?;
-        let mut w = BufWriter::new(f);
-        self.undo.write_to(hash, &mut w)?;
-        w.flush()?;
-        drop(w);
-        fs::rename(tmp, file)
+        crate::fsutil::private_dir(dir)?;
+        store_history(dir, &abs, self.final_newline, |w| self.undo.write_to(hash, w))
     }
 
     // ---- editing -------------------------------------------------------------
@@ -805,6 +872,15 @@ impl Document {
     fn point(&self, byte: usize) -> (usize, usize) {
         let row = self.text.byte_to_line(byte);
         (row, byte - self.text.line_to_byte(row))
+    }
+
+    pub(crate) fn line_endings(&self) -> (bool, bool) {
+        (self.crlf, self.final_newline)
+    }
+
+    pub(crate) fn restore_line_endings(&mut self, (crlf, newline): (bool, bool)) {
+        self.crlf = crlf;
+        self.final_newline = newline;
     }
 
     pub fn has_final_newline(&self) -> bool {
@@ -1281,7 +1357,17 @@ mod tests {
         fs::write(&q, "a").unwrap();
         let mut d = Document::open(&q, None).unwrap();
         d.save().unwrap();
-        assert_eq!(fs::read_to_string(&q).unwrap(), "a\n");
+        assert_eq!(fs::read_to_string(&q).unwrap(), "a");
+        for text in ["", "a\nb", "a\r\nb", "a\r\nb\r", "a\nb\n"] {
+            fs::write(&q, text).unwrap();
+            let mut d = Document::open(&q, None).unwrap();
+            d.save().unwrap();
+            assert_eq!(fs::read_to_string(&q).unwrap(), text);
+            d.begin(0);
+            d.insert(0, "x");
+            d.save().unwrap();
+            assert_eq!(fs::read_to_string(&q).unwrap(), format!("x{text}"));
+        }
     }
 
     #[test]
@@ -1376,6 +1462,55 @@ mod tests {
         assert!(d.is_modified());
         assert!(d.save().is_err());
         assert_eq!(fs::read_to_string(&p).unwrap(), "someone else\n");
+    }
+
+    #[test]
+    fn renamed_or_legacy_history_cannot_be_mistaken_for_ours() {
+        let dir = scratch("undo-identity");
+        let undo = dir.join("undo");
+        let (a, b) = (dir.join("a"), dir.join("b"));
+        fs::write(&a, "original").unwrap();
+        fs::write(&b, "original!").unwrap();
+        let open = |p: &Path| Document::open(p, Some(undo.clone())).unwrap();
+        let mut doc = open(&a);
+        doc.begin(0);
+        doc.insert(8, "!");
+        assert!(doc.save().unwrap().undo_error.is_none());
+        let (a, b) = (fs::canonicalize(a).unwrap(), fs::canonicalize(b).unwrap());
+        let source = undo.join(undo_name(&a));
+        let foreign = undo.join(undo_name(&b));
+        fs::copy(&source, &foreign).unwrap();
+        let before = fs::read(&foreign).unwrap();
+        let mut other = open(&b);
+        assert!(other.undo().is_none());
+        assert!(other.save().unwrap().undo_error.is_some());
+        assert_eq!(fs::read(&foreign).unwrap(), before);
+        let legacy = undo.join(b.to_string_lossy().replace('/', "%"));
+        let mut bytes = &before[..];
+        read_identity(&mut bytes).unwrap();
+        fs::write(&legacy, bytes).unwrap();
+        fs::remove_file(&foreign).unwrap();
+        let mut other = open(&b);
+        assert!(other.undo().is_none());
+        assert!(other.save().unwrap().undo_error.is_none());
+        assert_eq!(fs::read(&legacy).unwrap(), bytes);
+    }
+
+    #[test]
+    fn a_typed_final_newline_can_be_undone_after_reopening() {
+        let dir = scratch("typed-eol");
+        let path = dir.join("file");
+        let open = || Document::open(&path, Some(dir.join("undo"))).unwrap();
+        fs::write(&path, "a\r\nb").unwrap();
+        let mut d = open();
+        d.begin(3);
+        d.insert(3, "\n");
+        d.save().unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"a\r\nb\r\n");
+        let mut d = open();
+        d.undo().unwrap();
+        d.save().unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"a\r\nb");
     }
 
     #[test]

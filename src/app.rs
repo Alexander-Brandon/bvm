@@ -233,6 +233,16 @@ pub fn run(plugins: &[&'static PluginSpec]) {
     if let Some(exe) = &exe {
         watch_exe(exe.clone(), tx.clone());
     }
+    if let Some(dir) = editor.state_dir.as_ref().map(|state| state.join("edits")) {
+        if std::fs::read_dir(&dir).is_ok_and(|mut entries| {
+            entries.any(|e| e.is_ok_and(|e| e.path().extension().is_some_and(|x| x == "json")))
+        }) {
+            editor.error(format!(
+                "Pending workspace edits or interrupted save. Recovery plans in {}",
+                dir.display()
+            ));
+        }
+    }
     let result = main_loop(&mut terminal, &mut editor, cfg, plugins, tx, rx);
     leave_terminal();
     editor.lsp.shutdown_all();

@@ -746,3 +746,33 @@ fn release_builds_unwind() {
     }
     assert_eq!(manifest["profile"]["release"]["panic"].as_str(), Some("unwind"));
 }
+
+#[test]
+fn post_write_edits_prevent_quitting() {
+    struct After;
+    impl Plugin for After {
+        fn event(&mut self, ev: &Event, host: &mut dyn Host) {
+            if matches!(ev, Event::Write { .. }) {
+                host.edit(&mut |edit| {
+                    edit.replace((0, 0), (0, 0), "post ");
+                });
+            }
+        }
+    }
+    static AFTER: PluginSpec = PluginSpec {
+        name: "after",
+        events: &[EventKind::Write],
+        new: |_| Ok(Box::new(After)),
+        ..PluginSpec::NONE
+    };
+    for command in ["wq", "wq!", "wqa", "wqa!"] {
+        let dir = scratch("post-write");
+        let (mut ed, _) = editor(&dir, "one\n", "plugins = [\"after\"]", &[&AFTER]);
+        ed.plugin_tick();
+        ed.type_keys("A!<Esc>");
+        ed.run_ex(command);
+        assert!(!ed.quit && ed.doc.is_modified());
+        assert_eq!(ed.doc.text.to_string(), "post one!");
+        assert_eq!(fs::read_to_string(dir.join("file.txt")).unwrap(), "one!\n");
+    }
+}

@@ -113,6 +113,7 @@ impl Session {
                 Ok(())
             }
             Err(e) => {
+                self.saved = None;
                 self.copies = pending.previous;
                 Err(e)
             }
@@ -167,7 +168,7 @@ fn lock(dir: &Path, id: &str) -> Option<File> {
 
 fn private() -> fs::OpenOptions {
     let mut o = File::options();
-    o.write(true).create(true).truncate(true).mode(0o600);
+    o.write(true).create(true).custom_flags(libc::O_NOFOLLOW).mode(0o600);
     o
 }
 
@@ -176,13 +177,14 @@ fn write(file: &Path, parts: &mut dyn Iterator<Item = &str>) -> io::Result<()> {
     if let Some(dir) = file.parent() {
         crate::fsutil::private_dir(dir)?;
     }
-    let tmp = file.with_extension(format!("tmp{}", std::process::id()));
-    let mut out = io::BufWriter::new(private().open(&tmp)?);
-    for p in parts {
-        out.write_all(p.as_bytes())?;
-    }
-    out.into_inner().map_err(|e| e.into_error())?;
-    fs::rename(tmp, file)
+    let exclusive = file.extension().is_some_and(|ext| ext == "copy");
+    crate::fsutil::write_private(file, exclusive, |f| {
+        let mut out = io::BufWriter::new(f);
+        for p in parts {
+            out.write_all(p.as_bytes())?;
+        }
+        out.flush()
+    })
 }
 
 fn read(file: &Path) -> Option<Value> {
@@ -358,6 +360,7 @@ impl Editor {
                 // What the file was when the changes were made to it.
                 "disk": copy.and(doc.disk_stamp()).map(|s| s.to_numbers()),
                 "disk_hash": copy.and(doc.disk_hash()),
+                "line_endings": copy.map(|_| doc.line_endings()),
             }));
         }
         if files.is_empty() && session.is_none_or(|s| s.name.is_none()) {
@@ -449,7 +452,7 @@ impl Editor {
         let background = periodic
             && changed().map(|d| d.text.len_bytes()).sum::<usize>() >= BACKGROUND_BYTES
             && changed().all(|d| d.text.len_bytes() <= MAX_COPY);
-        let previous = background.then(|| s.copies.clone());
+        let previous = s.copies.clone();
         let mut writes = Vec::new();
         let mut result = Ok(());
         let mut old = std::mem::take(&mut s.copies);
@@ -459,10 +462,19 @@ impl Editor {
                 s.copies.insert(doc.id, same);
                 continue;
             }
-            let name = kept.as_ref().map(|(name, _)| name.clone()).unwrap_or_else(|| {
-                s.next_copy += 1;
-                format!("{}.{}.copy", s.id, s.next_copy)
-            });
+            // The last manifest must continue to name its original bytes
+            // until the next manifest is durable, even after a failed retry.
+            let name = loop {
+                let Some(next) = s.next_copy.checked_add(1) else {
+                    s.copies = previous;
+                    return Err(io::Error::other("session copy counter exhausted"));
+                };
+                s.next_copy = next;
+                let name = format!("{}.{}.copy", s.id, s.next_copy);
+                if !s.dir.join(&name).is_file() {
+                    break name;
+                }
+            };
             let written = if doc.text.len_bytes() > MAX_COPY {
                 Err(io::Error::other(format!("{} is too large", doc.display_name())))
             } else if background {
@@ -473,7 +485,12 @@ impl Editor {
                 write(&s.dir.join(&name), &mut doc.text.chunks())
             };
             match written {
-                Ok(()) => drop(s.copies.insert(doc.id, (name, doc.version))),
+                Ok(()) => {
+                    if let Some(prior) = kept {
+                        old.insert(doc.id, prior);
+                    }
+                    s.copies.insert(doc.id, (name, doc.version));
+                }
                 Err(e) => {
                     // An older copy is better than none.
                     if let Some(kept) = kept {
@@ -482,6 +499,10 @@ impl Editor {
                     result = Err(e);
                 }
             }
+        }
+        if let Err(e) = result {
+            s.copies = previous;
+            return Err(e);
         }
         let text = self.session_text(Some(s)).filter(|_| !s.single || !s.copies.is_empty());
         let update = text != s.saved || text.is_none();
@@ -494,7 +515,11 @@ impl Editor {
             if update {
                 match &text {
                     Some(text) => write(&file, &mut std::iter::once(text.as_str()))?,
-                    None => drop(fs::remove_file(&file)),
+                    None => match fs::remove_file(&file) {
+                        Ok(()) => crate::fsutil::sync_parent(&file)?,
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(e),
+                    },
                 }
             }
             // Only now that the session doesn't name them.
@@ -503,18 +528,26 @@ impl Editor {
             }
             Ok(text)
         };
-        if let Some(previous) = previous {
+        if background {
             match std::thread::Builder::new().spawn(persist) {
                 Ok(worker) => s.pending = Some(Pending { previous, worker }),
                 Err(e) => {
+                    s.saved = None;
                     s.copies = previous;
                     return Err(e);
                 }
             }
         } else {
-            s.saved = persist()?;
+            match persist() {
+                Ok(text) => s.saved = text,
+                Err(e) => {
+                    s.saved = None;
+                    s.copies = previous;
+                    return Err(e);
+                }
+            }
         }
-        result
+        Ok(())
     }
 
     // ---- starting --------------------------------------------------------------
@@ -719,6 +752,14 @@ impl Editor {
             };
             docs.push(doc.map(|mut doc| {
                 if let Some((name, text)) = text {
+                    // A missing original cannot supply the recovery copy's line endings.
+                    if doc.disk_stamp().is_none() {
+                        if let (Some(crlf), Some(newline)) =
+                            (f["line_endings"][0].as_bool(), f["line_endings"][1].as_bool())
+                        {
+                            doc.restore_line_endings((crlf, newline));
+                        }
+                    }
                     doc.recover(&text, Stamp::from_numbers(&f["disk"]), f["disk_hash"].as_u64());
                     if doc.is_modified() {
                         copies.insert(doc.id, (name.to_string(), doc.version));
@@ -1068,6 +1109,32 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_manifest_preserves_the_previous_generation() {
+        let dir = std::env::temp_dir().join(format!("mmte-generations-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut ed = Editor::new(Document::empty());
+        ed.set_state_dir(Some(dir.join("state")));
+        ed.start_session(Start::New(None), &dir);
+        ed.doc.insert(0, "old");
+        assert!(ed.save_session());
+        let s = ed.session.as_ref().unwrap();
+        let old = s.dir.join(&s.copies[&ed.doc.id].0);
+        let manifest = s.dir.join(format!("{}.json", s.id));
+        let held = manifest.with_extension("held");
+        fs::rename(&manifest, &held).unwrap();
+        fs::create_dir(&manifest).unwrap();
+        ed.doc.insert(0, "new ");
+        assert!(!ed.save_session());
+        assert_eq!(fs::read(&old).unwrap(), b"old");
+        fs::remove_dir(&manifest).unwrap();
+        fs::rename(held, manifest).unwrap();
+        assert!(ed.save_session());
+        let s = ed.session.as_ref().unwrap();
+        assert_eq!(fs::read(s.dir.join(&s.copies[&ed.doc.id].0)).unwrap(), b"new old");
+        assert!(!old.exists());
+    }
 
     #[test]
     fn retry_a_failed_background_snapshot_without_another_edit() {

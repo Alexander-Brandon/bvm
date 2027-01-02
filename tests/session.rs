@@ -208,6 +208,11 @@ fn a_file_with_changes_that_was_changed_or_deleted_since() {
 
     let mut ed = start(&work, &state, Start::Last);
     assert!(text(&ed).starts_with("also mine\nb2\n"), "deleted, but not lost");
+    ed.run_ex("1w");
+    assert!(message(&ed).contains("deleted"));
+    ed.run_ex("w");
+    assert!(message(&ed).contains("deleted"));
+    assert!(!work.join("b").exists());
     open(&mut ed, &work, "a");
     assert!(text(&ed).starts_with("mine\na2\n"));
     // Saving doesn't quietly replace what the other program wrote.
@@ -859,4 +864,21 @@ fn breakpoints_come_back() {
     open(&mut ed, &work, "a");
     ed.plugin_tick();
     assert!(signs(&mut ed).is_empty());
+}
+
+#[test]
+fn deleted_original_keeps_its_recovered_line_endings() {
+    let (work, state) = folders("missing-endings");
+    let file = work.join("a");
+    std::fs::write(&file, "a\r\nb").unwrap();
+    let mut ed = start(&work, &state, Start::Last);
+    open(&mut ed, &work, "a");
+    ed.type_keys("Ax<Esc>");
+    crash(ed);
+    std::fs::remove_file(&file).unwrap();
+    let mut ed = start(&work, &state, Start::Last);
+    ed.run_ex("wq");
+    assert!(!ed.quit && ed.doc.is_modified() && !file.exists());
+    ed.run_ex("w!");
+    assert_eq!(std::fs::read(&file).unwrap(), b"ax\r\nb");
 }

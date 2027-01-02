@@ -113,18 +113,54 @@ configured formatters are outside it.
 
 ### Saving
 
-`:w` writes a new file beside the old one, flushes it to disk and renames it into
-place. It checks for changes again after formatting and before replacing the file.
-If MMTE detects a change, `:e!` loads the disk copy and discards your edits.
-Use `:w!` to overwrite the disk copy. MMTE follows symlinks and refuses to
-replace a dangling link. Other programs can still write after the final check.
+MMTE preserves whether an existing file ends in a newline, including when
+formatting on save. New buffers default to a final newline. Writing a range
+includes the last selected line's original terminator if it had one.
 
-A file with other hard links, one owned by someone else, or one in a folder you can't
-create files in is written in place. MMTE prepares the new text in a temporary
-file and keeps a copy of the old file to restore if the write fails. If MMTE is killed in the middle, the copy
-stays beside the file as `.name.mmte-PID.old`, or in `saving/` in the state directory.
+If another program moves or deletes an open file, an ordinary save stops.
+Use `:w NAME` to save elsewhere or `:w!` to recreate the original path.
+A first save to a new path still works with `:w`.
 
-If a formatter prints nothing, MMTE keeps the buffer text and warns you.
+Persistent undo checks the exact path and saved contents before loading
+history. Older undo files could conflate a literal percent sign with a
+directory separator. MMTE leaves those files untouched and starts a new
+history on the next save.
+
+`:w` checks for external edits and read-only permissions after plugins and
+formatters run. When replacing an ordinary file, MMTE locks the folder and
+exchanges the staged file with the destination. It checks the displaced file
+and syncs the folder before removing the old copy. A filesystem that cannot
+lock the folder or safely exchange the files can cause a save to fail.
+
+If saving fails, keep the buffer open. A failure after publication can mean
+the new file is already visible. Compare the file, buffer and any recovery path
+in the error before deciding which version to keep. `:e!` discards buffer edits.
+`:w!` explicitly overwrites the disk version. MMTE follows symlinks and refuses
+to replace a dangling link.
+
+Files with other hard links, a different owner or an unwritable parent folder
+may need an in-place write. MMTE syncs a backup before truncating and checks
+the resulting bytes and file identity. If it cannot safely restore a failed
+write, look for the backup beside the file as `.name.mmte-PID.old` or in
+`saving/` under the state directory. Other programs that ignore locks can
+still see partial data or modify the file during an in-place write.
+
+If a formatter fails, leaves input unread or produces empty output for nonblank
+text, MMTE warns and saves the unformatted buffer. A formatter can still read
+all the input and return an incorrect result. A plugin that edits the buffer
+after a save prevents `:wq` from quitting.
+
+### Interrupted workspace edits
+
+Before replacing multiple files on disk, MMTE checks the targets and records
+both versions in a private JSON file in `edits/` under the state directory.
+Each row contains the absolute path, original text and intended text. A failed
+batch rolls back earlier writes only if those revisions still match.
+
+A crash can interrupt a batch. If MMTE reports a pending plan, first check
+whether another MMTE is still writing. Compare each current file with both
+versions before restoring anything. MMTE never replays plans automatically.
+Remove the plan after resolving the changes. It can contain sensitive text.
 
 `:Rename` refuses an existing destination. On filesystems without exclusive
 rename support, MMTE can move files using hard links and refuses directory moves.

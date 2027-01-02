@@ -2,7 +2,7 @@
 //! never leave a file cut short.
 
 use std::fs;
-use std::io::{self, Seek, Write};
+use std::io::{self, Read, Seek, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
@@ -14,7 +14,17 @@ const LOCK_WAIT: Duration = Duration::from_secs(2);
 /// open (`0700`). Folders already
 /// there are left as they are.
 pub fn private_dir(dir: &Path) -> io::Result<()> {
-    fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)
+    if dir.is_dir() || dir.as_os_str().is_empty() {
+        return Ok(());
+    }
+    if let Some(parent) = dir.parent() {
+        private_dir(parent)?;
+    }
+    match fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => sync_parent(dir),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && dir.is_dir() => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 
 /// Makes mmte's state folder, and the folders in it, private to the user:
@@ -94,10 +104,10 @@ pub fn stamp(path: &Path) -> Option<Stamp> {
 }
 
 /// Whether the file at `path` changed since `then` was taken: written,
-/// replaced or created. A file deleted since doesn't count.
+/// replaced, created or deleted. A never-created file is still new.
 pub fn changed_since(path: &Path, then: Option<Stamp>) -> bool {
     match (stamp(path), then) {
-        (None, _) => false,
+        (None, then) => then.is_some(),
         (Some(now), Some(then)) => !now.same(then),
         (Some(_), None) => true,
     }
@@ -122,14 +132,14 @@ pub fn read_only(path: &Path) -> bool {
 /// `fs::rename` would replace that, and looking first leaves time for it to appear.
 pub(crate) fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
     let unable = [libc::ENOSYS, libc::EINVAL, libc::EOPNOTSUPP, libc::ENOTSUP];
-    match rename_exclusive(from, to) {
+    match rename_atomic(from, to, false) {
         Err(e) if e.raw_os_error().is_some_and(|n| unable.contains(&n)) => rename_by_link(from, to),
         done => done,
     }
 }
 
 /// Asks the system for it in one step, which some file systems can't do.
-fn rename_exclusive(from: &Path, to: &Path) -> io::Result<()> {
+fn rename_atomic(from: &Path, to: &Path, exchange: bool) -> io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
     let name = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes()).map_err(io::Error::from);
     let (from, to) = (name(from)?, name(to)?);
@@ -143,15 +153,25 @@ fn rename_exclusive(from: &Path, to: &Path) -> io::Result<()> {
             from.as_ptr(),
             libc::AT_FDCWD,
             to.as_ptr(),
-            libc::RENAME_NOREPLACE,
+            if exchange {
+                libc::RENAME_EXCHANGE
+            } else {
+                libc::RENAME_NOREPLACE
+            },
         ) == 0
     };
     // SAFETY: as above.
     #[cfg(target_vendor = "apple")]
-    let done = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) == 0 };
+    let done = unsafe {
+        libc::renamex_np(
+            from.as_ptr(),
+            to.as_ptr(),
+            if exchange { libc::RENAME_SWAP } else { libc::RENAME_EXCL },
+        ) == 0
+    };
     #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
     let done = {
-        let _ = (from, to);
+        let _ = (from, to, exchange);
         return Err(io::Error::from_raw_os_error(libc::ENOSYS));
     };
     if done { Ok(()) } else { Err(io::Error::last_os_error()) }
@@ -208,11 +228,99 @@ pub fn write_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
 
 /// Puts `new` in the file at `path` only if its text is still `old`; `None` for no file.
 pub(crate) fn replace_text(path: &Path, old: Option<&str>, new: &str) -> io::Result<()> {
-    let changed = || match fs::read(path) {
-        Ok(now) => old.is_none_or(|old| now != old.as_bytes()),
-        Err(e) => old.is_some() || e.kind() != io::ErrorKind::NotFound,
+    replace_checked(path, old, new, None).map(drop)
+}
+
+/// Rollback must match the exact revision that the batch wrote.
+pub(crate) fn replace_checked(path: &Path, old: Option<&str>, new: &str, revision: Option<Stamp>) -> io::Result<Stamp> {
+    let changed = || {
+        revision.is_some_and(|s| stamp(path) != Some(s))
+            || match fs::read(path) {
+                Ok(now) => old.is_none_or(|old| now != old.as_bytes()),
+                Err(e) => old.is_some() || e.kind() != io::ErrorKind::NotFound,
+            }
     };
-    write_with(path, Some(&changed), |f| f.write_all(new.as_bytes())).map(drop)
+    write_with(path, Some(&changed), |f| f.write_all(new.as_bytes()))?
+        .1
+        .ok_or_else(|| io::Error::other("cannot verify the saved file"))
+}
+
+fn same_inode(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    (a.dev(), a.ino()) == (b.dev(), b.ino())
+}
+
+fn names(path: &Path, expected: &fs::Metadata) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| same_inode(&m, expected))
+}
+
+fn verify_stage(path: &Path, expected: &fs::Metadata) -> io::Result<()> {
+    let current = fs::symlink_metadata(path)?;
+    if !same_inode(&current, expected) || Stamp::of(&current) != Stamp::of(expected) || current.nlink() != 1 {
+        return Err(io::Error::other("temporary file changed before publication"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    static FAIL_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn sync_directory(dir: &fs::File) -> io::Result<()> {
+    #[cfg(test)]
+    if FAIL_SYNC.replace(false) {
+        return Err(io::Error::other("simulated sync error"));
+    }
+    dir.sync_all()
+}
+
+pub(crate) fn sync_parent(path: &Path) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    sync_directory(&fs::File::open(parent)?)
+}
+
+/// Recovery and undo files must never follow links or truncate an existing
+/// temporary file. Only retire an older generation after this returns success.
+pub(crate) fn write_private(
+    path: &Path,
+    exclusive: bool,
+    write: impl FnOnce(&mut fs::File) -> io::Result<()>,
+) -> io::Result<()> {
+    let (tmp, mut file) = create_beside(path, "state", 0o600)?;
+    let identity = file.metadata()?;
+    let publish = || -> io::Result<()> {
+        write(&mut file)?;
+        file.sync_all()?;
+        verify_stage(&tmp, &file.metadata()?)?;
+        if exclusive {
+            rename_new(&tmp, path)?;
+        } else {
+            fs::rename(&tmp, path)?;
+        }
+        sync_parent(path)?;
+        if !names(path, &identity) {
+            return Err(io::Error::other("recovery file replaced during save"));
+        }
+        Ok(())
+    };
+    publish().inspect_err(|_| {
+        if names(&tmp, &identity) {
+            let _ = fs::remove_file(&tmp);
+        }
+    })
+}
+
+pub(crate) fn writable(path: &Path) -> io::Result<()> {
+    if read_only(path) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{} is read-only", path.display()),
+        ));
+    }
+    Ok(())
 }
 
 /// Writes a file so that a crash, a full disk or a killed process leaves either the old
@@ -244,6 +352,9 @@ pub(crate) fn write_with<T>(
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => return Err(e),
     };
+    if changed.is_some() {
+        writable(&target)?;
+    }
     let check = || {
         changed.is_some_and(|check| check())
             || resolve().as_ref().ok() != Some(&target)
@@ -266,25 +377,30 @@ pub(crate) fn write_with<T>(
         return Ok((write(&mut f)?, None));
     }
     if old.as_ref().is_some_and(|m| m.nlink() > 1) {
-        return write_in_place(&target, changed, write);
+        return write_in_place(path, &target, changed, write);
     }
     let mode = old.as_ref().map_or(0o666, |m| m.permissions().mode() & 0o7777);
     let (tmp, mut f) = match create_beside(&target, "tmp", mode) {
         Ok(pair) => pair,
-        Err(_) if old.is_some() => return write_in_place(&target, changed, write),
+        Err(_) if old.is_some() => return write_in_place(path, &target, changed, write),
         Err(e) => return Err(e),
     };
+    let identity = f.metadata()?;
     let fail = |e: io::Error| {
-        let _ = fs::remove_file(&tmp);
+        if names(&tmp, &identity) {
+            let _ = fs::remove_file(&tmp);
+        }
         e
     };
     if let Some(old) = &old {
-        let new = f.metadata().map_err(fail)?;
+        let new = &identity;
         let same_owner = new.uid() == old.uid();
         if !same_owner || new.gid() != old.gid() && std::os::unix::fs::fchown(&f, None, Some(old.gid())).is_err() {
+            if names(&tmp, &identity) {
+                fs::remove_file(&tmp)?;
+            }
             drop(f);
-            let _ = fs::remove_file(&tmp);
-            return write_in_place(&target, changed, write);
+            return write_in_place(path, &target, changed, write);
         }
         // The mode asked for above lost what the umask takes; the old file's wins.
         f.set_permissions(fs::Permissions::from_mode(mode)).map_err(fail)?;
@@ -292,22 +408,67 @@ pub(crate) fn write_with<T>(
     let result = write(&mut f).map_err(fail)?;
     f.sync_all().map_err(fail)?;
     let written = f.metadata().map_err(fail)?;
-    let lock = lock_folder(&target, changed.is_some()).map_err(fail)?;
+    let folder = lock_folder(&target).map_err(fail)?;
+    if changed.is_some() {
+        writable(&target).map_err(fail)?;
+    }
     if changed.is_some_and(|changed| changed()) {
         return Err(fail(io::Error::other(Changed)));
     }
-    if old.is_none() && changed.is_some() {
+    verify_stage(&tmp, &written).map_err(fail)?;
+    // Exchange keeps the actual displaced entry, including a replacement
+    // arriving between the final check and the system call.
+    let displaced = old.as_ref().filter(|_| changed.is_some());
+    if displaced.is_some() {
+        rename_atomic(&tmp, &target, true)
+            .map_err(|e| fail(io::Error::new(e.kind(), format!("cannot safely exchange files: {e}"))))?;
+    } else if changed.is_some() {
         rename_new(&tmp, &target).map_err(fail)?;
     } else {
         fs::rename(&tmp, &target).map_err(fail)?;
     }
-    let stamp = stamp_of(&f, &written);
-    drop(lock);
-    // The rename itself survives a crash once the folder is flushed too.
-    if let Some(dir) = target.parent() {
-        if let Ok(d) = fs::File::open(dir) {
-            let _ = d.sync_all();
+    let installed = || names(&target, &written) && resolve().as_ref().ok() == Some(&target);
+    let previous = || {
+        displaced
+            .map(|_| format!("; previous entry retained at {}", tmp.display()))
+            .unwrap_or_default()
+    };
+    if !installed() {
+        return Err(io::Error::other(format!(
+            "destination changed during publication{}",
+            previous()
+        )));
+    }
+    sync_directory(&folder).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!("file installed but directory sync failed: {e}{}", previous()),
+        )
+    })?;
+    if let Some(old) = displaced {
+        let unchanged = fs::symlink_metadata(&tmp).is_ok_and(|m| {
+            same_inode(&m, old)
+                && m.len() == old.len()
+                && m.modified().ok() == old.modified().ok()
+                && m.nlink() == old.nlink()
+                && m.mode() == old.mode()
+        });
+        if !unchanged || !installed() {
+            return Err(io::Error::other(format!(
+                "destination changed during exchange{}",
+                previous()
+            )));
         }
+        fs::remove_file(&tmp).map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("file installed but cleanup failed: {e}{}", previous()),
+            )
+        })?;
+    }
+    let stamp = stamp_of(&f, &written);
+    if !installed() || !stamp.is_some_and(|s| Some(s) == self::stamp(&target)) {
+        return Err(io::Error::other("destination changed during directory sync"));
     }
     Ok((result, stamp))
 }
@@ -317,63 +478,132 @@ pub(crate) fn write_with<T>(
 /// that fails puts the old text back; if even that fails, the copy stays and the error
 /// says where.
 fn write_in_place<T>(
+    requested: &Path,
     path: &Path,
     changed: IfChanged,
     write: impl FnOnce(&mut fs::File) -> io::Result<T>,
 ) -> io::Result<(T, Option<Stamp>)> {
-    // Finish producing the new bytes before checking the original. Unlink
-    // the staging file immediately so even a failed writer leaves no debris.
     let (tmp, mut staged) = private_temp(path, "stage")?;
     fs::remove_file(tmp)?;
     let result = write(&mut staged)?;
     staged.sync_all()?;
     staged.rewind()?;
-    commit_in_place(path, changed, |out| {
-        io::copy(&mut staged, out)?;
-        Ok(result)
-    })
+    let stamp = commit_in_place(requested, path, changed, &mut staged, |input, out| {
+        io::copy(input, out).map(drop)
+    })?;
+    Ok((result, Some(stamp)))
 }
 
-fn commit_in_place<T>(
-    path: &Path,
-    changed: IfChanged,
-    write: impl FnOnce(&mut fs::File) -> io::Result<T>,
-) -> io::Result<(T, Option<Stamp>)> {
-    let _lock = lock_folder(path, changed.is_some())?;
-    let mut f = fs::OpenOptions::new().read(true).write(true).open(path)?;
-    // Hard links can have different parent directories.
-    lock_file(&f, changed.is_some())?;
-    let (copy, mut backup) = keep_copy(path, &mut f).map_err(|e| {
-        let why = format!("{e}; nothing was written, as a copy of the old file has to be kept first");
-        io::Error::new(e.kind(), why)
-    })?;
-    if changed.is_some_and(|changed| changed()) {
-        let _ = fs::remove_file(copy);
+/// Only roll back a failed copy if the bytes in the live file are still
+/// the prefix we wrote. File position alone cannot detect a competing write.
+fn verify_copy(file: &mut fs::File, expected: &mut (impl Read + Seek), complete: bool) -> io::Result<()> {
+    let written = file.stream_position()?;
+    if file.metadata()?.len() != written {
         return Err(io::Error::other(Changed));
     }
-    let done = f.set_len(0).and_then(|()| write(&mut f));
-    match done.and_then(|r| f.sync_all().map(|()| r)) {
-        Ok(result) => {
-            let _ = fs::remove_file(copy);
-            Ok((result, f.metadata().ok().as_ref().and_then(Stamp::of)))
+    file.rewind()?;
+    expected.rewind()?;
+    let (mut actual, mut want) = ([0u8; 32768], [0u8; 32768]);
+    loop {
+        let n = file.read(&mut actual)?;
+        if n == 0 {
+            break;
         }
-        Err(e) => {
-            let mut put_back = || {
-                f.set_len(0)?;
-                f.rewind()?;
-                io::copy(&mut backup, &mut f)?;
-                f.sync_all()
-            };
-            let what = match put_back() {
-                Ok(()) => {
-                    let _ = fs::remove_file(copy);
-                    "the old file was put back".to_string()
-                }
-                Err(_) => format!("the file is cut short, and its old text is in {}", copy.display()),
-            };
-            Err(io::Error::new(e.kind(), format!("{e}; {what}")))
+        expected.read_exact(&mut want[..n])?;
+        if actual[..n] != want[..n] {
+            return Err(io::Error::other(Changed));
         }
     }
+    if complete && expected.read(&mut [0])? != 0 {
+        return Err(io::Error::other("incomplete file copy"));
+    }
+    Ok(())
+}
+
+fn commit_in_place<R: Read + Seek>(
+    requested: &Path,
+    path: &Path,
+    changed: IfChanged,
+    input: &mut R,
+    write: impl FnOnce(&mut R, &mut fs::File) -> io::Result<()>,
+) -> io::Result<Stamp> {
+    let _lock = lock_folder(path)?;
+    let mut f = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    lock_file(&f)?;
+    let original = f.metadata()?;
+    let current = || names(path, &original) && fs::metadata(requested).is_ok_and(|m| same_inode(&m, &original));
+    let (copy, mut backup) = keep_copy(path, &mut f).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!("{e}; nothing was written, as a copy of the old file has to be kept first"),
+        )
+    })?;
+    let backup_id = backup.metadata()?;
+    let discard = || {
+        if names(&copy, &backup_id) {
+            let _ = fs::remove_file(&copy);
+        }
+    };
+    if changed.is_some_and(|check| read_only(path) || check())
+        || !current()
+        || verify_stage(&copy, &backup_id).is_err()
+        || Stamp::of(&f.metadata()?) != Stamp::of(&original)
+    {
+        discard();
+        return Err(io::Error::other(Changed));
+    }
+    f.set_len(0).inspect_err(|_| discard())?;
+    let done = write(input, &mut f).and_then(|()| f.sync_all());
+    let mut verify = || -> io::Result<Stamp> {
+        let stamp = Stamp::of(&f.metadata()?).ok_or_else(|| io::Error::other(Changed))?;
+        verify_copy(&mut f, input, done.is_ok())?;
+        if !current() || Some(stamp) != self::stamp(path) {
+            return Err(io::Error::other(Changed));
+        }
+        Ok(stamp)
+    };
+    let stamp = verify().map_err(|e| {
+        let reason = match &done {
+            Err(write) => format!("{write}; cannot verify partial write ({e})"),
+            Ok(()) => format!("cannot verify write ({e})"),
+        };
+        io::Error::other(format!("{reason}; old text retained at {}", copy.display()))
+    })?;
+    if let Err(e) = done {
+        let mut restore = || {
+            verify_stage(&copy, &backup_id)?;
+            if !current() || Some(stamp) != self::stamp(path) {
+                return Err(io::Error::other(Changed));
+            }
+            f.set_len(0)?;
+            f.rewind()?;
+            io::copy(&mut backup, &mut f)?;
+            f.sync_all()?;
+            verify_copy(&mut f, &mut backup, true)?;
+            if !current() {
+                return Err(io::Error::other(Changed));
+            }
+            Ok(())
+        };
+        match restore() {
+            Ok(()) => {
+                discard();
+                return Err(io::Error::new(e.kind(), format!("{e}; the old file was put back")));
+            }
+            Err(why) => {
+                return Err(io::Error::new(
+                    e.kind(),
+                    format!("{e}; restore failed ({why}); old text retained at {}", copy.display()),
+                ));
+            }
+        }
+    }
+    discard();
+    Ok(stamp)
 }
 
 /// A flushed copy of the file at `path`, for only the user to read.
@@ -383,6 +613,7 @@ fn keep_copy(path: &Path, original: &mut fs::File) -> io::Result<(PathBuf, fs::F
     // different file from the one we flushed.
     io::copy(&mut *original, &mut f)
         .and_then(|_| f.sync_all())
+        .and_then(|_| sync_parent(&copy))
         .and_then(|_| f.rewind())
         .and_then(|_| original.rewind())
         .inspect_err(|_| drop(fs::remove_file(&copy)))?;
@@ -429,18 +660,15 @@ fn beside(path: &Path, kind: &str, tries: u32) -> PathBuf {
 
 /// Keeps other mmtes from saving in `path`'s folder until dropped, so that none writes
 /// between another's last look at the file and its write. Waits a moment for one that is;
-/// after that it's an error if the lock is `needed`. Where folders can't be locked, as on
-/// some network drives, that last look has to do.
-fn lock_folder(path: &Path, needed: bool) -> io::Result<Option<fs::File>> {
+/// guarded writes stop if the filesystem cannot provide the lock.
+fn lock_folder(path: &Path) -> io::Result<fs::File> {
     let dir = path.parent().filter(|d| !d.as_os_str().is_empty());
-    let Ok(folder) = fs::File::open(dir.unwrap_or(Path::new("."))) else {
-        return Ok(None);
-    };
-    lock_file(&folder, needed)?;
-    Ok(Some(folder))
+    let folder = fs::File::open(dir.unwrap_or(Path::new(".")))?;
+    lock_file(&folder)?;
+    Ok(folder)
 }
 
-fn lock_file(file: &fs::File, needed: bool) -> io::Result<()> {
+fn lock_file(file: &fs::File) -> io::Result<()> {
     use std::os::fd::AsRawFd;
     let until = Instant::now() + LOCK_WAIT;
     loop {
@@ -448,14 +676,15 @@ fn lock_file(file: &fs::File, needed: bool) -> io::Result<()> {
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
             return Ok(());
         }
-        match io::Error::last_os_error().kind() {
+        let error = io::Error::last_os_error();
+        match error.kind() {
             io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted if Instant::now() < until => {
                 std::thread::sleep(Duration::from_millis(5));
             }
-            io::ErrorKind::WouldBlock if needed => {
+            io::ErrorKind::WouldBlock => {
                 return Err(io::Error::other("another program is busy saving in this folder"));
             }
-            _ => return Ok(()),
+            _ => return Err(error),
         }
     }
 }
@@ -576,7 +805,7 @@ mod tests {
         fs::write(&f, "22").unwrap();
         assert!(changed_since(&f, s));
         fs::remove_file(&f).unwrap();
-        assert!(!changed_since(&f, s), "deleted since: writing just puts it back");
+        assert!(changed_since(&f, s), "deletion must be confirmed before recreating");
     }
 
     /// What a write that fails halfway leaves, when it was made over the file itself.
@@ -586,15 +815,101 @@ mod tests {
         let (path, alias) = (dir.join("file"), dir.join("alias"));
         fs::write(&path, "original").unwrap();
         fs::hard_link(&path, &alias).unwrap();
-        let result = commit_in_place(&path, None, |f| {
+        let mut input = io::Cursor::new(b"much longer than it was, and more");
+        let result = commit_in_place(&path, &path, None, &mut input, |_, f| {
             f.write_all(b"much longer than it was")?;
-            Err::<(), _>(io::Error::other("disk full"))
+            Err(io::Error::other("disk full"))
         });
         let text = result.unwrap_err().to_string();
         assert!(text.contains("disk full") && text.contains("put back"), "{text}");
         assert_eq!(fs::read(&path).unwrap(), b"original");
         assert_eq!(fs::read(&alias).unwrap(), b"original");
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 2, "no copy left");
+    }
+
+    #[test]
+    fn competing_in_place_writes_are_not_rolled_back_or_reported_as_saved() {
+        for detached in [true, false] {
+            let dir = scratch(if detached { "detached" } else { "rollback" });
+            let path = dir.join("file");
+            let alias = dir.join("alias");
+            fs::write(&path, "original").unwrap();
+            fs::hard_link(&path, &alias).unwrap();
+            let mut input = io::Cursor::new(b"ours");
+            let result = commit_in_place(&path, &path, Some(&|| false), &mut input, |_, out| {
+                out.write_all(b"ours")?;
+                if detached {
+                    fs::write(dir.join("external"), "them")?;
+                    fs::rename(dir.join("external"), &path)
+                } else {
+                    fs::write(&path, "them")?;
+                    Err(io::Error::other("write failed"))
+                }
+            });
+            assert!(result.unwrap_err().to_string().contains("retained"));
+            assert_eq!(fs::read(&path).unwrap(), b"them");
+            assert_eq!(fs::read(beside(&path, "old", 0)).unwrap(), b"original");
+        }
+    }
+
+    #[test]
+    fn a_substituted_stage_is_never_published_or_deleted() {
+        let dir = scratch("substitution");
+        let path = dir.join("file");
+        let tmp = beside(&path, "tmp", 0);
+        fs::write(&path, "original").unwrap();
+        let result = write_with(&path, Some(&|| false), |out| {
+            out.write_all(b"ours")?;
+            fs::rename(&tmp, dir.join("moved"))?;
+            fs::write(&tmp, "other")
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"original");
+        assert_eq!(fs::read(&tmp).unwrap(), b"other");
+    }
+
+    #[test]
+    fn directory_sync_failures_leave_recoverable_data() {
+        let dir = scratch("sync-error");
+        let file = dir.join("file");
+        fs::write(&file, "original").unwrap();
+        FAIL_SYNC.set(true);
+        let error = replace_text(&file, Some("original"), "new").unwrap_err();
+        assert!(error.to_string().contains("installed but directory sync failed"));
+        assert_eq!(fs::read(&file).unwrap(), b"new");
+        assert_eq!(fs::read(beside(&file, "tmp", 0)).unwrap(), b"original");
+        let link = dir.join("link");
+        fs::hard_link(&file, &link).unwrap();
+        FAIL_SYNC.set(true);
+        assert!(replace_text(&file, Some("new"), "later").is_err());
+        assert_eq!(fs::read(&file).unwrap(), b"new");
+        assert_eq!(fs::read(&link).unwrap(), b"new");
+    }
+
+    #[test]
+    fn rollback_refuses_an_identical_replacement() {
+        let dir = scratch("newer-revision");
+        let file = dir.join("file");
+        fs::write(&file, "old").unwrap();
+        let stamp = replace_checked(&file, Some("old"), "new", None).unwrap();
+        fs::write(dir.join("other"), "new").unwrap();
+        fs::rename(dir.join("other"), &file).unwrap();
+        assert!(replace_checked(&file, Some("new"), "old", Some(stamp)).is_err());
+        assert_eq!(fs::read(&file).unwrap(), b"new");
+    }
+
+    #[test]
+    fn a_failed_state_write_preserves_the_previous_bytes() {
+        let dir = scratch("state");
+        let path = dir.join("history");
+        fs::write(&path, "old").unwrap();
+        let result = write_private(&path, false, |out| {
+            out.write_all(b"partial")?;
+            Err(io::Error::other("disk full"))
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
     }
 
     /// A temporary file left by an mmte that was killed is no reason to write in place.
@@ -742,7 +1057,7 @@ mod tests {
         fs::write(&a, "old").unwrap();
         fs::hard_link(&a, &b).unwrap();
         let held = fs::File::open(&a).unwrap();
-        lock_file(&held, true).unwrap();
+        lock_file(&held).unwrap();
         let other = a.clone();
         let release = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(100));
@@ -760,13 +1075,13 @@ mod tests {
     fn saves_in_a_folder_wait_for_each_other() {
         let dir = scratch("lock");
         let path = dir.join("file");
-        let held = lock_folder(&path, true).unwrap().unwrap();
+        let held = lock_folder(&path).unwrap();
         let start = Instant::now();
         let release = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(100));
             drop(held);
         });
-        assert!(lock_folder(&path, true).unwrap().is_some());
+        assert!(lock_folder(&path).is_ok());
         assert!(start.elapsed() >= Duration::from_millis(90));
         release.join().unwrap();
 
